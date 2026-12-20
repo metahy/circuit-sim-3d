@@ -9,6 +9,7 @@ import {
   HOLE_SNAP_RADIUS,
   resolveComponentBaseY
 } from './breadboard';
+import { TraceBusHighlight } from './circuitTrace';
 import { getCatalogItem, getPinWorldXZ, PITCH, rotateGridOffset } from './catalog';
 import {
   buildComponentNode,
@@ -82,6 +83,16 @@ export class SimulatorScene3D {
   /** Quantized (x, z) keys of breadboard holes currently showing an active highlight circle */
   private activeHighlightKeySet = new Set<string>();
 
+  // Observation-mode glowing copper bus strips & active hole rings
+  private traceBusGroup = new THREE.Group();
+  private traceRingGeo = (() => {
+    const g = new THREE.RingGeometry(0.056, 0.108, 20);
+    g.rotateX(-Math.PI / 2);
+    return g;
+  })();
+  private activeTraceKeySet = new Set<string>();
+  private lastTraceBusSig = '';
+
   // Target snap reticle during wire drawing / re-plugging
   private wireTargetReticle!: THREE.Mesh;
 
@@ -148,7 +159,7 @@ export class SimulatorScene3D {
     this.setupLightingAndDesk();
     this.setupOverlayHelpers();
 
-    this.scene.add(this.compRoot, this.wireRoot, this.fxRoot, this.busHighlightGroup);
+    this.scene.add(this.compRoot, this.wireRoot, this.fxRoot, this.busHighlightGroup, this.traceBusGroup);
 
     // Placement ghost
     this.ghostMesh = new THREE.Mesh(
@@ -799,8 +810,167 @@ export class SimulatorScene3D {
   }
 
   private hasHighlightAt(wx: number, wy: number, wz: number): boolean {
-    if (this.activeHighlightKeySet.size === 0) return false;
-    return this.activeHighlightKeySet.has(this.quantizeHoleXYZ(wx, wy, wz));
+    if (this.activeHighlightKeySet.size === 0 && this.activeTraceKeySet.size === 0) return false;
+    const key = this.quantizeHoleXYZ(wx, wy, wz);
+    return this.activeHighlightKeySet.has(key) || this.activeTraceKeySet.has(key);
+  }
+
+  /**
+   * Render glowing breadboard internal copper strips for Observation-mode connectivity tracing.
+   * Connects only the active participating holes along each bus strip (so 25-hole power rails stay clean!),
+   * with depthTest=true so component pins and Dupont plugs emerge cleanly from the glowing rings.
+   */
+  setTraceBusHighlights(highlights: TraceBusHighlight[], components: SimComponentInstance[]) {
+    const boardMap = new Map<string, SimComponentInstance>();
+    for (const c of components) {
+      if (getCatalogItem(c.modelId).kind === 'breadboard') boardMap.set(c.uid, c);
+    }
+
+    const sig = highlights
+      .map((h) => {
+        const b = boardMap.get(h.boardUid);
+        const bPos = b ? `${b.x.toFixed(2)},${(b.y ?? 0).toFixed(2)},${b.z.toFixed(2)},${b.rotQuarter}` : '';
+        return `${h.boardUid}:${bPos}:${h.busId}:${h.color}:${h.holeIds.join(',')}`;
+      })
+      .join('|');
+    if (sig === this.lastTraceBusSig) return;
+    this.lastTraceBusSig = sig;
+
+    // Dispose old strip materials & geometries cleanly (keep shared traceRingGeo intact, dedupe shared mats)
+    const disposedMats = new Set<THREE.Material>();
+    while (this.traceBusGroup.children.length > 0) {
+      const child = this.traceBusGroup.children[0] as THREE.Mesh;
+      this.traceBusGroup.remove(child);
+      if (child.geometry && child.geometry !== this.traceRingGeo) {
+        child.geometry.dispose();
+      }
+      const mats = Array.isArray(child.material) ? child.material : [child.material];
+      for (const m of mats) {
+        if (!disposedMats.has(m)) {
+          disposedMats.add(m);
+          m.dispose();
+        }
+      }
+    }
+    this.activeTraceKeySet.clear();
+
+    if (highlights.length === 0) return;
+
+    highlights.forEach((h, stripIdx) => {
+      const board = boardMap.get(h.boardUid);
+      if (!board) return;
+
+      const pts: { holeId: string; x: number; y: number; z: number }[] = [];
+      for (const holeId of h.holeIds) {
+        const wp = getHoleWorldPos(board, holeId);
+        if (wp) pts.push({ holeId, ...wp });
+      }
+      if (pts.length === 0) return;
+
+      const yLayer = (stripIdx % 3) * 0.0006;
+      // Breadboard hole caps sit at topY + 0.0145 (center +0.002, height 0.025).
+      // Place all trace layers strictly above 0.0145 with generous Z-buffer separation to eliminate Z-fighting!
+      const glowY = 0.018 + yLayer;
+      const coreY = 0.020 + yLayer;
+      const ringY = 0.022 + yLayer;
+
+      // 1) Ring around each participating hole (leaves center black hole 100% open for vertical leads!)
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: h.color,
+        transparent: true,
+        opacity: 0.96,
+        side: THREE.DoubleSide,
+        depthTest: true,
+        depthWrite: false
+      });
+      for (const p of pts) {
+        this.activeTraceKeySet.add(this.quantizeHoleXYZ(p.x, p.y, p.z));
+        const ring = new THREE.Mesh(this.traceRingGeo, ringMat);
+        ring.position.set(p.x, p.y + ringY, p.z);
+        ring.renderOrder = 21;
+        this.traceBusGroup.add(ring);
+      }
+
+      // 2) Glowing copper trace segments bridging strictly between outer edges of consecutive active hole rings
+      //    (never cuts across the open black hole centers!)
+      if (pts.length >= 2) {
+        let pA = pts[0];
+        let pB = pts[1];
+        let maxDistSq = -1;
+        for (let i = 0; i < pts.length; i++) {
+          for (let j = i + 1; j < pts.length; j++) {
+            const dx = pts[j].x - pts[i].x;
+            const dz = pts[j].z - pts[i].z;
+            const d2 = dx * dx + dz * dz;
+            if (d2 > maxDistSq) {
+              maxDistSq = d2;
+              pA = pts[i];
+              pB = pts[j];
+            }
+          }
+        }
+        const totalLen = Math.sqrt(maxDistSq);
+        if (totalLen > 0.02) {
+          const dirX = (pB.x - pA.x) / totalLen;
+          const dirZ = (pB.z - pA.z) / totalLen;
+          const angle = Math.atan2(dirZ, dirX);
+
+          // Sort all participating holes monotonically along the straight copper bus axis
+          const sorted = [...pts].sort(
+            (u, v) =>
+              (u.x - pA.x) * dirX +
+              (u.z - pA.z) * dirZ -
+              ((v.x - pA.x) * dirX + (v.z - pA.z) * dirZ)
+          );
+
+          const glowMat = new THREE.MeshBasicMaterial({
+            color: h.color,
+            transparent: true,
+            opacity: 0.28,
+            side: THREE.DoubleSide,
+            depthTest: true,
+            depthWrite: false
+          });
+          const coreMat = new THREE.MeshBasicMaterial({
+            color: h.color,
+            transparent: true,
+            opacity: 0.92,
+            side: THREE.DoubleSide,
+            depthTest: true,
+            depthWrite: false
+          });
+
+          // Trim each segment to stop cleanly at the ring outer edge (0.098 < outer radius 0.108)
+          const ringTrim = 0.098;
+          for (let k = 0; k < sorted.length - 1; k++) {
+            const u = sorted[k];
+            const v = sorted[k + 1];
+            const segDist = Math.hypot(v.x - u.x, v.z - u.z);
+            const innerLen = segDist - ringTrim * 2;
+            if (innerLen <= 0.005) continue;
+
+            const midX = (u.x + v.x) * 0.5;
+            const midZ = (u.z + v.z) * 0.5;
+
+            const glowGeo = new THREE.PlaneGeometry(innerLen + 0.016, 0.13);
+            glowGeo.rotateX(-Math.PI / 2);
+            const glowBar = new THREE.Mesh(glowGeo, glowMat);
+            glowBar.position.set(midX, u.y + glowY, midZ);
+            glowBar.rotation.y = -angle;
+            glowBar.renderOrder = 19;
+            this.traceBusGroup.add(glowBar);
+
+            const coreGeo = new THREE.PlaneGeometry(innerLen + 0.008, 0.058);
+            coreGeo.rotateX(-Math.PI / 2);
+            const coreBar = new THREE.Mesh(coreGeo, coreMat);
+            coreBar.position.set(midX, u.y + coreY, midZ);
+            coreBar.rotation.y = -angle;
+            coreBar.renderOrder = 20;
+            this.traceBusGroup.add(coreBar);
+          }
+        }
+      }
+    });
   }
 
   /**
@@ -1161,7 +1331,9 @@ export class SimulatorScene3D {
 
       const ctr = this.getBodyWorldCenterXZ(selectedNode);
       this.probeHaloMesh.visible = true;
-      this.probeHaloMesh.position.set(ctr.x, selectedNode.baseY + 0.011, ctr.z);
+      // Keep above breadboard hole cap top (+0.0145) and safely below copper trace strips (+0.018+)
+      const haloOffsetY = selectedNode.isPluggedOnBoard ? 0.016 : 0.011;
+      this.probeHaloMesh.position.set(ctr.x, selectedNode.baseY + haloOffsetY, ctr.z);
       this.probeHaloMesh.rotation.y = selectedNode.group.rotation.y;
       this.probeHaloMesh.scale.set(spec.size.w + 0.42, 1, spec.size.d + 0.42);
       this.selectionGroup.visible = false;
@@ -1260,17 +1432,26 @@ export class SimulatorScene3D {
         node.switchActuator.rotation.z +=
           ((closed ? 0.22 : -0.22) - node.switchActuator.rotation.z) * Math.min(1, dt * 16);
       }
+      const spec = getCatalogItem(comp.modelId);
+      const isChassis = spec.kind === 'chassis' || spec.kind === 'deck';
+      const trace = !rs.isEditMode ? (rs.inspectTrace ?? null) : null;
+      const isTracePrimary = trace !== null && trace.primaryCompUids.has(comp.uid);
+      const isTraceNeighbor = trace !== null && !isTracePrimary && trace.neighborCompUids.has(comp.uid);
+      const isTraceDimmed = trace !== null && !isTracePrimary && !isTraceNeighbor;
+
       // Unified physical-to-perceptual LED optical response (identical for all LED colors):
       // - `ledFlux`: relative luminous flux (I / I_rated), linearly proportional to forward current
       // - `ledVisual`: Stevens perceptual brightness curve (flux^0.48), continuous from 0 with zero hard jump
+      // Attenuate dimmed background & neighbor LEDs' halo/core during Observation trace so unrelated LEDs don't steal focus!
+      const ledTraceGain = isTraceDimmed ? 0.2 : isTraceNeighbor ? 0.5 : 1.0;
       const ledFlux = tel.health === 'burned' ? 0 : Math.max(0, Math.min(1.25, tel.ledBrightness ?? 0));
       const ledVisual = ledFlux > 0.002 ? Math.pow(ledFlux, 0.48) : 0;
       if (node.ledDomeMat && node.ledLight) {
-        node.ledDomeMat.emissiveIntensity = ledVisual * 1.55;
-        node.ledLight.intensity = ledFlux * 3.8;
+        node.ledDomeMat.emissiveIntensity = ledVisual * 1.55 * (isTraceDimmed ? 0.35 : 1.0);
+        node.ledLight.intensity = ledFlux * 3.8 * ledTraceGain;
         if (node.ledCoreMesh && node.ledCoreMat) {
           node.ledCoreMesh.visible = ledVisual > 0.02 && !this.thermalMode;
-          node.ledCoreMat.opacity = Math.min(0.95, ledVisual * 0.9);
+          node.ledCoreMat.opacity = Math.min(0.95, ledVisual * 0.9) * ledTraceGain;
           node.ledCoreMesh.scale.setScalar(0.42 + ledVisual * 0.32);
         }
         if (node.ledGlowSprite) {
@@ -1278,7 +1459,7 @@ export class SimulatorScene3D {
           node.ledGlowSprite.visible = showGlow;
           if (showGlow) {
             const gMat = node.ledGlowSprite.material as THREE.SpriteMaterial;
-            gMat.opacity = Math.min(0.92, ledVisual * 0.86);
+            gMat.opacity = Math.min(0.92, ledVisual * 0.86) * ledTraceGain;
             const s = 0.46 + ledVisual * 0.56;
             node.ledGlowSprite.scale.set(s, s, 1);
           }
@@ -1298,9 +1479,6 @@ export class SimulatorScene3D {
         }
       }
 
-      const spec = getCatalogItem(comp.modelId);
-      const isChassis = spec.kind === 'chassis' || spec.kind === 'deck';
-
       const makeBodyGhost = spec.kind !== 'breadboard' && !isChassis && rs.isWireFocus;
       const makeBodyTranslucent =
         !makeBodyGhost &&
@@ -1314,7 +1492,7 @@ export class SimulatorScene3D {
         const coveredByCircle =
           node.isPluggedOnBoard && this.hasHighlightAt(pa.worldPos.x, node.baseY, pa.worldPos.z);
         pa.padFrame.visible = !hidePinFrame && !coveredByCircle && node.isPluggedOnBoard;
-        padMat.opacity = node.isPluggedOnBoard ? 0.55 : 0;
+        padMat.opacity = node.isPluggedOnBoard ? (isTraceDimmed ? 0.16 : 0.55) : 0;
         padMat.depthTest = true;
         pa.padFrame.scale.setScalar(1);
       });
@@ -1326,11 +1504,30 @@ export class SimulatorScene3D {
           if (!(rawMat instanceof THREE.MeshStandardMaterial)) continue;
           const isLedDome = rawMat === node.ledDomeMat;
           let targetOp = 1;
-          if (makeBodyGhost) targetOp = 0.16;
-          else if (makeBodyTranslucent) targetOp = 0.32;
-          else if (isChassis) {
-            const fadeChassis = rs.isWireFocus || this.xrayMode || isDraggingAnyPart || rs.isSoftTranslucent;
+          if (spec.kind === 'breadboard') {
+            targetOp = 1;
+          } else if (isChassis) {
+            const fadeChassis =
+              rs.isWireFocus || this.xrayMode || isDraggingAnyPart || rs.isSoftTranslucent || trace !== null;
             targetOp = fadeChassis ? 0.22 : 0.56;
+          } else if (trace !== null) {
+            // Observation-mode 3-tier visual hierarchy:
+            // Tier 1 (Primary): 100% solid (LED dome 0.88)
+            // Tier 2 (1-hop neighbor): ~62% gently dimmed (keeps focus on primary while showing pin alignment)
+            // Tier 3 (Unrelated background): ~20% softly ghosted
+            if (this.xrayMode) {
+              targetOp = isTracePrimary ? 0.42 : isTraceNeighbor ? 0.28 : 0.14;
+            } else if (isTracePrimary) {
+              targetOp = isLedDome ? 0.88 : 1.0;
+            } else if (isTraceNeighbor) {
+              targetOp = isLedDome ? 0.62 : 0.68;
+            } else {
+              targetOp = 0.2;
+            }
+          } else if (makeBodyGhost) {
+            targetOp = 0.16;
+          } else if (makeBodyTranslucent) {
+            targetOp = 0.32;
           } else if (isLedDome) {
             targetOp = 0.88;
           }
@@ -1345,7 +1542,14 @@ export class SimulatorScene3D {
             rawMat.needsUpdate = true;
           }
           rawMat.opacity = nextOp;
-          rawMat.depthWrite = isLedDome ? nextOp >= 0.82 : isChassis ? nextOp >= 0.5 : nextOp >= 0.99;
+          // Enable depthWrite as soon as a solid part is fading in or gently dimmed (>= 0.55),
+          // so internal sub-parts (e.g. switch rocker underside, battery cells inside black tray)
+          // never bleed in front of outer black housings during translucent-to-opaque transitions!
+          rawMat.depthWrite = isLedDome
+            ? nextOp >= 0.82
+            : isChassis
+              ? nextOp >= 0.5
+              : targetOp >= 0.55 || nextOp >= 0.55;
 
           if (tel.health === 'burned') {
             rawMat.color.setHex(0x18181b);
@@ -1420,6 +1624,7 @@ export class SimulatorScene3D {
     const posTmp = new THREE.Vector3();
     const tanTmp = new THREE.Vector3();
     const focusWire = rs.selectedWireUid;
+    const trace = !rs.isEditMode ? (rs.inspectTrace ?? null) : null;
     const replugUid = rs.replugging?.wireUid ?? null;
     const replugEnd = rs.replugging?.movingEnd ?? null;
     const isDraggingAnyPart = rs.draggingCompUid !== null || this.ghostGroup.visible;
@@ -1494,7 +1699,10 @@ export class SimulatorScene3D {
 
     this.wireNodes.forEach((wn) => {
       const isBeingReplugged = replugUid === wn.uid;
-      const isFocused = focusWire === wn.uid;
+      const isTraceWire = trace !== null && trace.highlightedWireUids.has(wn.uid);
+      const isSecondaryNetWire = isTraceWire && focusWire !== null && focusWire !== wn.uid;
+      const isPrimarySelectedWire = isTraceWire && focusWire !== null && focusWire === wn.uid;
+      const isFocused = trace !== null ? isTraceWire : focusWire === wn.uid;
       const wt = sim.wires[wn.uid];
       const wireTemp = wt?.temperature ?? 25;
       const wireHealth = wt?.health ?? 'ok';
@@ -1511,19 +1719,25 @@ export class SimulatorScene3D {
         }
 
         if (!hidePulledPlug) {
-          const plugOpacity = isFocused
-            ? 1.0
-            : focusWire
-              ? rs.isWireFocus
-                ? 0.16
-                : 0.24
-              : rs.isWireFocus
-                ? 0.22
-                : isDraggingAnyPart
-                  ? 0.25
-                  : this.xrayMode
-                    ? 0.35
-                    : 1.0;
+          const plugOpacity = trace !== null
+            ? isSecondaryNetWire
+              ? 0.72
+              : isTraceWire
+                ? 1.0
+                : 0.18
+            : isFocused
+              ? 1.0
+              : focusWire
+                ? rs.isWireFocus
+                  ? 0.16
+                  : 0.24
+                : rs.isWireFocus
+                  ? 0.22
+                  : isDraggingAnyPart
+                    ? 0.25
+                    : this.xrayMode
+                      ? 0.35
+                      : 1.0;
           const isHoveredGrab =
             rs.allowPlugGrab &&
             rs.hoveredPlug !== null &&
@@ -1540,16 +1754,23 @@ export class SimulatorScene3D {
       }
 
       wn.normalMesh.visible = true;
-      // Unify fading: dim non-focused wires consistently during wire-focus, X-Ray, AND holding/dragging parts!
-      const targetOpacity = isFocused
-        ? 1.0
-        : focusWire
-          ? 0.24
-          : isDraggingAnyPart
-            ? 0.42
-            : rs.isWireFocus || this.xrayMode
-              ? 0.55
-              : 1.0;
+      // Unify fading: dim non-focused wires consistently during Observation trace, wire-focus, X-Ray, AND dragging!
+      // In full-net wire trace, keep the clicked measured wire 100% solid & gently boosted while sibling net wires sit at 72%.
+      const targetOpacity = trace !== null
+        ? isSecondaryNetWire
+          ? 0.72
+          : isTraceWire
+            ? 1.0
+            : 0.18
+        : isFocused
+          ? 1.0
+          : focusWire
+            ? 0.24
+            : isDraggingAnyPart
+              ? 0.42
+              : rs.isWireFocus || this.xrayMode
+                ? 0.55
+                : 1.0;
       const nextWireOp =
         Math.abs(targetOpacity - wn.normalMat.opacity) < 0.012
           ? targetOpacity
@@ -1577,6 +1798,10 @@ export class SimulatorScene3D {
         if (wireHealth === 'hot') {
           wn.normalMat.emissive.setHex(0x991b1b);
           wn.normalMat.emissiveIntensity = Math.min(0.85, (wireTemp - 70) / 80);
+        } else if (isPrimarySelectedWire) {
+          // Subtle self-luminous boost so the measured wire stands out cleanly from sibling net wires (even dark GND!)
+          wn.normalMat.emissive.setHex(0x38bdf8);
+          wn.normalMat.emissiveIntensity = 0.22;
         } else {
           wn.normalMat.emissive.setHex(0x000000);
           wn.normalMat.emissiveIntensity = 0;
@@ -1604,7 +1829,7 @@ export class SimulatorScene3D {
 
       const amps = wt ? wt.current : 0;
       const absI = Math.abs(amps);
-      if (!sim.running || absI < 0.0008 || wireHealth === 'burned') {
+      if (!sim.running || absI < 0.0008 || wireHealth === 'burned' || (trace !== null && !isTraceWire)) {
         for (const p of wn.particles) p.visible = false;
         return;
       }

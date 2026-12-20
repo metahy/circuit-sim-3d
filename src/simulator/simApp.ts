@@ -8,6 +8,11 @@ import {
   HOLE_SNAP_RADIUS
 } from './breadboard';
 import { getCatalogItem, getPinWorldXZ, LAYER_HEIGHT, PITCH } from './catalog';
+import {
+  computeComponentInspectTrace,
+  computeWireInspectTrace,
+  InspectTraceResult
+} from './circuitTrace';
 import { CircuitMNASolver } from './mnaSolver';
 import { SIM_PRESETS } from './presets';
 import { SimulatorScene3D } from './simScene';
@@ -95,6 +100,8 @@ let activeWorkLayer = 0; // 0 = Layer 1 (0), 1 = Layer 2 (1.6), 2 = Layer 3 (3.2
 // Selection & Ephemeral Hover State
 let selectedCompUid: string | null = null;
 let selectedWireUid: string | null = null;
+let wireTraceMode: 'single' | 'net' = 'net';
+let activeInspectTrace: InspectTraceResult | null = null;
 let hoveredCompUid: string | null = null;
 let hoveredWireUid: string | null = null;
 let hoveredPlug: { wireUid: string; end: 'from' | 'to' } | null = null;
@@ -302,7 +309,47 @@ function syncPaletteUI() {
   });
 }
 
+function refreshInspectTrace() {
+  if (state.kind !== 'view') {
+    activeInspectTrace = null;
+    simScene.setTraceBusHighlights([], components);
+    return;
+  }
+
+  if (selectedWireUid) {
+    activeInspectTrace = computeWireInspectTrace(selectedWireUid, wireTraceMode, components, wires);
+  } else if (selectedCompUid) {
+    activeInspectTrace = computeComponentInspectTrace(selectedCompUid, components, wires);
+  } else {
+    activeInspectTrace = null;
+  }
+
+  simScene.setTraceBusHighlights(activeInspectTrace ? activeInspectTrace.busHighlights : [], components);
+
+  if (activeInspectTrace?.mode === 'wire-net') {
+    const ns = activeInspectTrace.wireNetStats;
+    if (ns && ns.wireCount <= 1) {
+      statusModeEl.textContent = `🔎 独立导通支路（共 1 根导线 · ${ns.pinCount} 个引脚）｜ 点空白/Esc 恢复全景`;
+    } else {
+      statusModeEl.textContent = ns
+        ? `🌐 整条等电位网络高亮（共 ${ns.wireCount} 根导线 · ${ns.pinCount} 个引脚，本线实色高亮）｜ 再点本线仅看单线，点空白/Esc 恢复全景`
+        : '🌐 整条等电位网络高亮 ｜ 再点该导线仅看单线，点空白/Esc 恢复全景';
+    }
+  } else if (activeInspectTrace?.mode === 'wire-single') {
+    statusModeEl.textContent =
+      '🔎 仅高亮单根导线（直连邻居轻微淡化）｜ 再次点击此导线恢复「整条等电位网络」，点空白/Esc 恢复全景';
+  } else if (activeInspectTrace?.mode === 'component') {
+    const comp = components.find((c) => c.uid === selectedCompUid);
+    const name = comp ? getCatalogItem(comp.modelId).shortName : '元器件';
+    statusModeEl.textContent = `🔎 正在追踪【${name}】的电学 1 跳向外连接（铜条与通路实色，相邻元件轻微淡化）｜ 点空白/Esc 恢复全景`;
+  } else {
+    statusModeEl.textContent =
+      '👀 观察模式 (V)：点击元件看上下游直连 ｜ 点击导线高亮整条等电位网络（再点一次仅看单线）｜ 点开关直接通断';
+  }
+}
+
 function syncInspectorUI() {
+  refreshInspectTrace();
   renderInspectorPanel(
     inspEmpty,
     inspContent,
@@ -310,6 +357,8 @@ function syncInspectorUI() {
       isReadOnlyView: state.kind === 'view',
       selectedCompUid,
       selectedWireUid,
+      wireTraceMode,
+      inspectTrace: activeInspectTrace,
       components,
       wires,
       simResult: lastSimResult
@@ -331,7 +380,23 @@ function syncInspectorUI() {
       },
       onChangeElevation: (comp, targetY) => tryChangeElevation(comp, targetY),
       onRotateSelected: (comp) => tryRotateComponent(comp),
-      onDeleteSelected: deleteSelected
+      onDeleteSelected: deleteSelected,
+      onChangeWireTraceMode: (mode) => {
+        wireTraceMode = mode;
+        syncInspectorUI();
+      },
+      onFocusComp: (compUid) => {
+        selectedCompUid = compUid;
+        selectedWireUid = null;
+        wireTraceMode = 'net';
+        syncInspectorUI();
+      },
+      onFocusWire: (wireUid) => {
+        selectedWireUid = wireUid;
+        selectedCompUid = null;
+        wireTraceMode = 'net';
+        syncInspectorUI();
+      }
     }
   );
 }
@@ -367,14 +432,17 @@ function transitionTo(next: InteractionState) {
   if (next.kind === 'wire-focus') {
     selectedWireUid = next.wireUid;
     selectedCompUid = null;
+    wireTraceMode = 'net';
     statusModeEl.textContent = '导线聚焦中：可直接拖动两端实色杜邦插头改插（点空白处或按 Esc 退出聚焦）';
   } else if (next.kind === 'edit-idle') {
     selectedWireUid = null;
+    wireTraceMode = 'net';
     statusModeEl.textContent =
       '✏️ 编辑模式 (E)：拖拽摆放元件 ｜ 点左侧「杜邦导线」连续连线 ｜ 直接拖动杜邦插头改接';
   } else if (next.kind === 'view') {
+    wireTraceMode = 'net';
     statusModeEl.textContent =
-      '👀 观察模式 (V)：只读点测与仿真演示（点击元件/导线看实时数据，点击开关直接通断）';
+      '👀 观察模式 (V)：点击元件看上下游直连 ｜ 点击导线高亮整条等电位网络（再点一次仅看单线）｜ 点开关直接通断';
   }
 
   if (prevKind === 'wiring' || next.kind === 'wiring') {
@@ -1071,14 +1139,26 @@ domEl.addEventListener('pointermove', (e) => {
       if (hit.wireHits.length > 0 && (hit.compHits.length === 0 || hit.wireHits[0].distance <= hit.compHits[0].distance + 0.1)) {
         hoveredWireUid = hit.wireHits[0].object.userData.wireUid as string;
         const wt = lastSimResult.wires[hoveredWireUid];
-        statusHoverEl.textContent = wt && running ? `导线电流: ${(Math.abs(wt.current) * 1000).toFixed(1)}mA` : '导线（点击查看实时电流）';
+        const isSameSelected = hoveredWireUid === selectedWireUid;
+        const canToggleNet = (activeInspectTrace?.wireNetStats?.wireCount ?? 0) > 1;
+        const toggleHint = isSameSelected
+          ? canToggleNet
+            ? wireTraceMode === 'single'
+              ? '再点一次切换整条等电位网络'
+              : '再点一次仅看单根导线'
+            : '独立导通支路（仅含本线）'
+          : '点击追踪连接';
+        statusHoverEl.textContent =
+          wt && running
+            ? `导线电流: ${(Math.abs(wt.current) * 1000).toFixed(1)}mA · ${toggleHint}`
+            : `导线（${toggleHint}）`;
         domEl.style.cursor = 'pointer';
       } else if (hit.compHits.length > 0) {
         const uid = hit.compHits[0].object.userData.compUid as string;
         const comp = components.find((c) => c.uid === uid);
         const spec = comp ? getCatalogItem(comp.modelId) : null;
         statusHoverEl.textContent = spec
-          ? `${spec.shortName}${spec.kind === 'switch' ? ' · 点击切换通断' : ' · 点击查看参数'}`
+          ? `${spec.shortName}${spec.kind === 'switch' ? ' · 点击切换通断并追踪支路' : ' · 点击查看参数与向外连接'}`
           : '';
         domEl.style.cursor = 'pointer';
       } else {
@@ -1370,8 +1450,17 @@ domEl.addEventListener('pointerup', (e) => {
   switch (state.kind) {
     case 'view': {
       if (hit.wireHits.length > 0 && (hit.compHits.length === 0 || hit.wireHits[0].distance <= hit.compHits[0].distance + 0.1)) {
-        selectedWireUid = hit.wireHits[0].object.userData.wireUid as string;
-        selectedCompUid = null;
+        const clickedWireUid = hit.wireHits[0].object.userData.wireUid as string;
+        if (selectedWireUid === clickedWireUid) {
+          // Toggle between Full Equipotential Net <-> Single Wire ONLY when the net spans >= 2 wires!
+          if ((activeInspectTrace?.wireNetStats?.wireCount ?? 0) > 1) {
+            wireTraceMode = wireTraceMode === 'net' ? 'single' : 'net';
+          }
+        } else {
+          selectedWireUid = clickedWireUid;
+          selectedCompUid = null;
+          wireTraceMode = 'net';
+        }
       } else if (hit.compHits.length > 0) {
         const uid = hit.compHits[0].object.userData.compUid as string;
         const comp = components.find((c) => c.uid === uid);
@@ -1381,10 +1470,12 @@ domEl.addEventListener('pointerup', (e) => {
           }
           selectedCompUid = uid;
           selectedWireUid = null;
+          wireTraceMode = 'net';
         }
       } else {
         selectedCompUid = null;
         selectedWireUid = null;
+        wireTraceMode = 'net';
       }
       syncInspectorUI();
       return;
@@ -1528,6 +1619,7 @@ window.addEventListener('keydown', (e) => {
     } else {
       selectedCompUid = null;
       selectedWireUid = null;
+      wireTraceMode = 'net';
       syncInspectorUI();
     }
     return;
@@ -1597,7 +1689,15 @@ function buildSceneRenderState(): SceneRenderState {
     hoveredWireUid,
     hoveredPlug,
     replugging,
-    allowPlugGrab: state.kind === 'edit-idle' || state.kind === 'wire-focus'
+    allowPlugGrab: state.kind === 'edit-idle' || state.kind === 'wire-focus',
+    inspectTrace:
+      state.kind === 'view' && activeInspectTrace
+        ? {
+            primaryCompUids: activeInspectTrace.primaryCompUids,
+            neighborCompUids: activeInspectTrace.neighborCompUids,
+            highlightedWireUids: activeInspectTrace.highlightedWireUids
+          }
+        : null
   };
 }
 

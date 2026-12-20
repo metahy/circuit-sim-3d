@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { BREADBOARD_400_HOLES, BREADBOARD_TOP_Y } from './breadboard';
 import { PITCH } from './catalog';
 import { SimComponentInstance, SimPartCatalogItem, SimWireInstance, WireEndpoint } from './types';
@@ -85,7 +86,181 @@ export interface SharedSceneAssets {
   dupontPinMat: THREE.Material;
   breadboardHoleGeo: THREE.BufferGeometry;
   breadboardHoleMat: THREE.Material;
+  geoCache: Map<string, THREE.BufferGeometry>;
+  texCache: Map<string, THREE.CanvasTexture>;
   sharedSet: Set<THREE.BufferGeometry | THREE.Material | THREE.Texture>;
+}
+
+function getCachedGeo(
+  assets: SharedSceneAssets,
+  key: string,
+  factory: () => THREE.BufferGeometry
+): THREE.BufferGeometry {
+  let geo = assets.geoCache.get(key);
+  if (!geo) {
+    geo = factory();
+    assets.geoCache.set(key, geo);
+    assets.sharedSet.add(geo);
+  }
+  return geo;
+}
+
+function getCachedTex(
+  assets: SharedSceneAssets,
+  key: string,
+  factory: () => THREE.CanvasTexture
+): THREE.CanvasTexture {
+  let tex = assets.texCache.get(key);
+  if (!tex) {
+    tex = factory();
+    assets.texCache.set(key, tex);
+    assets.sharedSet.add(tex);
+  }
+  return tex;
+}
+
+/**
+ * Single-shell dumbbell ceramic resistor body via LatheGeometry (zero internal end-cap disks!).
+ * V coordinate is normalized linearly along the axial Y span [-halfL, +halfL] -> [0, 1]
+ * so color bands paint onto exact axial positions with 360-degree symmetrical translucency.
+ */
+function buildResistorLatheGeo(rBody: number, bodyLen: number): THREE.BufferGeometry {
+  const halfL = bodyLen * 0.47;
+  const rCap = rBody * 1.12;
+  const rLead = 0.024;
+  const yNeck = bodyLen * 0.27;
+  const yCapStart = bodyLen * 0.34;
+  const yCapEnd = bodyLen * 0.43;
+
+  const pts: THREE.Vector2[] = [
+    new THREE.Vector2(rLead, -halfL),
+    new THREE.Vector2(rCap * 0.72, -halfL),
+    new THREE.Vector2(rCap * 0.96, -halfL + 0.015),
+    new THREE.Vector2(rCap, -yCapEnd),
+    new THREE.Vector2(rCap, -yCapStart),
+    new THREE.Vector2((rCap + rBody) * 0.5, -(yCapStart + yNeck) * 0.5),
+    new THREE.Vector2(rBody, -yNeck),
+    new THREE.Vector2(rBody, 0),
+    new THREE.Vector2(rBody, yNeck),
+    new THREE.Vector2((rCap + rBody) * 0.5, (yCapStart + yNeck) * 0.5),
+    new THREE.Vector2(rCap, yCapStart),
+    new THREE.Vector2(rCap, yCapEnd),
+    new THREE.Vector2(rCap * 0.96, halfL - 0.015),
+    new THREE.Vector2(rCap * 0.72, halfL),
+    new THREE.Vector2(rLead, halfL)
+  ];
+
+  const geo = new THREE.LatheGeometry(pts, 20);
+  const posAttr = geo.attributes.position;
+  const uvAttr = geo.attributes.uv;
+  const invSpan = 1 / (halfL * 2);
+  for (let i = 0; i < posAttr.count; i++) {
+    const y = posAttr.getY(i);
+    uvAttr.setY(i, Math.max(0, Math.min(1, (y + halfL) * invSpan)));
+  }
+  uvAttr.needsUpdate = true;
+  return geo;
+}
+
+/** Procedural resistor ceramic + 4 color-band CanvasTexture (cached per color signature!) */
+function createResistorBandTexture(bodyHex: number, bands: number[], bodyLen: number): THREE.CanvasTexture {
+  const w = 64;
+  const h = 256;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d')!;
+
+  const toCss = (hex: number) => `#${hex.toString(16).padStart(6, '0')}`;
+  ctx.fillStyle = toCss(bodyHex);
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle axial shading near the bulbous end caps for realistic ceramic depth
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0.0, 'rgba(0,0,0,0.14)');
+  grad.addColorStop(0.14, 'rgba(255,255,255,0.06)');
+  grad.addColorStop(0.5, 'rgba(255,255,255,0.0)');
+  grad.addColorStop(0.86, 'rgba(255,255,255,0.06)');
+  grad.addColorStop(1.0, 'rgba(0,0,0,0.14)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  const halfL = bodyLen * 0.47;
+  const bandXs = [-0.24, -0.09, 0.06, 0.24].map((t) => t * (bodyLen / 0.62));
+  const bandWidthFrac = 0.056 / (halfL * 2);
+
+  bands.forEach((hex, idx) => {
+    if (idx >= bandXs.length) return;
+    const vCenter = (bandXs[idx] + halfL) / (halfL * 2);
+    // CanvasTexture default flipY=true: v=0 maps to bottom (y=h), v=1 maps to top (y=0)
+    const yCenter = (1 - vCenter) * h;
+    const bh = Math.max(4, bandWidthFrac * h);
+    ctx.fillStyle = toCss(hex);
+    ctx.fillRect(0, yCenter - bh * 0.5, w, bh);
+  });
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/** Single-shell 5mm LED epoxy body via LatheGeometry (flange + cylinder + hemisphere, zero internal seams!) */
+function buildLedDomeLatheGeo(rFlange: number, rDome: number, flangeH: number, cylH: number): THREE.BufferGeometry {
+  const pts: THREE.Vector2[] = [
+    new THREE.Vector2(0.001, 0),
+    new THREE.Vector2(rFlange, 0),
+    new THREE.Vector2(rFlange, flangeH),
+    new THREE.Vector2(rDome, flangeH),
+    new THREE.Vector2(rDome, flangeH + cylH)
+  ];
+  const arcSteps = 12;
+  for (let i = 1; i <= arcSteps; i++) {
+    const theta = (i / arcSteps) * (Math.PI * 0.5);
+    pts.push(new THREE.Vector2(Math.max(0.0005, rDome * Math.cos(theta)), flangeH + cylH + rDome * Math.sin(theta)));
+  }
+  return new THREE.LatheGeometry(pts, 22);
+}
+
+/** Electrolytic capacitor sleeve texture with built-in white negative polarity stripe aligned to +Z (u=0/1)! */
+function createElectrolyticCapTexture(shortName: string): THREE.CanvasTexture {
+  const w = 256;
+  const h = 128;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d')!;
+
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, 0, w, h);
+
+  // White negative stripe centered right at u=0 / u=1 (+Z facing the negative lead!)
+  const stripeHalfW = Math.round(w * 0.055);
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(0, 0, stripeHalfW, h);
+  ctx.fillRect(w - stripeHalfW, 0, stripeHalfW, h);
+
+  // Dark minus dashes down the negative stripe seam
+  ctx.fillStyle = '#0f172a';
+  for (const frac of [0.24, 0.5, 0.76]) {
+    ctx.fillRect(0, h * frac - 4, stripeHalfW * 0.55, 8);
+    ctx.fillRect(w - stripeHalfW * 0.55, h * frac - 4, stripeHalfW * 0.55, 8);
+  }
+
+  // Crisp capacitance label on the opposite face (u=0.5)
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#fbbf24';
+  ctx.font = 'bold 28px monospace';
+  ctx.fillText(shortName, w * 0.5, h * 0.38);
+  ctx.fillStyle = '#cbd5e1';
+  ctx.font = '600 18px monospace';
+  ctx.fillText('— 负极', w * 0.5, h * 0.68);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
 }
 
 export function createTextCanvas(
@@ -94,24 +269,31 @@ export function createTextCanvas(
   fg: string,
   accent: string,
   w = 256,
-  h = 128
+  h = 128,
+  assets?: SharedSceneAssets
 ): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  const ctx = c.getContext('2d')!;
-  ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, w, h);
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  lines.forEach((line, i) => {
-    ctx.fillStyle = i === 0 ? accent : fg;
-    ctx.font = i === 0 ? 'bold 34px monospace' : '600 22px monospace';
-    ctx.fillText(line, w / 2, ((i + 1) / (lines.length + 1)) * h);
-  });
-  const tex = new THREE.CanvasTexture(c);
-  tex.anisotropy = 4;
-  return tex;
+  const build = () => {
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    lines.forEach((line, i) => {
+      ctx.fillStyle = i === 0 ? accent : fg;
+      ctx.font = i === 0 ? 'bold 34px monospace' : '600 22px monospace';
+      ctx.fillText(line, w / 2, ((i + 1) / (lines.length + 1)) * h);
+    });
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    return tex;
+  };
+  if (!assets) return build();
+  const key = `txt:${lines.join('|')}:${bg}:${fg}:${accent}:${w}x${h}`;
+  return getCachedTex(assets, key, build);
 }
 
 export function createProbeHaloTexture(): THREE.CanvasTexture {
@@ -310,6 +492,8 @@ export function createSharedSceneAssets(): SharedSceneAssets {
     dupontPinMat,
     breadboardHoleGeo,
     breadboardHoleMat,
+    geoCache: new Map<string, THREE.BufferGeometry>(),
+    texCache: new Map<string, THREE.CanvasTexture>(),
     sharedSet
   };
 }
@@ -467,7 +651,8 @@ export function buildComponentNode(
         '#fbbf24',
         '#f8fafc',
         256,
-        128
+        128,
+        assets
       );
       const sideMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.4, metalness: 0.25 });
       const topMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.35, metalness: 0.18 });
@@ -489,28 +674,32 @@ export function buildComponentNode(
       goldBand.position.set(mainLen * 0.5, h * 0.5, 0);
       trackBody(goldBand);
     } else {
-      // Open-top 2×AA (3V) or 2×18650 (7.4V) holder cradle with visible cylindrical cells inside!
+      // Open-top 2×AA (3V) or 2×18650 (7.4V) holder cradle (merged into 1 clean geometry, 6 -> 1 Draw Call!)
       const is18650 = spec.modelId === 'bat-2s';
       const trayMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.55 });
       const wallT = 0.12;
-
-      const baseTray = new THREE.Mesh(new THREE.BoxGeometry(boxW, h * 0.24, d), trayMat);
-      baseTray.position.set(0, h * 0.12, 0);
-      trackBody(baseTray);
-
-      for (const sz of [-1, 1]) {
-        const sideWall = new THREE.Mesh(new THREE.BoxGeometry(boxW, h * 0.76, wallT), trayMat);
-        sideWall.position.set(0, h * 0.38, sz * (d * 0.5 - wallT * 0.5));
-        trackBody(sideWall);
-      }
-      for (const sx of [-1, 1]) {
-        const endWall = new THREE.Mesh(new THREE.BoxGeometry(wallT * 1.4, h * 0.85, d), trayMat);
-        endWall.position.set(sx * (boxW * 0.5 - wallT * 0.7), h * 0.425, 0);
-        trackBody(endWall);
-      }
-      const midDivider = new THREE.Mesh(new THREE.BoxGeometry(boxW - wallT * 2.5, h * 0.52, wallT * 0.7), trayMat);
-      midDivider.position.set(0, h * 0.32, 0);
-      trackBody(midDivider, false);
+      const trayGeoKey = `bat-tray:${boxW.toFixed(3)}:${h.toFixed(3)}:${d.toFixed(3)}`;
+      const trayGeo = getCachedGeo(assets, trayGeoKey, () => {
+        const parts: THREE.BufferGeometry[] = [];
+        const addBox = (bw: number, bh: number, bd: number, tx: number, ty: number, tz: number) => {
+          const g = new THREE.BoxGeometry(bw, bh, bd);
+          g.translate(tx, ty, tz);
+          parts.push(g);
+        };
+        addBox(boxW, h * 0.24, d, 0, h * 0.12, 0);
+        for (const sz of [-1, 1]) {
+          addBox(boxW, h * 0.76, wallT, 0, h * 0.38, sz * (d * 0.5 - wallT * 0.5));
+        }
+        for (const sx of [-1, 1]) {
+          addBox(wallT * 1.4, h * 0.85, d, sx * (boxW * 0.5 - wallT * 0.7), h * 0.425, 0);
+        }
+        addBox(boxW - wallT * 2.5, h * 0.52, wallT * 0.7, 0, h * 0.32, 0);
+        const merged = mergeGeometries(parts, false)!;
+        parts.forEach((g) => g.dispose());
+        return merged;
+      });
+      const trayMesh = new THREE.Mesh(trayGeo, trayMat);
+      trackBody(trayMesh);
 
       // Two cylindrical cells nestled inside the holder, proportioned cleanly to spec.size!
       const cellR = Math.min(h * 0.34, d * 0.21);
@@ -522,33 +711,43 @@ export function buildComponentNode(
         '#e2e8f0',
         '#ffffff',
         256,
-        96
+        96,
+        assets
       );
       const cellSideMat = new THREE.MeshStandardMaterial({ map: cellTex, roughness: 0.32, metalness: 0.18 });
       const metalCapMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.9, roughness: 0.2 });
       const copperMat = new THREE.MeshStandardMaterial({ color: 0xd97706, metalness: 0.75, roughness: 0.28 });
+      const cellGeo = getCachedGeo(assets, `bat-cell:${cellR.toFixed(3)}:${cellLen.toFixed(3)}`, () => {
+        const g = new THREE.CylinderGeometry(cellR, cellR, cellLen, 20);
+        g.rotateZ(Math.PI / 2);
+        return g;
+      });
+      const btnGeo = getCachedGeo(assets, `bat-btn:${cellR.toFixed(3)}`, () => {
+        const g = new THREE.CylinderGeometry(cellR * 0.36, cellR * 0.36, 0.06, 12);
+        g.rotateZ(Math.PI / 2);
+        return g;
+      });
+      const aaBandGeo = !is18650
+        ? getCachedGeo(assets, `bat-aab:${cellR.toFixed(3)}:${cellLen.toFixed(3)}`, () => {
+            // openEnded=true so no inner solid disks appear when translucent!
+            const g = new THREE.CylinderGeometry(cellR + 0.005, cellR + 0.005, cellLen * 0.24, 20, 1, true);
+            g.rotateZ(Math.PI / 2);
+            return g;
+          })
+        : null;
 
       for (const sz of [-1, 1]) {
         const cz = sz * (d * 0.24);
-        const cell = new THREE.Mesh(
-          new THREE.CylinderGeometry(cellR, cellR, cellLen, 20),
-          [cellSideMat, metalCapMat, metalCapMat]
-        );
-        cell.rotation.z = Math.PI / 2;
+        const cell = new THREE.Mesh(cellGeo, [cellSideMat, metalCapMat, metalCapMat]);
         cell.position.set(0, cellY, cz);
         trackBody(cell);
 
-        const btn = new THREE.Mesh(new THREE.CylinderGeometry(cellR * 0.36, cellR * 0.36, 0.06, 12), metalCapMat);
-        btn.rotation.z = Math.PI / 2;
+        const btn = new THREE.Mesh(btnGeo, metalCapMat);
         btn.position.set(sz * (cellLen * 0.5 + 0.025), cellY, cz);
         group.add(btn);
 
-        if (!is18650) {
-          const band = new THREE.Mesh(
-            new THREE.CylinderGeometry(cellR + 0.006, cellR + 0.006, cellLen * 0.24, 20),
-            copperMat
-          );
-          band.rotation.z = Math.PI / 2;
+        if (aaBandGeo) {
+          const band = new THREE.Mesh(aaBandGeo, copperMat);
           band.position.set(sz * (cellLen * 0.36), cellY, cz);
           trackBody(band, false);
         }
@@ -602,7 +801,7 @@ export function buildComponentNode(
     const bodyD = spec.size.d;
     const tabH = (spec.size.h - pinTopY) * 0.38;
 
-    const regTex = createTextCanvas(['LM7805', 'IN GND 5V'], '#0f172a', '#93c5fd', '#f8fafc', 256, 128);
+    const regTex = createTextCanvas(['LM7805', 'IN GND 5V'], '#0f172a', '#93c5fd', '#f8fafc', 256, 128, assets);
     const bodySideMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.45 });
     const bodyFrontMat = new THREE.MeshStandardMaterial({ map: regTex, roughness: 0.38 });
     const body = new THREE.Mesh(new THREE.BoxGeometry(bodyW, bodyH, bodyD), [
@@ -707,43 +906,50 @@ export function buildComponentNode(
     const rBody = is1W ? 0.12 : 0.092;
     const bodyLen = is1W ? 0.68 : 0.58;
     const bodyHex = is1W ? 0x38bdf8 : 0xe7c697;
-    const bodyMat = new THREE.MeshStandardMaterial({ color: bodyHex, roughness: 0.48 });
+    const bands = spec.resistorBands ?? [0xdc2626, 0xdc2626, 0x92400e, 0xf59e0b];
     // On breadboard: raised with 90° bent vertical legs plugging into holes.
     // Off breadboard (desk / chassis / upper deck): lies flat on the surface with straight axial leads!
     const axisY = isPluggedOnBoard ? pinTopY : rBody * 1.12;
 
-    // Classic axial resistor ceramic cylinder + bulbous end caps
-    const body = new THREE.Mesh(new THREE.CylinderGeometry(rBody, rBody, bodyLen * 0.72, 16), bodyMat);
-    body.rotation.z = Math.PI / 2;
+    // Single-shell LatheGeometry ceramic body + cached procedural color-band texture:
+    // 7 meshes -> 1 mesh, ZERO internal color-band disks, 360-degree symmetrical translucency!
+    const bodyGeo = getCachedGeo(assets, `res-lathe:${rBody}:${bodyLen}`, () =>
+      buildResistorLatheGeo(rBody, bodyLen)
+    );
+    const bandTex = getCachedTex(assets, `res-tex:${bodyHex}:${bands.join(',')}:${bodyLen}`, () =>
+      createResistorBandTexture(bodyHex, bands, bodyLen)
+    );
+    const bodyMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: bandTex,
+      roughness: 0.44
+    });
+    const body = new THREE.Mesh(bodyGeo, bodyMat);
+    // Rotate -90° around Z so Lathe +Y aligns with +X (bands 0..3 read left -> right!)
+    body.rotation.z = -Math.PI / 2;
     body.position.set(0, axisY, 0);
     trackBody(body);
 
-    for (const sx of [-1, 1]) {
-      const cap = new THREE.Mesh(new THREE.CylinderGeometry(rBody * 1.12, rBody * 1.12, bodyLen * 0.18, 16), bodyMat);
-      cap.rotation.z = Math.PI / 2;
-      cap.position.set(sx * (bodyLen * 0.38), axisY, 0);
-      trackBody(cap, false, true);
-    }
-
-    const bands = spec.resistorBands ?? [0xdc2626, 0xdc2626, 0x92400e, 0xf59e0b];
-    const bandXs = [-0.24, -0.09, 0.06, 0.24].map((t) => t * (bodyLen / 0.62));
-    bands.forEach((hex, idx) => {
-      const b = new THREE.Mesh(
-        new THREE.CylinderGeometry(rBody + 0.006, rBody + 0.006, 0.055, 16),
-        new THREE.MeshStandardMaterial({ color: hex, roughness: 0.35, metalness: idx === 3 ? 0.8 : 0.1 })
-      );
-      b.rotation.z = Math.PI / 2;
-      b.position.set(bandXs[idx], axisY, 0);
-      trackBody(b, false);
-    });
-
-    // Seamless horizontal axial wire + rounded end caps meeting both pin positions
+    // Exterior horizontal lead segments (exit cleanly from both ends without piercing inside the ceramic belly!)
     const wireMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.9, roughness: 0.2 });
-    const spanX = Math.abs(spec.pins[1].gx - spec.pins[0].gx) * PITCH;
-    const leadBar = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, spanX, 10), wireMat);
-    leadBar.rotation.z = Math.PI / 2;
-    leadBar.position.set(0, axisY, 0);
-    group.add(leadBar);
+    const halfBody = bodyLen * 0.46;
+    const pinHalfSpan = Math.abs(spec.pins[1].gx - spec.pins[0].gx) * PITCH * 0.5;
+    const stubLen = Math.max(0.05, pinHalfSpan - halfBody + 0.02);
+    const leadsGeo = getCachedGeo(assets, `res-leads:${pinHalfSpan.toFixed(3)}:${halfBody.toFixed(3)}`, () => {
+      const parts: THREE.BufferGeometry[] = [];
+      for (const sx of [-1, 1]) {
+        const g = new THREE.CylinderGeometry(0.026, 0.026, stubLen, 10);
+        g.rotateZ(Math.PI / 2);
+        g.translate(sx * (pinHalfSpan - stubLen * 0.5), 0, 0);
+        parts.push(g);
+      }
+      const merged = mergeGeometries(parts, false)!;
+      parts.forEach((g) => g.dispose());
+      return merged;
+    });
+    const leadMesh = new THREE.Mesh(leadsGeo, wireMat);
+    leadMesh.position.set(0, axisY, 0);
+    group.add(leadMesh);
 
     for (const p of spec.pins) {
       const elbow = new THREE.Mesh(assets.pinElbowGeo, wireMat);
@@ -753,39 +959,28 @@ export function buildComponentNode(
   } else if (spec.kind === 'capacitor') {
     const pinTopY = spec.pins[0]?.pinY ?? 0.20;
     if (spec.polarized) {
-      // True-scale radial electrolytic can (Ø6.3×11mm for 100µF, Ø10×16mm for 1000µF)
-      // centered cleanly over its pins so BOTH vertical leads exit directly out of the bottom rubber bung!
+      // Single-cylinder radial electrolytic can with cached sleeve texture (built-in white negative stripe at +Z!)
+      // 3 meshes -> 1 mesh, eliminating internal white-box & bottom-bung translucency artifacts!
       const r = spec.size.w * 0.5;
       const canH = spec.size.h - pinTopY;
-      const capTex = createTextCanvas([spec.shortName, '— 负极'], '#0f172a', '#cbd5e1', '#fbbf24');
-      const body = new THREE.Mesh(new THREE.CylinderGeometry(r, r, canH, 24), [
-        new THREE.MeshStandardMaterial({ map: capTex, roughness: 0.35 }),
+      const capTex = getCachedTex(assets, `ecap-tex:${spec.shortName}`, () =>
+        createElectrolyticCapTexture(spec.shortName)
+      );
+      const canGeo = getCachedGeo(assets, `ecap-geo:${r.toFixed(3)}:${canH.toFixed(3)}`, () =>
+        new THREE.CylinderGeometry(r, r, canH, 24)
+      );
+      const body = new THREE.Mesh(canGeo, [
+        new THREE.MeshStandardMaterial({ color: 0xffffff, map: capTex, roughness: 0.35 }),
         new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.2, metalness: 0.92 }),
-        new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.85 })
+        new THREE.MeshStandardMaterial({ color: 0x18181b, roughness: 0.88 })
       ]);
       body.position.set(bcX, pinTopY + canH * 0.5, bcZ);
       trackBody(body);
-
-      // Black rubber bottom seal disk visibly bridging the can underside into the 2 leads
-      const bung = new THREE.Mesh(
-        new THREE.CylinderGeometry(r * 0.9, r * 0.9, 0.05, 20),
-        new THREE.MeshStandardMaterial({ color: 0x18181b, roughness: 0.9 })
-      );
-      bung.position.set(bcX, pinTopY + 0.01, bcZ);
-      trackBody(bung, false);
-
-      // Iconic white negative polarity stripe facing the negative (+Z) lead
-      const stripe = new THREE.Mesh(
-        new THREE.BoxGeometry(r * 0.34, canH * 0.92, 0.04),
-        new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.4 })
-      );
-      stripe.position.set(bcX, pinTopY + canH * 0.5, bcZ + r - 0.005);
-      trackBody(stripe, false);
     } else {
       // True-scale 104 ceramic disc (Ø4.8mm × 2.4mm) centered at x=+0.14 with dipped orange leg boots!
       const r = spec.size.w * 0.5;
       const thick = spec.size.d;
-      const discTex = createTextCanvas(['104'], '#f59e0b', '#1e293b', '#1e293b', 128, 128);
+      const discTex = createTextCanvas(['104'], '#f59e0b', '#1e293b', '#1e293b', 128, 128, assets);
       const discMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.35 });
       const faceMat = new THREE.MeshStandardMaterial({ map: discTex, roughness: 0.35 });
       const disc = new THREE.Mesh(new THREE.CylinderGeometry(r, r, thick, 20), [discMat, faceMat, faceMat]);
@@ -803,7 +998,7 @@ export function buildComponentNode(
       }
     }
   } else if (spec.kind === 'led') {
-    // Sleek 5mm LED centered directly over its 1-pitch (2.54mm) legs — with crisp ON/OFF optical contrast!
+    // Seamless single-shell 5mm LED epoxy body via LatheGeometry (3 overlapping translucent meshes -> 1!)
     const pinTopY = spec.pins[0]?.pinY ?? 0.16;
     const rFlange = spec.size.w * 0.5;
     const rDome = rFlange * 0.86;
@@ -824,31 +1019,28 @@ export function buildComponentNode(
       opacity: 0.84
     });
 
-    // Bottom epoxy flange rim (both legs enter directly inside this base — zero gap!)
-    const flange = new THREE.Mesh(new THREE.CylinderGeometry(rFlange, rFlange, flangeH, 20), ledDomeMat);
-    flange.position.set(bcX, pinTopY + flangeH * 0.5, bcZ);
-    trackBody(flange);
-
-    // Cylindrical body + hemispherical lens top
-    const domeCyl = new THREE.Mesh(new THREE.CylinderGeometry(rDome, rDome, cylH, 20), ledDomeMat);
-    domeCyl.position.set(bcX, pinTopY + flangeH + cylH * 0.5, bcZ);
-    trackBody(domeCyl);
-
-    const domeTop = new THREE.Mesh(
-      new THREE.SphereGeometry(rDome, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.5),
-      ledDomeMat
+    const domeGeo = getCachedGeo(
+      assets,
+      `led-lathe:${rFlange.toFixed(3)}:${rDome.toFixed(3)}:${flangeH.toFixed(3)}:${cylH.toFixed(3)}`,
+      () => buildLedDomeLatheGeo(rFlange, rDome, flangeH, cylH)
     );
-    domeTop.position.set(bcX, pinTopY + flangeH + cylH, bcZ);
-    trackBody(domeTop);
+    const domeMesh = new THREE.Mesh(domeGeo, ledDomeMat);
+    domeMesh.position.set(bcX, pinTopY, bcZ);
+    trackBody(domeMesh);
 
     // Internal metallic anode/cathode lead-frame posts visible inside the translucent LED epoxy!
     const innerLeadMat = new THREE.MeshStandardMaterial({ color: 0xb8c4d4, metalness: 0.88, roughness: 0.25 });
-    const postAnode = new THREE.Mesh(new THREE.BoxGeometry(0.045, cylH * 0.72, 0.03), innerLeadMat);
-    postAnode.position.set(0, pinTopY + flangeH + cylH * 0.34, 0);
-    group.add(postAnode);
-    const anvilCathode = new THREE.Mesh(new THREE.BoxGeometry(0.085, cylH * 0.72, 0.035), innerLeadMat);
-    anvilCathode.position.set(PITCH, pinTopY + flangeH + cylH * 0.34, 0);
-    group.add(anvilCathode);
+    const innerLeadGeo = getCachedGeo(assets, `led-leads:${cylH.toFixed(3)}`, () => {
+      const a = new THREE.BoxGeometry(0.045, cylH * 0.72, 0.03);
+      a.translate(0, pinTopY + flangeH + cylH * 0.34, 0);
+      const c = new THREE.BoxGeometry(0.085, cylH * 0.72, 0.035);
+      c.translate(PITCH, pinTopY + flangeH + cylH * 0.34, 0);
+      const merged = mergeGeometries([a, c], false)!;
+      a.dispose();
+      c.dispose();
+      return merged;
+    });
+    group.add(new THREE.Mesh(innerLeadGeo, innerLeadMat));
 
     // Subtle dark cathode flat-edge indicator on the right (+X) rim
     const cathMark = new THREE.Mesh(
@@ -1025,35 +1217,54 @@ export function buildComponentNode(
       trackBody(edge, false);
     }
 
-    // 4 Brass M3 hexagonal standoffs + top stainless screw heads
+    // 4 Brass M3 hexagonal standoffs (kept separate so cross-layer wires pass cleanly underneath!)
+    // + 4 top stainless screw heads merged into 1 Draw Call
     const brassMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.86, roughness: 0.24 });
     const screwMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.92, roughness: 0.2 });
     const pxOff = w * 0.5 - 0.36;
     const pzOff = d * 0.5 - 0.32;
+    const postGeo = getCachedGeo(assets, `deck-post:${legH.toFixed(3)}`, () =>
+      new THREE.CylinderGeometry(0.11, 0.11, legH, 6)
+    );
     for (const sx of [-1, 1]) {
       for (const sz of [-1, 1]) {
-        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, legH, 6), brassMat);
+        const post = new THREE.Mesh(postGeo, brassMat);
         post.position.set(sx * pxOff, legH * 0.5, sz * pzOff);
         trackBody(post);
-
-        const screw = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.05, 12), screwMat);
-        screw.position.set(sx * pxOff, h + 0.02, sz * pzOff);
-        group.add(screw);
       }
     }
+    const screwsGeo = getCachedGeo(assets, `deck-screws:${pxOff.toFixed(3)}:${pzOff.toFixed(3)}:${h.toFixed(3)}`, () => {
+      const parts: THREE.BufferGeometry[] = [];
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          const g = new THREE.CylinderGeometry(0.12, 0.12, 0.05, 12);
+          g.translate(sx * pxOff, h + 0.02, sz * pzOff);
+          parts.push(g);
+        }
+      }
+      const merged = mergeGeometries(parts, false)!;
+      parts.forEach((g) => g.dispose());
+      return merged;
+    });
+    group.add(new THREE.Mesh(screwsGeo, screwMat));
   } else if (spec.kind === 'wheel') {
     // True-scale Ø65mm × 26mm Rubber Drive Tire + Yellow 5-Spoke Rim
+    // Merged spokes (5->1) and merged treads (14->1) with cached geometries: 22 -> 5 Draw Calls per wheel!
     const rOuter = spec.size.h * 0.5;
     const tireW = spec.size.w;
     rotorGroup = new THREE.Group();
     rotorGroup.position.set(0, rOuter, 0);
     rotorAxis = 'x';
 
+    const tireGeo = getCachedGeo(assets, `wheel-tire:${rOuter.toFixed(3)}:${tireW.toFixed(3)}`, () => {
+      const g = new THREE.CylinderGeometry(rOuter, rOuter, tireW, 32);
+      g.rotateZ(Math.PI / 2);
+      return g;
+    });
     const tire = new THREE.Mesh(
-      new THREE.CylinderGeometry(rOuter, rOuter, tireW, 32),
+      tireGeo,
       new THREE.MeshStandardMaterial({ color: 0x18181b, roughness: 0.88 })
     );
-    tire.rotation.z = Math.PI / 2;
     tire.castShadow = true;
     tire.receiveShadow = true;
     tire.userData = { hitKind: 'comp', compUid: comp.uid };
@@ -1064,39 +1275,55 @@ export function buildComponentNode(
     rotorGroup.add(tire);
 
     const rRim = rOuter * 0.64;
+    const rimGeo = getCachedGeo(assets, `wheel-rim:${rRim.toFixed(3)}:${tireW.toFixed(3)}`, () => {
+      const g = new THREE.CylinderGeometry(rRim, rRim, tireW + 0.06, 24);
+      g.rotateZ(Math.PI / 2);
+      return g;
+    });
     const rim = new THREE.Mesh(
-      new THREE.CylinderGeometry(rRim, rRim, tireW + 0.06, 24),
+      rimGeo,
       new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.35, metalness: 0.15 })
     );
-    rim.rotation.z = Math.PI / 2;
     bodyMeshes.push(rim);
     originalColors.set(rim.material as THREE.Material, 0xfacc15);
     rotorGroup.add(rim);
 
-    const spokeMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.5 });
-    for (let k = 0; k < 5; k++) {
-      const ang = (k / 5) * Math.PI * 2;
-      const spoke = new THREE.Mesh(new THREE.BoxGeometry(tireW + 0.1, rRim * 0.72, rRim * 0.18), spokeMat);
-      spoke.position.set(0, Math.cos(ang) * rRim * 0.44, Math.sin(ang) * rRim * 0.44);
-      spoke.rotation.x = ang;
-      rotorGroup.add(spoke);
-    }
+    const spokesGeo = getCachedGeo(assets, `wheel-spokes:${rRim.toFixed(3)}:${tireW.toFixed(3)}`, () => {
+      const parts: THREE.BufferGeometry[] = [];
+      for (let k = 0; k < 5; k++) {
+        const ang = (k / 5) * Math.PI * 2;
+        const g = new THREE.BoxGeometry(tireW + 0.1, rRim * 0.72, rRim * 0.18);
+        g.rotateX(ang);
+        g.translate(0, Math.cos(ang) * rRim * 0.44, Math.sin(ang) * rRim * 0.44);
+        parts.push(g);
+      }
+      const merged = mergeGeometries(parts, false)!;
+      parts.forEach((g) => g.dispose());
+      return merged;
+    });
+    rotorGroup.add(new THREE.Mesh(spokesGeo, new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.5 })));
 
-    const treadMat = new THREE.MeshStandardMaterial({ color: 0x27272a, roughness: 0.92 });
-    for (let k = 0; k < 14; k++) {
-      const ang = (k / 14) * Math.PI * 2;
-      const lug = new THREE.Mesh(new THREE.BoxGeometry(tireW * 0.94, 0.055, 0.11), treadMat);
-      lug.position.set(0, Math.cos(ang) * (rOuter + 0.015), Math.sin(ang) * (rOuter + 0.015));
-      lug.rotation.x = ang;
-      rotorGroup.add(lug);
-    }
+    const treadsGeo = getCachedGeo(assets, `wheel-treads:${rOuter.toFixed(3)}:${tireW.toFixed(3)}`, () => {
+      const parts: THREE.BufferGeometry[] = [];
+      for (let k = 0; k < 14; k++) {
+        const ang = (k / 14) * Math.PI * 2;
+        const g = new THREE.BoxGeometry(tireW * 0.94, 0.055, 0.11);
+        g.rotateX(ang);
+        g.translate(0, Math.cos(ang) * (rOuter + 0.015), Math.sin(ang) * (rOuter + 0.015));
+        parts.push(g);
+      }
+      const merged = mergeGeometries(parts, false)!;
+      parts.forEach((g) => g.dispose());
+      return merged;
+    });
+    rotorGroup.add(new THREE.Mesh(treadsGeo, new THREE.MeshStandardMaterial({ color: 0x27272a, roughness: 0.92 })));
 
-    const hub = new THREE.Mesh(
-      new THREE.CylinderGeometry(rOuter * 0.15, rOuter * 0.15, tireW + 0.08, 14),
-      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.9, roughness: 0.2 })
-    );
-    hub.rotation.z = Math.PI / 2;
-    rotorGroup.add(hub);
+    const hubGeo = getCachedGeo(assets, `wheel-hub:${rOuter.toFixed(3)}:${tireW.toFixed(3)}`, () => {
+      const g = new THREE.CylinderGeometry(rOuter * 0.15, rOuter * 0.15, tireW + 0.08, 14);
+      g.rotateZ(Math.PI / 2);
+      return g;
+    });
+    rotorGroup.add(new THREE.Mesh(hubGeo, new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.9, roughness: 0.2 })));
     group.add(rotorGroup);
   } else if (spec.kind === 'axle') {
     const rodLen = spec.size.d;
@@ -1118,13 +1345,19 @@ export function buildComponentNode(
     originalColors.set(rod.material as THREE.Material, 0xdbeafe);
     rotorGroup.add(rod);
 
-    const clipMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.82, roughness: 0.25 });
-    for (const cz of [-rodLen * 0.42, 0, rodLen * 0.42]) {
-      const collar = new THREE.Mesh(new THREE.CylinderGeometry(rodR * 1.6, rodR * 1.6, 0.11, 14), clipMat);
-      collar.rotation.x = Math.PI / 2;
-      collar.position.set(0, 0, cz);
-      rotorGroup.add(collar);
-    }
+    const collarsGeo = getCachedGeo(assets, `axle-collars:${rodLen.toFixed(3)}`, () => {
+      const parts: THREE.BufferGeometry[] = [];
+      for (const cz of [-rodLen * 0.42, 0, rodLen * 0.42]) {
+        const g = new THREE.CylinderGeometry(rodR * 1.6, rodR * 1.6, 0.11, 14);
+        g.rotateX(Math.PI / 2);
+        g.translate(0, 0, cz);
+        parts.push(g);
+      }
+      const merged = mergeGeometries(parts, false)!;
+      parts.forEach((g) => g.dispose());
+      return merged;
+    });
+    rotorGroup.add(new THREE.Mesh(collarsGeo, new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.82, roughness: 0.25 })));
     const keyMarker = new THREE.Mesh(
       new THREE.BoxGeometry(0.05, rodR * 2.4, 0.45),
       new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.3 })

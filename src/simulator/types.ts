@@ -163,4 +163,10 @@ export interface SceneRenderState {
   hoveredPlug: { wireUid: string; end: 'from' | 'to' } | null;
   replugging: { wireUid: string; movingEnd: 'from' | 'to' } | null;
   allowPlugGrab: boolean;
+  /** Observation-mode 3-tier connectivity highlight (primary=100%, 1-hop neighbor=~65%, rest=~20%) */
+  inspectTrace?: {
+    primaryCompUids: Set<string>;
+    neighborCompUids: Set<string>;
+    highlightedWireUids: Set<string>;
+  } | null;
 }

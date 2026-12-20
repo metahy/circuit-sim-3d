@@ -889,3 +889,121 @@ body,
   font-size: 11.5px;
   color: #cbd5e1;
 }
+
+/* Observation-mode connectivity trace panel */
+.trace-box {
+  background: rgba(14, 165, 233, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 8px;
+  padding: 8px 9px;
+  margin-bottom: 12px;
+}
+
+.trace-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #e0f2fe;
+}
+
+.trace-hint {
+  margin-top: 6px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: #94a3b8;
+}
+
+.trace-hint b {
+  color: #7dd3fc;
+}
+
+.trace-section-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: #7dd3fc;
+  margin: 12px 0 6px;
+}
+
+.trace-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.trace-row-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: #162033;
+  color: #e2e8f0;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.trace-row-btn:hover:not(.is-static) {
+  border-color: #38bdf8;
+  background: #1d2d47;
+}
+
+.trace-row-btn.is-static {
+  cursor: default;
+  opacity: 0.72;
+}
+
+.trace-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  box-shadow: 0 0 6px rgba(255, 255, 255, 0.25);
+}
+
+.pin-name-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.trace-main {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trace-arrow {
+  color: #64748b;
+  margin: 0 3px;
+}
+
+.trace-pill {
+  font-size: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.trace-pill.strip {
+  background: rgba(74, 222, 128, 0.16);
+  color: #86efac;
+}
+
+.trace-pill.muted {
+  background: rgba(100, 116, 139, 0.2);
+  color: #94a3b8;
+}

@@ -1,4 +1,5 @@
 import { CATEGORY_META, DOMAIN_META, getCatalogItem, LAYER_HEIGHT, PART_CATALOG, WIRE_PALETTE_ITEMS } from './catalog';
+import { InspectTraceResult } from './circuitTrace';
 import {
   SimComponentInstance,
   SimFrameResult,
@@ -157,6 +158,9 @@ export interface InspectorCallbacks {
   onChangeElevation: (comp: SimComponentInstance, targetY: number) => void;
   onRotateSelected: (comp: SimComponentInstance) => void;
   onDeleteSelected: () => void;
+  onChangeWireTraceMode?: (mode: 'single' | 'net') => void;
+  onFocusComp?: (compUid: string) => void;
+  onFocusWire?: (wireUid: string) => void;
 }
 
 export function renderInspectorPanel(
@@ -166,13 +170,24 @@ export function renderInspectorPanel(
     isReadOnlyView: boolean;
     selectedCompUid: string | null;
     selectedWireUid: string | null;
+    wireTraceMode?: 'single' | 'net';
+    inspectTrace?: InspectTraceResult | null;
     components: SimComponentInstance[];
     wires: SimWireInstance[];
     simResult: SimFrameResult;
   },
   cb: InspectorCallbacks
 ) {
-  const { isReadOnlyView, selectedCompUid, selectedWireUid, components, wires, simResult } = opts;
+  const {
+    isReadOnlyView,
+    selectedCompUid,
+    selectedWireUid,
+    wireTraceMode = 'single',
+    inspectTrace = null,
+    components,
+    wires,
+    simResult
+  } = opts;
 
   if (!selectedCompUid && !selectedWireUid) {
     inspEmpty.classList.remove('hidden');
@@ -200,6 +215,23 @@ export function renderInspectorPanel(
       return `${spec?.shortName ?? ep.compUid} · ${p?.name ?? ep.pinId}`;
     };
 
+    const netStats = isReadOnlyView ? inspectTrace?.wireNetStats : undefined;
+    const netNodesHtml =
+      netStats && netStats.connectedPins.length > 0
+        ? `<div class="trace-list">
+            ${netStats.connectedPins
+              .map(
+                (p) => `
+                  <button class="trace-row-btn" data-jump-comp="${p.compUid}" title="点击聚焦追踪此元器件">
+                    <span class="trace-dot" style="background:${wireTraceMode === 'net' ? '#22d3ee' : '#38bdf8'}"></span>
+                    <span class="trace-main">${p.compName} · ${p.pinName}</span>
+                    ${p.holeId ? `<span class="trace-pill">${p.holeId}</span>` : '<span class="trace-pill muted">焊点</span>'}
+                  </button>`
+              )
+              .join('')}
+          </div>`
+        : '';
+
     inspContent.innerHTML = `
       <div class="insp-header">
         <div>
@@ -211,6 +243,32 @@ export function renderInspectorPanel(
       <div id="m-wire-burn" class="burn-box" style="display:${wt?.burnReason ? 'block' : 'none'}">
         💥 <b>故障尸检报告：</b>${wt?.burnReason ?? ''}
       </div>
+      ${
+        isReadOnlyView
+          ? netStats && netStats.wireCount > 1
+            ? `<div class="trace-box">
+                <div class="trace-box-head">
+                  <span>追踪范围</span>
+                  <div class="layer-switch">
+                    <button class="layer-seg ${wireTraceMode === 'net' ? 'active' : ''}" data-wire-trace="net">整条网络</button>
+                    <button class="layer-seg ${wireTraceMode === 'single' ? 'active' : ''}" data-wire-trace="single">单根导线</button>
+                  </div>
+                </div>
+                <div class="trace-hint">
+                  所在等电位网络共 <b>${netStats.wireCount}</b> 根导线 · <b>${netStats.pinCount}</b> 个引脚（当前测量的本线为实色高亮，再点一次本线可切换）
+                </div>
+              </div>`
+            : `<div class="trace-box">
+                <div class="trace-box-head">
+                  <span>独立导通支路</span>
+                  <span class="trace-pill">共 1 根导线</span>
+                </div>
+                <div class="trace-hint">
+                  此等电位网络仅包含当前这一根导线${netStats ? `（连通 <b>${netStats.pinCount}</b> 个引脚）` : ''}
+                </div>
+              </div>`
+          : ''
+      }
       <div class="meter-grid">
         <div class="meter-card">
           <div class="meter-k">实时电流</div>
@@ -230,6 +288,11 @@ export function renderInspectorPanel(
         <b>端点 B：</b>${fmtEp(wire.to)}
       </div>
       ${
+        isReadOnlyView && netStats && netStats.connectedPins.length > 0
+          ? `<div class="trace-section-title">同网络连通引脚 (${netStats.connectedPins.length})</div>${netNodesHtml}`
+          : ''
+      }
+      ${
         !isReadOnlyView
           ? `<div class="insp-controls">
               <button id="btn-del-sel" class="tb-btn danger-btn" style="justify-content:center">🗑️ 删除这根导线 (Del)</button>
@@ -238,6 +301,18 @@ export function renderInspectorPanel(
       }
     `;
     document.getElementById('btn-del-sel')?.addEventListener('click', cb.onDeleteSelected);
+    inspContent.querySelectorAll<HTMLButtonElement>('[data-wire-trace]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.wireTrace as 'single' | 'net';
+        if (mode) cb.onChangeWireTraceMode?.(mode);
+      });
+    });
+    inspContent.querySelectorAll<HTMLButtonElement>('[data-jump-comp]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const uid = btn.dataset.jumpComp;
+        if (uid) cb.onFocusComp?.(uid);
+      });
+    });
     return;
   }
 
@@ -281,14 +356,56 @@ export function renderInspectorPanel(
   }
 
   const pluggedMap = new Map(cb.getPluggedHoles(comp).map((x) => [x.pinId, x.holeId]));
+  const pinColorMap = isReadOnlyView && inspectTrace?.mode === 'component' ? inspectTrace.pinColorMap : {};
   const pinRows = spec.pins
     .map((p) => {
       const pv = tel?.pinVoltages[p.id] ?? 0;
       const holeId = pluggedMap.get(p.id);
       const holeText = holeId ? `<span style="color:#4ade80">${holeId}</span>` : '<span style="color:#64748b">悬空</span>';
-      return `<tr><td>${p.name}</td><td>${holeText}</td><td data-pin-v="${p.id}">${pv.toFixed(2)} V</td></tr>`;
+      const dot = pinColorMap[p.id]
+        ? `<span class="trace-dot" style="background:${pinColorMap[p.id]}"></span>`
+        : '';
+      return `<tr><td><span class="pin-name-cell">${dot}${p.name}</span></td><td>${holeText}</td><td data-pin-v="${p.id}">${pv.toFixed(2)} V</td></tr>`;
     })
     .join('');
+
+  const compConns =
+    isReadOnlyView && inspectTrace?.mode === 'component' ? inspectTrace.compConnections : [];
+  const viaTagMap: Record<string, string> = {
+    'direct-wire': '直连导线',
+    'breadboard-wire': '铜条+导线',
+    'breadboard-strip': '同列铜条直连',
+    unconnected: '悬空'
+  };
+  const compConnHtml =
+    compConns.length > 0
+      ? `<div class="trace-section-title">向外连接追踪（1 跳直连）</div>
+         <div class="trace-list">
+           ${compConns
+             .map((c) => {
+               const clickable = Boolean(c.targetCompUid || c.wireUid);
+               const dataAttr = c.targetCompUid
+                 ? `data-jump-comp="${c.targetCompUid}"`
+                 : c.wireUid
+                   ? `data-jump-wire="${c.wireUid}"`
+                   : '';
+               const targetLabel = c.targetPinName
+                 ? `${c.targetCompName} · ${c.targetPinName}`
+                 : c.targetCompName;
+               return `
+                 <button class="trace-row-btn ${clickable ? '' : 'is-static'}" ${dataAttr} ${clickable ? 'title="点击跳转聚焦"' : 'disabled'}>
+                   <span class="trace-dot" style="background:${c.pinColorHex}"></span>
+                   <span class="trace-main">
+                     <b>${c.pinName}</b>
+                     <span class="trace-arrow">→</span>
+                     ${targetLabel}
+                   </span>
+                   <span class="trace-pill ${c.via === 'unconnected' ? 'muted' : c.via === 'breadboard-strip' ? 'strip' : ''}">${viaTagMap[c.via] ?? ''}</span>
+                 </button>`;
+             })
+             .join('')}
+         </div>`
+      : '';
 
   inspContent.innerHTML = `
     <div class="insp-header">
@@ -340,6 +457,7 @@ export function renderInspectorPanel(
         ? `<table class="pin-table"><thead><tr><th>针脚</th><th>面包板孔</th><th>电位</th></tr></thead><tbody>${pinRows}</tbody></table>`
         : ''
     }
+    ${compConnHtml}
   `;
 
   document.getElementById('btn-toggle-sw')?.addEventListener('click', () => cb.onToggleSwitch(comp));
@@ -354,6 +472,18 @@ export function renderInspectorPanel(
     btn.addEventListener('click', () => {
       const idx = Number(btn.dataset.setLayer);
       if (!Number.isNaN(idx)) cb.onChangeElevation(comp, idx * LAYER_HEIGHT);
+    });
+  });
+  inspContent.querySelectorAll<HTMLButtonElement>('[data-jump-comp]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const uid = btn.dataset.jumpComp;
+      if (uid) cb.onFocusComp?.(uid);
+    });
+  });
+  inspContent.querySelectorAll<HTMLButtonElement>('[data-jump-wire]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const uid = btn.dataset.jumpWire;
+      if (uid) cb.onFocusWire?.(uid);
     });
   });
 }
