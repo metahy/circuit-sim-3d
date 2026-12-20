@@ -555,21 +555,28 @@ function wirePassesOverOtherRiser(
   return false;
 }
 
-/** Exact minimum distance between two 3D line segments (A1-A2 and B1-B2) + closest points */
+/** Exact minimum distance between two 3D line segments (scalar math, zero Vector3 allocations!) */
 function segmentSegmentDist3D(
   a1: THREE.Vector3,
   a2: THREE.Vector3,
   b1: THREE.Vector3,
   b2: THREE.Vector3
-): { dist: number; pA: THREE.Vector3; pB: THREE.Vector3 } {
-  const u = new THREE.Vector3().subVectors(a2, a1);
-  const v = new THREE.Vector3().subVectors(b2, b1);
-  const w = new THREE.Vector3().subVectors(a1, b1);
-  const a = u.dot(u);
-  const b = u.dot(v);
-  const c = v.dot(v);
-  const d = u.dot(w);
-  const e = v.dot(w);
+): number {
+  const ux = a2.x - a1.x;
+  const uy = a2.y - a1.y;
+  const uz = a2.z - a1.z;
+  const vx = b2.x - b1.x;
+  const vy = b2.y - b1.y;
+  const vz = b2.z - b1.z;
+  const wx = a1.x - b1.x;
+  const wy = a1.y - b1.y;
+  const wz = a1.z - b1.z;
+
+  const a = ux * ux + uy * uy + uz * uz;
+  const b = ux * vx + uy * vy + uz * vz;
+  const c = vx * vx + vy * vy + vz * vz;
+  const d = ux * wx + uy * wy + uz * wz;
+  const e = vx * wx + vy * wy + vz * wz;
   const D = a * c - b * b;
   const EPS = 1e-8;
 
@@ -617,9 +624,10 @@ function segmentSegmentDist3D(
 
   const sc = Math.abs(sN) < EPS ? 0 : sN / sD;
   const tc = Math.abs(tN) < EPS ? 0 : tN / tD;
-  const pA = a1.clone().addScaledVector(u, sc);
-  const pB = b1.clone().addScaledVector(v, tc);
-  return { dist: pA.distanceTo(pB), pA, pB };
+  const dx = wx + sc * ux - tc * vx;
+  const dy = wy + sc * uy - tc * vy;
+  const dz = wz + sc * uz - tc * vz;
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
 }
 
 /**
@@ -696,7 +704,7 @@ function wirePlansCollide3D(
         continue;
       }
 
-      const { dist, pA, pB } = segmentSegmentDist3D(a1, a2, b1, b2);
+      const dist = segmentSegmentDist3D(a1, a2, b1, b2);
       if (dist >= clearance) continue;
 
       const vertB = isVertical(b1, b2);
@@ -740,32 +748,61 @@ function wirePlansCollide3D(
         if (Math.min(lenA, lenB) < 0.45) continue;
       }
 
-      // Allow natural non-collinear fan-out when BOTH segments terminate at the SAME point on a shared pin
-      // or at the same elevation on a shared busbar takeoff column (e.g. orthogonal branches from a busbar post!)
-      const bothTerminateAtSameSharedJunction =
-        !vertA &&
-        !vertB &&
-        sharedColsA.length > 0 &&
-        sharedColsB.length > 0 &&
-        [a1, a2].some((pa) =>
-          [b1, b2].some(
-            (pb) =>
+      // Allow natural non-collinear (and 180° opposite inline) fan-out when BOTH segments terminate at the
+      // SAME point on a shared pin or at the same elevation on a shared busbar takeoff column!
+      let sharedJunctionA: 'start' | 'end' | null = null;
+      let sharedJunctionB: 'start' | 'end' | null = null;
+
+      if (!vertA && !vertB && sharedColsA.length > 0 && sharedColsB.length > 0) {
+        const aEnds: ['start' | 'end', THREE.Vector3][] = [
+          ['start', a1],
+          ['end', a2]
+        ];
+        const bEnds: ['start' | 'end', THREE.Vector3][] = [
+          ['start', b1],
+          ['end', b2]
+        ];
+        outerCol: for (const [ak, pa] of aEnds) {
+          for (const [bk, pb] of bEnds) {
+            if (
               pa.distanceTo(pb) < 0.03 &&
               sharedColsA.some((c) => Math.hypot(pa.x - c.x, pa.z - c.z) < 0.035) &&
               sharedColsB.some((c) => Math.hypot(pa.x - c.x, pa.z - c.z) < 0.035)
-          )
-        );
-      const bothTerminateAtShared =
-        bothTerminateAtSameSharedJunction ||
-        shared3D.some(
-          (s) =>
-            (a1.distanceTo(s) < 0.03 || a2.distanceTo(s) < 0.03) &&
-            (b1.distanceTo(s) < 0.03 || b2.distanceTo(s) < 0.03)
-        );
-      if (bothTerminateAtShared && pA.distanceTo(pB) < clearance) {
-        const dirA = new THREE.Vector3().subVectors(a2, a1).normalize();
-        const dirB = new THREE.Vector3().subVectors(b2, b1).normalize();
-        if (Math.abs(dirA.dot(dirB)) < 0.96) continue;
+            ) {
+              sharedJunctionA = ak;
+              sharedJunctionB = bk;
+              break outerCol;
+            }
+          }
+        }
+      }
+      if (!sharedJunctionA) {
+        for (const s of shared3D) {
+          const aMatch = a1.distanceTo(s) < 0.03 ? 'start' : a2.distanceTo(s) < 0.03 ? 'end' : null;
+          const bMatch = b1.distanceTo(s) < 0.03 ? 'start' : b2.distanceTo(s) < 0.03 ? 'end' : null;
+          if (aMatch && bMatch) {
+            sharedJunctionA = aMatch;
+            sharedJunctionB = bMatch;
+            break;
+          }
+        }
+      }
+      if (sharedJunctionA && sharedJunctionB) {
+        // Orient BOTH direction vectors strictly OUTWARD from the shared junction so:
+        // - 0° same-direction overlap (dot ≈ +1.0 >= 0.96) is REJECTED (collision!)
+        // - 90° orthogonal (dot ≈ 0) AND 180° opposite inline (dot ≈ -1.0 < 0.96) are ALLOWED!
+        const ax = sharedJunctionA === 'start' ? a2.x - a1.x : a1.x - a2.x;
+        const ay = sharedJunctionA === 'start' ? a2.y - a1.y : a1.y - a2.y;
+        const az = sharedJunctionA === 'start' ? a2.z - a1.z : a1.z - a2.z;
+        const bx = sharedJunctionB === 'start' ? b2.x - b1.x : b1.x - b2.x;
+        const by = sharedJunctionB === 'start' ? b2.y - b1.y : b1.y - b2.y;
+        const bz = sharedJunctionB === 'start' ? b2.z - b1.z : b1.z - b2.z;
+        const lA = Math.hypot(ax, ay, az);
+        const lB = Math.hypot(bx, by, bz);
+        if (lA > 1e-4 && lB > 1e-4) {
+          const outwardDot = (ax * bx + ay * by + az * bz) / (lA * lB);
+          if (outwardDot < 0.96) continue;
+        }
       }
 
       return true;
@@ -779,26 +816,31 @@ function segmentsCollide2D(a: Seg2D, b: Seg2D, sharedWireEndpoints: Pt2D[]): boo
   const [bx1, bz1, bx2, bz2] = b;
 
   // Only treat two segments as legitimately touching at a shared vertex if that vertex is a TRUE shared wire endpoint!
-  const touchesAtShared = sharedWireEndpoints.some(
-    (sp) =>
+  let sharedSp: Pt2D | null = null;
+  for (const sp of sharedWireEndpoints) {
+    if (
       (ptEq([ax1, az1], sp) || ptEq([ax2, az2], sp)) &&
       (ptEq([bx1, bz1], sp) || ptEq([bx2, bz2], sp))
-  );
-  if (touchesAtShared) {
-    const vAx = ax2 - ax1;
-    const vAz = az2 - az1;
+    ) {
+      sharedSp = sp;
+      break;
+    }
+  }
+  if (sharedSp) {
+    // Orient BOTH vectors strictly OUTWARD from the shared endpoint:
+    // - Same direction (outwardDot > 0.96) -> collinear overlap (collision regardless of segment lengths!)
+    // - Orthogonal or 180° opposite (outwardDot <= 0.96) -> clean fan-out (no collision!)
+    const aStartsAtSp = ptEq([ax1, az1], sharedSp);
+    const bStartsAtSp = ptEq([bx1, bz1], sharedSp);
+    const vAx = aStartsAtSp ? ax2 - ax1 : ax1 - ax2;
+    const vAz = aStartsAtSp ? az2 - az1 : az1 - az2;
+    const vBx = bStartsAtSp ? bx2 - bx1 : bx1 - bx2;
+    const vBz = bStartsAtSp ? bz2 - bz1 : bz1 - bz2;
     const lA = Math.hypot(vAx, vAz);
-    const vBx = bx2 - bx1;
-    const vBz = bz2 - bz1;
     const lB = Math.hypot(vBx, vBz);
     if (lA < 1e-4 || lB < 1e-4) return false;
-    const dot = (vAx * vBx + vAz * vBz) / (lA * lB);
-    if (Math.abs(dot) > 0.98) {
-      const mx = (ax1 + ax2) * 0.5;
-      const mz = (az1 + az2) * 0.5;
-      return pointSegDistSq2D(mx, mz, bx1, bz1, bx2, bz2) < 0.06 * 0.06;
-    }
-    return false;
+    const outwardDot = (vAx * vBx + vAz * vBz) / (lA * lB);
+    return outwardDot > 0.96;
   }
 
   // Proper 2D segment-segment intersection
@@ -848,9 +890,9 @@ function wiresConflict2D(
  * 2. Undirected 2D crossing constraints: crossing horizontal paths at similar elevation cannot share the same layer.
  * 3. Tie-breaker: shortest wires get Layer 0 priority so short jumpers stay flat & low.
  */
-export function assignWireLayers<
+function assignWireLayersInternal<
   T extends { pA: THREE.Vector3; pB: THREE.Vector3; underEntryHigh?: boolean; directSolder?: boolean }
->(items: T[], obstacles: WireObstacleBox[] = []): Map<T, number> {
+>(items: T[], obstacles: WireObstacleBox[] = []): Map<T, { layer: number; plan: WireRoutePlan }> {
   const n = items.length;
   const entries = items.map((item, idx) => {
     const plan0 = computeWireRoutePlan(
@@ -1017,6 +1059,13 @@ export function assignWireLayers<
       }
     }
 
+    if (!chosenPlan) {
+      // Fallback: pick first unused layer rather than silently colliding on used minLayer
+      let fallbackLayer = minLayer;
+      while (used.has(fallbackLayer) && fallbackLayer < MAX_SAFE_LAYER) fallbackLayer++;
+      chosenLayer = fallbackLayer;
+    }
+
     assignedLayer[i] = chosenLayer;
     committedPlans[i] =
       chosenPlan ??
@@ -1030,11 +1079,88 @@ export function assignWireLayers<
       );
   }
 
-  const result = new Map<T, number>();
+  const result = new Map<T, { layer: number; plan: WireRoutePlan }>();
   for (let i = 0; i < n; i++) {
-    result.set(items[i], assignedLayer[i]);
+    result.set(items[i], { layer: assignedLayer[i], plan: committedPlans[i]! });
   }
   return result;
+}
+
+/**
+ * Full-circuit layer assignment returning BOTH layer numbers and precomputed WireRoutePlans
+ * so callers don't compute every wire's route twice!
+ */
+export function assignWireLayersWithPlans<
+  T extends { pA: THREE.Vector3; pB: THREE.Vector3; underEntryHigh?: boolean; directSolder?: boolean }
+>(items: T[], obstacles: WireObstacleBox[] = []): Map<T, { layer: number; plan: WireRoutePlan }> {
+  return assignWireLayersInternal(items, obstacles);
+}
+
+/** Backwards-compatible wrapper returning only layer index per wire */
+export function assignWireLayers<
+  T extends { pA: THREE.Vector3; pB: THREE.Vector3; underEntryHigh?: boolean; directSolder?: boolean }
+>(items: T[], obstacles: WireObstacleBox[] = []): Map<T, number> {
+  const full = assignWireLayersInternal(items, obstacles);
+  const out = new Map<T, number>();
+  full.forEach((v, k) => out.set(k, v.layer));
+  return out;
+}
+
+/**
+ * O(W) incremental single-wire layer assignment for live pointermove previews:
+ * checks only the moving preview wire against already-committed WireRoutePlans instead of re-solving all W² pairs!
+ */
+export function assignPreviewWireLayer(
+  previewItem: { pA: THREE.Vector3; pB: THREE.Vector3; underEntryHigh?: boolean; directSolder?: boolean },
+  committedWires: { pA: THREE.Vector3; pB: THREE.Vector3; plan: WireRoutePlan }[],
+  obstacles: WireObstacleBox[] = []
+): { layer: number; plan: WireRoutePlan } {
+  const MAX_SAFE_LAYER = 48;
+  let firstDistinctTravel: { layer: number; plan: WireRoutePlan } | null = null;
+  for (let cand = 0; cand <= MAX_SAFE_LAYER; cand++) {
+    const candPlan = computeWireRoutePlan(
+      previewItem.pA,
+      previewItem.pB,
+      cand,
+      Boolean(previewItem.underEntryHigh),
+      Boolean(previewItem.directSolder),
+      obstacles
+    );
+    let collides3D = false;
+    let sharesTravelY = false;
+    for (const cw of committedWires) {
+      if (Math.abs(candPlan.travelY - cw.plan.travelY) < 0.04) sharesTravelY = true;
+      if (
+        wirePlansCollide3D(
+          candPlan.corners,
+          [previewItem.pA, previewItem.pB],
+          candPlan.travelY,
+          cw.plan.corners,
+          [cw.pA, cw.pB],
+          cw.plan.travelY
+        )
+      ) {
+        collides3D = true;
+        break;
+      }
+    }
+    if (!collides3D) {
+      return { layer: cand, plan: candPlan };
+    }
+    if (!firstDistinctTravel && !sharesTravelY) {
+      firstDistinctTravel = { layer: cand, plan: candPlan };
+    }
+  }
+  if (firstDistinctTravel) return firstDistinctTravel;
+  const fallback = computeWireRoutePlan(
+    previewItem.pA,
+    previewItem.pB,
+    0,
+    Boolean(previewItem.underEntryHigh),
+    Boolean(previewItem.directSolder),
+    obstacles
+  );
+  return { layer: 0, plan: fallback };
 }
 
 /** Build a smooth orthogonal-with-fillets 3D CurvePath, deduplicating identical consecutive corners */
@@ -1046,7 +1172,12 @@ export function buildFilletedPath(corners: THREE.Vector3[], r = 0.08): THREE.Cur
       pts.push(c);
     }
   }
-  if (pts.length < 2) return path;
+  if (pts.length < 2) {
+    // Safe fallback for degenerate zero-length / same-pin wires so TubeGeometry & getPointAt never crash
+    const base = pts[0] ? pts[0].clone() : new THREE.Vector3();
+    path.add(new THREE.LineCurve3(base, base.clone().add(new THREE.Vector3(0, 0.004, 0))));
+    return path;
+  }
 
   let cur = pts[0].clone();
   for (let i = 1; i < pts.length - 1; i++) {
@@ -1067,6 +1198,10 @@ export function buildFilletedPath(corners: THREE.Vector3[], r = 0.08): THREE.Cur
   }
   const last = pts[pts.length - 1];
   if (cur.distanceTo(last) > 1e-4) path.add(new THREE.LineCurve3(cur, last.clone()));
+  if (path.curves.length === 0) {
+    const base = pts[0].clone();
+    path.add(new THREE.LineCurve3(base, base.clone().add(new THREE.Vector3(0, 0.004, 0))));
+  }
   return path;
 }
 

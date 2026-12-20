@@ -31,11 +31,11 @@ import {
   WireEndpoint
 } from './types';
 import {
-  assignWireLayers,
+  assignPreviewWireLayer,
+  assignWireLayersWithPlans,
   buildFilletedPath,
-  buildOrthogonalWireCurve,
-  computeWireRoutePlan,
-  WireObstacleBox
+  WireObstacleBox,
+  WireRoutePlan
 } from './wireRouter';
 
 interface SmokePuff {
@@ -73,8 +73,17 @@ export class SimulatorScene3D {
     pB: THREE.Vector3;
     underEntryHigh?: boolean;
     directSolder?: boolean;
+    plan: WireRoutePlan;
   }[] = [];
   private wireObstacles: WireObstacleBox[] = [];
+  private raycaster = new THREE.Raycaster();
+  private allowPlugGrab = false;
+  private replugHiddenWireUid: string | null = null;
+  private scratchUp = new THREE.Vector3(0, 1, 0);
+  private scratchPos = new THREE.Vector3();
+  private scratchTan = new THREE.Vector3();
+  private scratchColorA = new THREE.Color();
+  private scratchColorB = new THREE.Color();
 
   private pinHitMeshes: THREE.Object3D[] = [];
   private compHitMeshes: THREE.Object3D[] = [];
@@ -453,15 +462,23 @@ export class SimulatorScene3D {
     this.xrayMode = enabled;
   }
 
-  projectToCanvas(worldPos: THREE.Vector3): { x: number; y: number; visible: boolean } {
-    const v = worldPos.clone().project(this.camera);
-    const w = this.renderer.domElement.clientWidth;
-    const h = this.renderer.domElement.clientHeight;
+  projectToCanvas(
+    worldPos: THREE.Vector3,
+    canvasW?: number,
+    canvasH?: number
+  ): { x: number; y: number; visible: boolean } {
+    this.scratchPos.copy(worldPos).project(this.camera);
+    const w = canvasW ?? this.renderer.domElement.clientWidth;
+    const h = canvasH ?? this.renderer.domElement.clientHeight;
     return {
-      x: (v.x * 0.5 + 0.5) * w,
-      y: (-v.y * 0.5 + 0.5) * h,
-      visible: v.z > -1 && v.z < 1
+      x: (this.scratchPos.x * 0.5 + 0.5) * w,
+      y: (-this.scratchPos.y * 0.5 + 0.5) * h,
+      visible: this.scratchPos.z > -1 && this.scratchPos.z < 1
     };
+  }
+
+  getComponentPinWorldPos(compUid: string, pinId: string): THREE.Vector3 | null {
+    return this.compNodes.get(compUid)?.pinAnchors.get(pinId)?.worldPos ?? null;
   }
 
   getComponentPinAnchors(compUid: string): { pinId: string; worldPos: THREE.Vector3 }[] {
@@ -719,14 +736,18 @@ export class SimulatorScene3D {
         directSolder
       });
     }
-    this.resolvedWires = wireItems.map((it) => ({
-      uid: it.w.uid,
-      pA: it.pA,
-      pB: it.pB,
-      underEntryHigh: it.underEntryHigh,
-      directSolder: it.directSolder
-    }));
-    const layerMap = assignWireLayers(wireItems, this.wireObstacles);
+    const layerPlanMap = assignWireLayersWithPlans(wireItems, this.wireObstacles);
+    this.resolvedWires = wireItems.map((it) => {
+      const assigned = layerPlanMap.get(it)!;
+      return {
+        uid: it.w.uid,
+        pA: it.pA,
+        pB: it.pB,
+        underEntryHigh: it.underEntryHigh,
+        directSolder: it.directSolder,
+        plan: assigned.plan
+      };
+    });
 
     // Precompute exact 3D route corners for every wire, then detect shared vertical take-off columns
     // on ANY non-breadboard component pin (battery +/-, resistor, switch, LED, cap, motor, etc.).
@@ -781,15 +802,9 @@ export class SimulatorScene3D {
     };
 
     const plannedItems = wireItems.map((it) => {
-      const layer = layerMap.get(it) ?? 0;
-      const plan = computeWireRoutePlan(
-        it.pA,
-        it.pB,
-        layer,
-        it.underEntryHigh,
-        it.directSolder,
-        this.wireObstacles
-      );
+      const assigned = layerPlanMap.get(it)!;
+      const layer = assigned.layer;
+      const plan = assigned.plan;
       return {
         it,
         layer,
@@ -1283,12 +1298,27 @@ export class SimulatorScene3D {
     const directSolder = startIsPin && endIsPin;
 
     const previewPinSolderY = (pos: THREE.Vector3, isUnder: boolean): number => {
-      // Match the unified solder joint height of floor-standing leaded parts & flat axial resistors
-      const layerMod = pos.y - Math.floor(pos.y / 1.55) * 1.55;
-      if (layerMod <= 0.28) {
-        if (layerMod <= 0.135) return pos.y; // Already at flat axial resistor lead tip height
-        const floorY = pos.y - layerMod;
-        return floorY + (isUnder ? 0.08 : 0.10);
+      // Look up actual component baseY from compNodes so Layer 1/2/3, chassis (0.19) and upper deck (1.75) match computeSolderY exactly!
+      let matchedBaseY: number | null = null;
+      this.compNodes.forEach((node) => {
+        if (matchedBaseY !== null) return;
+        node.pinAnchors.forEach((pa) => {
+          if (
+            matchedBaseY === null &&
+            Math.hypot(pa.worldPos.x - pos.x, pa.worldPos.z - pos.z) < 0.03 &&
+            Math.abs(pa.worldPos.y - pos.y) < 0.08
+          ) {
+            matchedBaseY = node.baseY;
+          }
+        });
+      });
+      if (matchedBaseY !== null) {
+        const localPinY = pos.y - matchedBaseY;
+        if (localPinY <= 0.28) {
+          if (localPinY <= 0.145) return pos.y; // Flat axial resistor lead tip height
+          return matchedBaseY + (isUnder ? 0.08 : 0.1);
+        }
+        return Math.max(matchedBaseY + 0.08, pos.y - (isUnder ? 0.08 : 0.05));
       }
       return Math.max(0.08, pos.y - (isUnder ? 0.08 : 0.05));
     };
@@ -1343,27 +1373,9 @@ export class SimulatorScene3D {
     if (startAttach.distanceTo(endAttach) < 0.05) return;
 
     const previewItem = { pA: startAttach, pB: endAttach, underEntryHigh: isCrossUnder, directSolder };
-    const candidates = [
-      ...this.resolvedWires
-        .filter((rw) => rw.uid !== ignoreWireUid)
-        .map((rw) => ({
-          pA: rw.pA,
-          pB: rw.pB,
-          underEntryHigh: rw.underEntryHigh,
-          directSolder: rw.directSolder
-        })),
-      previewItem
-    ];
-    const layer = assignWireLayers(candidates, this.wireObstacles).get(previewItem) ?? 0;
-    const curve = buildOrthogonalWireCurve(
-      startAttach,
-      endAttach,
-      layer,
-      0.09,
-      isCrossUnder,
-      directSolder,
-      this.wireObstacles
-    );
+    const committed = this.resolvedWires.filter((rw) => rw.uid !== ignoreWireUid);
+    const { plan } = assignPreviewWireLayer(previewItem, committed, this.wireObstacles);
+    const curve = buildFilletedPath(plan.corners, 0.09);
 
     this.previewWireMat.color.setHex(color);
     this.previewWireMesh = new THREE.Mesh(
@@ -1423,13 +1435,21 @@ export class SimulatorScene3D {
   }
 
   raycastWorkbench(ndc: THREE.Vector2, components: SimComponentInstance[]) {
-    const raycaster = new THREE.Raycaster();
+    const raycaster = this.raycaster;
     raycaster.setFromCamera(ndc, this.camera);
 
-    const handleHits =
-      this.wirePlugHitMeshes.length > 0 ? raycaster.intersectObjects(this.wirePlugHitMeshes, false) : [];
+    const rawHandleHits =
+      this.allowPlugGrab && this.wirePlugHitMeshes.length > 0
+        ? raycaster.intersectObjects(this.wirePlugHitMeshes, false)
+        : [];
+    const handleHits = this.replugHiddenWireUid
+      ? rawHandleHits.filter((h) => h.object.userData.wireUid !== this.replugHiddenWireUid)
+      : rawHandleHits;
     const pinHits = raycaster.intersectObjects(this.pinHitMeshes, false);
-    const wireHits = raycaster.intersectObjects(this.wireHitMeshes, false);
+    const rawWireHits = raycaster.intersectObjects(this.wireHitMeshes, false);
+    const wireHits = this.replugHiddenWireUid
+      ? rawWireHits.filter((h) => h.object.userData.wireUid !== this.replugHiddenWireUid)
+      : rawWireHits;
     const compHits = raycaster.intersectObjects(this.compHitMeshes, false);
     const boardHits = raycaster.intersectObjects(this.boardHitMeshes, false);
 
@@ -1453,15 +1473,22 @@ export class SimulatorScene3D {
       }
     }
 
-    // 3D ray-to-point magnetic snap for free desk/multi-layer component pins
+    // 3D ray-to-point magnetic snap for free desk/multi-layer component pins (ignores behind-camera pins)
     let nearestDeskPin: { compUid: string; pinId: string; worldPos: THREE.Vector3 } | null = null;
-    let bestRayDist = 0.22;
+    let bestScore = 0.22;
+    const rayOrigin = raycaster.ray.origin;
+    const rayDir = raycaster.ray.direction;
     this.compNodes.forEach((node) => {
       if (node.isPluggedOnBoard) return;
       node.pinAnchors.forEach((pa, pinId) => {
+        const dx = pa.worldPos.x - rayOrigin.x;
+        const dy = pa.worldPos.y - rayOrigin.y;
+        const dz = pa.worldPos.z - rayOrigin.z;
+        const along = dx * rayDir.x + dy * rayDir.y + dz * rayDir.z;
+        if (along <= 0) return;
         const d = raycaster.ray.distanceToPoint(pa.worldPos);
-        if (d < bestRayDist) {
-          bestRayDist = d;
+        if (d < bestScore) {
+          bestScore = d;
           nearestDeskPin = { compUid: node.uid, pinId, worldPos: pa.worldPos.clone() };
         }
       });
@@ -1568,20 +1595,21 @@ export class SimulatorScene3D {
       const odd = ((c.rotQuarter % 2) + 2) % 2 === 1;
       const hw = (odd ? sp.size.d : sp.size.w) * 0.5;
       const hd = (odd ? sp.size.w : sp.size.d) * 0.5;
-      return { cx: c.x + rbx, cz: c.z + rbz, hw, hd };
+      return { cx: c.x + rbx, cy: c.y ?? 0, cz: c.z + rbz, hw, hd };
     };
     const boxesNear = (
-      a: { cx: number; cz: number; hw: number; hd: number },
-      b: { cx: number; cz: number; hw: number; hd: number },
+      a: { cx: number; cy: number; cz: number; hw: number; hd: number },
+      b: { cx: number; cy: number; cz: number; hw: number; hd: number },
       margin: number
     ) => {
+      if (Math.abs(a.cy - b.cy) > 0.75) return false;
       const dx = Math.max(0, Math.abs(a.cx - b.cx) - (a.hw + b.hw));
       const dz = Math.max(0, Math.abs(a.cz - b.cz) - (a.hd + b.hd));
       return Math.hypot(dx, dz) <= margin;
     };
 
     const coupledRpm = new Map<string, number>();
-    const activeMotors: { box: { cx: number; cz: number; hw: number; hd: number }; rpm: number }[] = [];
+    const activeMotors: { box: { cx: number; cy: number; cz: number; hw: number; hd: number }; rpm: number }[] = [];
     for (const c of components) {
       const sp = getCatalogItem(c.modelId);
       const t = sim.components[c.uid];
@@ -1700,6 +1728,7 @@ export class SimulatorScene3D {
 
       const fadeLerp = Math.min(1, dt * 18);
       for (const m of node.bodyMeshes) {
+        const isAcrylicMesh = isChassis && Boolean(m.userData.isAcrylicPlate);
         const mats = Array.isArray(m.material) ? m.material : [m.material];
         for (const rawMat of mats) {
           if (!(rawMat instanceof THREE.MeshStandardMaterial)) continue;
@@ -1707,10 +1736,10 @@ export class SimulatorScene3D {
           let targetOp = 1;
           if (spec.kind === 'breadboard') {
             targetOp = 1;
-          } else if (isChassis) {
+          } else if (isAcrylicMesh) {
             const fadeChassis =
               rs.isWireFocus || this.xrayMode || isDraggingAnyPart || rs.isSoftTranslucent || trace !== null;
-            targetOp = fadeChassis ? 0.22 : 0.56;
+            targetOp = fadeChassis ? 0.22 : 0.52;
           } else if (trace !== null) {
             // Observation-mode 3-tier visual hierarchy:
             // Tier 1 (Primary): 100% solid (LED dome 0.88)
@@ -1737,24 +1766,24 @@ export class SimulatorScene3D {
             Math.abs(targetOp - rawMat.opacity) < 0.012
               ? targetOp
               : rawMat.opacity + (targetOp - rawMat.opacity) * fadeLerp;
-          const wantTransparent = nextOp < 0.99 || isLedDome || isChassis;
+          const wantTransparent = nextOp < 0.99 || isLedDome || isAcrylicMesh;
           if (rawMat.transparent !== wantTransparent) {
             rawMat.transparent = wantTransparent;
             rawMat.needsUpdate = true;
           }
           rawMat.opacity = nextOp;
-          // Enable depthWrite as soon as a solid part is fading in or gently dimmed (>= 0.55),
-          // so internal sub-parts (e.g. switch rocker underside, battery cells inside black tray)
-          // never bleed in front of outer black housings during translucent-to-opaque transitions!
-          rawMat.depthWrite = isLedDome
-            ? targetOp >= 0.6 || nextOp >= 0.6
-            : isChassis
-              ? targetOp >= 0.5 || nextOp >= 0.5
+          // Acrylic sheets stay depthWrite=false so LED glows, wires & lower layers remain visible through them;
+          // solid housings enable depthWrite >= 0.55 to prevent internal-to-outer occlusion pops during fade-in.
+          rawMat.depthWrite = isAcrylicMesh
+            ? false
+            : isLedDome
+              ? targetOp >= 0.6 || nextOp >= 0.6
               : targetOp >= 0.55 || nextOp >= 0.55;
 
           if (tel.health === 'burned') {
             rawMat.color.setHex(0x18181b);
             rawMat.emissive.setHex(0x000000);
+            rawMat.emissiveIntensity = 0;
           } else if (this.thermalMode) {
             const tc = tempToThermalColor(tel.temperature);
             rawMat.color.copy(tc);
@@ -1762,9 +1791,9 @@ export class SimulatorScene3D {
             rawMat.emissiveIntensity = 0.25;
           } else {
             if (isLedDome && node.ledBaseHex !== undefined && node.ledOffHex !== undefined) {
-              const cOff = new THREE.Color(node.ledOffHex);
-              const cLit = new THREE.Color(node.ledBaseHex);
-              rawMat.color.copy(cOff).lerp(cLit, Math.min(1, ledVisual));
+              this.scratchColorA.setHex(node.ledOffHex);
+              this.scratchColorB.setHex(node.ledBaseHex);
+              rawMat.color.copy(this.scratchColorA).lerp(this.scratchColorB, Math.min(1, ledVisual));
             } else {
               const orig = node.originalColors.get(rawMat);
               if (orig !== undefined) rawMat.color.setHex(orig);
@@ -1772,7 +1801,10 @@ export class SimulatorScene3D {
             if (tel.health === 'hot') {
               rawMat.emissive.setHex(0x991b1b);
               rawMat.emissiveIntensity = Math.min(0.85, (tel.temperature - 70) / 80);
-            } else if (!isLedDome) {
+            } else if (isLedDome && node.ledBaseHex !== undefined) {
+              // Restore LED emissive color after exiting thermalMode or cooling down / repairing!
+              rawMat.emissive.setHex(node.ledBaseHex);
+            } else {
               rawMat.emissive.setHex(0x000000);
               rawMat.emissiveIntensity = 0;
             }
@@ -1821,18 +1853,17 @@ export class SimulatorScene3D {
     rs: SceneRenderState,
     canSpawnSmoke: boolean
   ) {
-    const up = new THREE.Vector3(0, 1, 0);
-    const posTmp = new THREE.Vector3();
-    const tanTmp = new THREE.Vector3();
+    const up = this.scratchUp;
+    const posTmp = this.scratchPos;
+    const tanTmp = this.scratchTan;
     const focusWire = rs.selectedWireUid;
     const trace = !rs.isEditMode ? (rs.inspectTrace ?? null) : null;
     const replugUid = rs.replugging?.wireUid ?? null;
     const replugEnd = rs.replugging?.movingEnd ?? null;
     const isDraggingAnyPart = rs.draggingCompUid !== null || this.ghostGroup.visible;
 
-    for (const m of this.wirePlugHitMeshes) {
-      m.visible = rs.allowPlugGrab;
-    }
+    this.allowPlugGrab = rs.allowPlugGrab;
+    this.replugHiddenWireUid = replugUid;
 
     const fadeLerp = Math.min(1, dt * 18);
     const applyPlugStyle = (
@@ -2055,12 +2086,15 @@ export class SimulatorScene3D {
       }
     });
 
-    // Keep shared metallic busbar posts visually synced with Observation trace, wire focus, X-Ray & thermal modes!
+    // Keep shared metallic busbar posts visually synced with Observation trace, wire focus, X-Ray, thermal & burned modes!
     for (const bp of this.busPosts) {
       let hasHighlightedWire = false;
       let maxTemp = 25;
       let anyHot = false;
+      let allBurned = bp.wireUids.size > 0;
+      let visibleWireCount = 0;
       bp.wireUids.forEach((wUid) => {
+        if (wUid !== replugUid) visibleWireCount++;
         if (trace !== null ? trace.highlightedWireUids.has(wUid) : focusWire === wUid) {
           hasHighlightedWire = true;
         }
@@ -2068,8 +2102,13 @@ export class SimulatorScene3D {
         if (wt) {
           if (wt.temperature > maxTemp) maxTemp = wt.temperature;
           if (wt.health === 'hot') anyHot = true;
+          if (wt.health !== 'burned') allBurned = false;
+        } else {
+          allBurned = false;
         }
       });
+      bp.group.visible = visibleWireCount > 0;
+      if (!bp.group.visible) continue;
 
       const targetOp =
         trace !== null
@@ -2098,7 +2137,11 @@ export class SimulatorScene3D {
       bp.mat.opacity = nextOp;
       bp.mat.depthWrite = targetOp >= 0.55 || nextOp >= 0.55;
 
-      if (this.thermalMode) {
+      if (allBurned) {
+        bp.mat.color.setHex(0x18181b);
+        bp.mat.emissive.setHex(0x000000);
+        bp.mat.emissiveIntensity = 0;
+      } else if (this.thermalMode) {
         const tc = tempToThermalColor(maxTemp);
         bp.mat.color.copy(tc);
         bp.mat.emissive.copy(tc);

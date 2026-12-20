@@ -192,7 +192,20 @@ body,
 }
 
 .sim-palette.view-muted {
-  opacity: 0.58;
+  opacity: 0.48;
+  pointer-events: none;
+  filter: grayscale(0.25);
+}
+
+.layer-switch.view-muted {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.tb-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+  pointer-events: none;
 }
 
 .wire-color-bar {

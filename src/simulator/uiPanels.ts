@@ -463,8 +463,14 @@ export function renderInspectorPanel(
   document.getElementById('btn-toggle-sw')?.addEventListener('click', () => cb.onToggleSwitch(comp));
   document.getElementById('btn-toggle-stall')?.addEventListener('click', () => cb.onToggleStall(comp));
   document.getElementById('inp-custom-val')?.addEventListener('change', (ev) => {
-    const v = Number((ev.target as HTMLInputElement).value);
-    if (!Number.isNaN(v) && v > 0) cb.onChangeCustomValue(comp, v);
+    const inp = ev.target as HTMLInputElement;
+    const raw = Number(inp.value);
+    if (!Number.isFinite(raw) || raw <= 0) return;
+    const min = spec.kind === 'battery' ? 0.5 : 1;
+    const max = spec.kind === 'battery' ? 24 : 100000;
+    const clamped = Math.max(min, Math.min(max, raw));
+    if (clamped !== raw) inp.value = String(clamped);
+    cb.onChangeCustomValue(comp, clamped);
   });
   document.getElementById('btn-rot-sel')?.addEventListener('click', () => cb.onRotateSelected(comp));
   document.getElementById('btn-del-sel')?.addEventListener('click', cb.onDeleteSelected);

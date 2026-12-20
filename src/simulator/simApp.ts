@@ -117,6 +117,7 @@ function pushUndo() {
     wires: wires.map((w) => ({ ...w, from: { ...w.from }, to: { ...w.to } }))
   });
   if (undoStack.length > 40) undoStack.shift();
+  btnUndo.disabled = !isEditFamily() || undoStack.length === 0;
 }
 
 function snapCoord(val: number): number {
@@ -178,6 +179,7 @@ function isOperableKind(kind: string): boolean {
 }
 
 function setWorkLayer(layerIdx: number) {
+  if (!isEditFamily()) return;
   activeWorkLayer = Math.max(0, Math.min(2, layerIdx));
   layerBtns.forEach((btn, i) => btn?.classList.toggle('active', i === activeWorkLayer));
   simScene.setWorkPlaneY(activeWorkLayer * LAYER_HEIGHT);
@@ -300,8 +302,15 @@ function setWireTargetUI(
 function syncPaletteUI() {
   const activeColor = state.kind === 'wiring' ? state.color : null;
   renderPalettePanel(paletteList, paletteSearch.value, activeColor, {
-    onPickWire: (w: WirePaletteItem) => enterWiringState(w),
+    onPickWire: (w: WirePaletteItem) => {
+      if (!isEditFamily()) return;
+      enterWiringState(w);
+    },
     onDragStartPart: (modelId, e) => {
+      if (!isEditFamily()) {
+        e.preventDefault();
+        return;
+      }
       if (state.kind !== 'edit-idle') transitionTo({ kind: 'edit-idle' });
       draggingCatalogModelId = modelId;
       e.dataTransfer?.setData('text/plain', modelId);
@@ -311,7 +320,10 @@ function syncPaletteUI() {
       simScene.setPlacementGhost(null);
       simScene.showBreadboardBusHighlights([]);
     },
-    onQuickPlacePart: (modelId) => quickPlacePart(modelId)
+    onQuickPlacePart: (modelId) => {
+      if (!isEditFamily()) return;
+      quickPlacePart(modelId);
+    }
   });
 }
 
@@ -373,16 +385,24 @@ function syncInspectorUI() {
       getPluggedHoles: getComponentPluggedHoles,
       onToggleSwitch: (comp) => {
         comp.switchClosed = !(comp.switchClosed !== false);
+        lastSimResult = solver.step(0.016, running, components, wires);
         syncInspectorUI();
       },
       onToggleStall: (comp) => {
         comp.stalled = !comp.stalled;
+        lastSimResult = solver.step(0.016, running, components, wires);
         syncInspectorUI();
       },
       onChangeCustomValue: (comp, value) => {
         pushUndo();
         comp.customValue = value;
-        rebuildScene();
+        const spec = getCatalogItem(comp.modelId);
+        if (spec.kind === 'battery') {
+          rebuildScene(); // Battery voltage text is baked onto 3D label texture
+        } else {
+          lastSimResult = solver.step(0.016, running, components, wires);
+          syncInspectorUI();
+        }
       },
       onChangeElevation: (comp, targetY) => tryChangeElevation(comp, targetY),
       onRotateSelected: (comp) => tryRotateComponent(comp),
@@ -408,12 +428,33 @@ function syncInspectorUI() {
 }
 
 function transitionTo(next: InteractionState) {
-  const prevKind = state.kind;
+  const prevState = state;
+  const prevKind = prevState.kind;
+
+  // Cleanly roll back an aborted component drag & always clear the temporary drag elevation plane!
+  if (prevState.kind === 'dragging-comp' && next.kind !== 'dragging-comp') {
+    simScene.setDragPlaneY(null);
+    if (prevState.moved) {
+      const dragged = components.find((c) => c.uid === prevState.compUid);
+      if (dragged) {
+        dragged.x = prevState.origX;
+        dragged.y = prevState.origY;
+        dragged.z = prevState.origZ;
+      }
+      undoStack.pop();
+      simScene.syncCircuitGeometry(components, wires);
+      lastSimResult = solver.step(0.016, running, components, wires);
+      lastPinTagOwner = null;
+    }
+    domEl.style.cursor = 'default';
+  }
+
   state = next;
 
   // Always restore controls & clear ephemeral previews unless the new state uses them
   if (next.kind !== 'dragging-comp' && next.kind !== 'replugging') {
     simScene.controls.enabled = true;
+    simScene.setDragPlaneY(null);
   }
   if (next.kind !== 'wiring' && next.kind !== 'replugging') {
     simScene.setPreviewWire(null, null);
@@ -428,13 +469,15 @@ function transitionTo(next: InteractionState) {
   hoveredWireUid = null;
   hoveredPlug = null;
 
-  // Sync topbar mode pills, layer switcher & palette dim state
+  // Sync topbar mode pills, layer switcher, edit action buttons & palette dim state
   const isReadOnly = next.kind === 'inspect' || next.kind === 'play';
   btnModeEdit.classList.toggle('active', !isReadOnly);
   btnModeInspect.classList.toggle('active', next.kind === 'inspect');
   btnModePlay.classList.toggle('active', next.kind === 'play');
   paletteAside.classList.toggle('view-muted', isReadOnly);
   layerSwitchEl?.classList.toggle('view-muted', isReadOnly);
+  btnUndo.disabled = isReadOnly || undoStack.length === 0;
+  btnClear.disabled = isReadOnly;
 
   if (next.kind === 'wire-focus') {
     selectedWireUid = next.wireUid;
@@ -654,10 +697,12 @@ presetSelect.addEventListener('change', () => {
   }
 });
 
-function loadPreset(presetId: string) {
+function loadPreset(presetId: string, recordUndo = true) {
   const preset = SIM_PRESETS.find((p) => p.id === presetId);
   if (!preset) return;
-  pushUndo();
+  if (recordUndo && (components.length > 0 || wires.length > 0)) {
+    pushUndo();
+  }
   const snap = preset.build();
   components = snap.components;
   wires = snap.wires;
@@ -674,16 +719,32 @@ function setRunning(next: boolean) {
   running = next;
   btnRun.classList.toggle('running', running);
   btnRun.textContent = running ? '⏹ 停止仿真' : '▶ 运行仿真';
-  if (!running) alertStack.innerHTML = '';
+  if (!running) {
+    lastSimResult = solver.step(0, false, components, wires);
+    updateAlertBanner(lastSimResult);
+  }
+  if (state.kind === 'play') {
+    statusModeEl.textContent = running
+      ? '🎮 执行模式 (P)：纯净实景运行中（点击开关/马达直接触发操作，点击其他区域不淡化，自由旋转观察）'
+      : '🎮 执行模式 (P)：仿真已暂停（点击顶栏「▶ 运行仿真」恢复通电）';
+  }
 }
 
 function performUndo() {
+  if (!isEditFamily()) return;
   const prev = undoStack.pop();
   if (!prev) return;
+  if (state.kind === 'dragging-comp') {
+    // Discard active drag without popping another undo entry
+    state = { kind: 'edit-idle' };
+    simScene.setDragPlaneY(null);
+    simScene.controls.enabled = true;
+  }
   components = prev.components;
   wires = prev.wires;
   selectedCompUid = null;
   selectedWireUid = null;
+  solver.repairBurnedComponents();
   transitionTo({ kind: 'edit-idle' });
   rebuildScene();
 }
@@ -742,6 +803,7 @@ layerBtns.forEach((btn, idx) => {
 });
 btnUndo.addEventListener('click', performUndo);
 btnClear.addEventListener('click', () => {
+  if (!isEditFamily()) return;
   if (components.length === 0 && wires.length === 0) return;
   pushUndo();
   components = [];
@@ -783,10 +845,11 @@ function resolveTargetEndpoint(
           { type: 'hole', boardUid: plugged.board.uid, holeId: plugged.holeId },
           components
         );
+        const boardSurfaceY = (plugged.board.y ?? 0) + BREADBOARD_TOP_Y + 0.02;
         return {
           endpoint: { type: 'hole', boardUid: plugged.board.uid, holeId: plugged.holeId },
           worldPos: holeWorld
-            ? new THREE.Vector3(holeWorld.x, BREADBOARD_TOP_Y + 0.02, holeWorld.z)
+            ? new THREE.Vector3(holeWorld.x, boardSurfaceY, holeWorld.z)
             : hit.pinHits[0].point.clone(),
           labelBody: `孔 ${plugged.holeId}`,
           busTargets: [{ board: plugged.board, holeId: plugged.holeId }],
@@ -904,7 +967,7 @@ canvasWrap.addEventListener('drop', (e) => {
   draggingCatalogModelId = null;
   simScene.setPlacementGhost(null);
   simScene.showBreadboardBusHighlights([]);
-  if (!modelId) return;
+  if (!modelId || !isEditFamily()) return;
 
   updateNDCFromClient(e.clientX, e.clientY);
   const { groundPt } = simScene.raycastWorkbench(pointerNDC, components);
@@ -961,9 +1024,13 @@ function startReplugging(
     returnToWireFocus
   });
 
+  const origBoard =
+    originalEndpoint.type === 'hole'
+      ? components.find((c) => c.uid === originalEndpoint.boardUid)
+      : undefined;
   const initialMovingPos =
     originalEndpoint.type === 'hole'
-      ? new THREE.Vector3(origWorldPos.x, BREADBOARD_TOP_Y + 0.02, origWorldPos.z)
+      ? new THREE.Vector3(origWorldPos.x, (origBoard?.y ?? 0) + BREADBOARD_TOP_Y + 0.02, origWorldPos.z)
       : origWorldPos.clone();
   simScene.setPreviewWire(
     fixedWorldPos,
@@ -997,7 +1064,10 @@ function startReplugging(
 
 domEl.addEventListener('pointerdown', (e) => {
   if (e.button === 2) {
-    if (state.kind === 'wiring') {
+    if (state.kind === 'dragging-comp') {
+      transitionTo({ kind: 'edit-idle' });
+      statusModeEl.textContent = '已取消拖拽，元件已回到原位';
+    } else if (state.kind === 'wiring') {
       transitionTo({ kind: 'edit-idle' });
     } else if (state.kind === 'replugging') {
       transitionTo(state.returnToWireFocus ? { kind: 'wire-focus', wireUid: state.wireUid } : { kind: 'edit-idle' });
@@ -1018,7 +1088,9 @@ domEl.addEventListener('pointerdown', (e) => {
       const targetWireUid = state.wireUid;
       const plugHit = hit.handleHits.find((h) => h.object.userData.wireUid === targetWireUid);
       if (plugHit) {
-        startReplugging(targetWireUid, plugHit.object.userData.end as 'from' | 'to', true);
+        if (startReplugging(targetWireUid, plugHit.object.userData.end as 'from' | 'to', true)) {
+          try { domEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        }
       } else {
         domEl.style.cursor = 'grabbing';
       }
@@ -1030,11 +1102,15 @@ domEl.addEventListener('pointerdown', (e) => {
       const plugHit =
         hit.handleHits.find((h) => xrayMode || h.distance <= compDist + 0.08) ?? null;
       if (plugHit) {
-        startReplugging(
-          plugHit.object.userData.wireUid as string,
-          plugHit.object.userData.end as 'from' | 'to',
-          false
-        );
+        if (
+          startReplugging(
+            plugHit.object.userData.wireUid as string,
+            plugHit.object.userData.end as 'from' | 'to',
+            false
+          )
+        ) {
+          try { domEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        }
         return;
       }
 
@@ -1064,6 +1140,7 @@ domEl.addEventListener('pointerdown', (e) => {
           };
           simScene.controls.enabled = false;
           domEl.style.cursor = 'grabbing';
+          try { domEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
           return;
         }
       }
@@ -1084,6 +1161,11 @@ domEl.addEventListener('pointerdown', (e) => {
 });
 
 domEl.addEventListener('pointermove', (e) => {
+  // Fast exit during camera orbit drags: skip expensive 3D raycasting completely!
+  if ((e.buttons & 1) !== 0 && state.kind !== 'dragging-comp' && state.kind !== 'replugging') {
+    domEl.style.cursor = 'grabbing';
+    return;
+  }
   updateNDCFromClient(e.clientX, e.clientY);
   const hit = simScene.raycastWorkbench(pointerNDC, components);
 
@@ -1241,8 +1323,11 @@ domEl.addEventListener('pointermove', (e) => {
         statusHoverEl.textContent = '拖到或点击目标空孔/针脚改接端点（空白处松手或 Esc 复原）';
         domEl.style.cursor = 'grabbing';
       }
-      const hasBoard = components.some((c) => getCatalogItem(c.modelId).kind === 'breadboard');
-      const fallbackY = hasBoard ? BREADBOARD_TOP_Y + 0.08 : 0.24;
+      const layerBaseY = activeWorkLayer * LAYER_HEIGHT;
+      const hasBoard = components.some(
+        (c) => getCatalogItem(c.modelId).kind === 'breadboard' && Math.abs((c.y ?? 0) - layerBaseY) <= 0.35
+      );
+      const fallbackY = layerBaseY + (hasBoard ? BREADBOARD_TOP_Y + 0.08 : 0.24);
       const previewEnd = target ? target.worldPos : hit.groundPt.clone().setY(fallbackY);
       const movingPlugKind = target
         ? target.endpoint.type === 'hole'
@@ -1297,8 +1382,11 @@ domEl.addEventListener('pointermove', (e) => {
       }
 
       if (state.start) {
-        const hasBoard = components.some((c) => getCatalogItem(c.modelId).kind === 'breadboard');
-        const fallbackY = hasBoard ? BREADBOARD_TOP_Y + 0.08 : 0.24;
+        const layerBaseY = activeWorkLayer * LAYER_HEIGHT;
+        const hasBoard = components.some(
+          (c) => getCatalogItem(c.modelId).kind === 'breadboard' && Math.abs((c.y ?? 0) - layerBaseY) <= 0.35
+        );
+        const fallbackY = layerBaseY + (hasBoard ? BREADBOARD_TOP_Y + 0.08 : 0.24);
         const previewEnd = target ? target.worldPos : hit.groundPt.clone().setY(fallbackY);
         const movingPlugKind = target
           ? target.endpoint.type === 'hole'
@@ -1407,7 +1495,22 @@ domEl.addEventListener('pointermove', (e) => {
   }
 });
 
+domEl.addEventListener('pointercancel', (e) => {
+  try {
+    if (domEl.hasPointerCapture(e.pointerId)) domEl.releasePointerCapture(e.pointerId);
+  } catch { /* ignore */ }
+  if (state.kind === 'dragging-comp') {
+    transitionTo({ kind: 'edit-idle' });
+  } else if (state.kind === 'replugging') {
+    transitionTo(state.returnToWireFocus ? { kind: 'wire-focus', wireUid: state.wireUid } : { kind: 'edit-idle' });
+  }
+  simScene.controls.enabled = true;
+});
+
 domEl.addEventListener('pointerup', (e) => {
+  try {
+    if (domEl.hasPointerCapture(e.pointerId)) domEl.releasePointerCapture(e.pointerId);
+  } catch { /* ignore */ }
   simScene.controls.enabled = true;
   if (e.button !== 0) return;
 
@@ -1429,8 +1532,8 @@ domEl.addEventListener('pointerup', (e) => {
     simScene.showBreadboardBusHighlights([]);
     domEl.style.cursor = 'grab';
     if (wasMoved) {
+      const comp = components.find((c) => c.uid === draggedUid);
       if (hadConflict || wasOverHoleless) {
-        const comp = components.find((c) => c.uid === draggedUid);
         if (comp) {
           comp.x = origX;
           comp.y = origY;
@@ -1441,7 +1544,16 @@ domEl.addEventListener('pointerup', (e) => {
         statusModeEl.textContent = hadConflict
           ? '⛔ 目标插孔已被占用，元件已自动回弹原位'
           : '未对准有效插孔，元件已自动回弹原位';
+      } else if (
+        comp &&
+        Math.abs(comp.x - origX) < 1e-4 &&
+        Math.abs((comp.y ?? 0) - origY) < 1e-4 &&
+        Math.abs(comp.z - origZ) < 1e-4
+      ) {
+        // Returned to exact starting coordinates -> pop no-op undo snapshot
+        undoStack.pop();
       }
+      btnUndo.disabled = undoStack.length === 0;
       return;
     }
     // Short click (< 260ms): 1st click selects only; clicking an already-selected switch toggles ON/OFF!
@@ -1450,6 +1562,7 @@ domEl.addEventListener('pointerup', (e) => {
       const spec = getCatalogItem(comp.modelId);
       if (holdDurationMs < 260 && spec.kind === 'switch' && selectedCompUid === draggedUid) {
         comp.switchClosed = !(comp.switchClosed !== false);
+        lastSimResult = solver.step(0.016, running, components, wires);
       }
       selectedCompUid = draggedUid;
       selectedWireUid = null;
@@ -1514,22 +1627,27 @@ domEl.addEventListener('pointerup', (e) => {
           selectedCompUid = null;
           wireTraceMode = 'net';
         }
-      } else if (hit.compHits.length > 0) {
-        const uid = hit.compHits[0].object.userData.compUid as string;
-        const comp = components.find((c) => c.uid === uid);
-        if (comp) {
-          // Unified with Edit mode: 1st click selects to inspect; clicking an already-selected switch toggles ON/OFF!
-          if (getCatalogItem(comp.modelId).kind === 'switch' && selectedCompUid === uid) {
-            comp.switchClosed = !(comp.switchClosed !== false);
+      } else {
+        const clickedCompUid =
+          (hit.compHits[0]?.object.userData.compUid as string | undefined) ??
+          (hit.pinHits[0]?.object.userData.compUid as string | undefined);
+        if (clickedCompUid) {
+          const comp = components.find((c) => c.uid === clickedCompUid);
+          if (comp) {
+            // Unified with Edit mode: 1st click selects to inspect; clicking an already-selected switch toggles ON/OFF!
+            if (getCatalogItem(comp.modelId).kind === 'switch' && selectedCompUid === clickedCompUid) {
+              comp.switchClosed = !(comp.switchClosed !== false);
+              lastSimResult = solver.step(0.016, running, components, wires);
+            }
+            selectedCompUid = clickedCompUid;
+            selectedWireUid = null;
+            wireTraceMode = 'net';
           }
-          selectedCompUid = uid;
+        } else {
+          selectedCompUid = null;
           selectedWireUid = null;
           wireTraceMode = 'net';
         }
-      } else {
-        selectedCompUid = null;
-        selectedWireUid = null;
-        wireTraceMode = 'net';
       }
       syncInspectorUI();
       return;
@@ -1538,16 +1656,20 @@ domEl.addEventListener('pointerup', (e) => {
     case 'play': {
       // Pure distraction-free physical interaction: zero dimming, zero highlights, zero selection!
       // Clicking an operable component (switch / motor stall) triggers its physical action directly.
-      if (hit.compHits.length > 0) {
-        const uid = hit.compHits[0].object.userData.compUid as string;
-        const comp = components.find((c) => c.uid === uid);
+      const clickedCompUid =
+        (hit.compHits[0]?.object.userData.compUid as string | undefined) ??
+        (hit.pinHits[0]?.object.userData.compUid as string | undefined);
+      if (clickedCompUid) {
+        const comp = components.find((c) => c.uid === clickedCompUid);
         if (comp) {
           const spec = getCatalogItem(comp.modelId);
           if (spec.kind === 'switch') {
             comp.switchClosed = !(comp.switchClosed !== false);
+            lastSimResult = solver.step(0.016, running, components, wires);
             statusHoverEl.textContent = `${spec.shortName} 已切换为 ${comp.switchClosed !== false ? '闭合 ON' : '断开 OFF'}`;
           } else if (spec.kind === 'motor') {
             comp.stalled = !comp.stalled;
+            lastSimResult = solver.step(0.016, running, components, wires);
             statusHoverEl.textContent = `${spec.shortName}：${comp.stalled ? '🧱 已模拟堵转' : '⚙️ 已恢复自由转动'}`;
           }
         }
@@ -1645,13 +1767,21 @@ function endAltPeek() {
   if (state.kind === 'edit-idle') simScene.showBreadboardBusHighlights([]);
 }
 
-window.addEventListener('blur', endAltPeek);
+window.addEventListener('blur', () => {
+  endAltPeek();
+  if (state.kind === 'dragging-comp') {
+    transitionTo({ kind: 'edit-idle' });
+  } else if (state.kind === 'replugging') {
+    transitionTo(state.returnToWireFocus ? { kind: 'wire-focus', wireUid: state.wireUid } : { kind: 'edit-idle' });
+  }
+});
 window.addEventListener('keyup', (e) => {
   if (e.key === 'Alt') endAltPeek();
 });
 
 window.addEventListener('keydown', (e) => {
-  if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
+  const tag = (e.target as HTMLElement)?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
   if (e.key === 'Alt') {
     e.preventDefault();
@@ -1691,7 +1821,10 @@ window.addEventListener('keydown', (e) => {
     }
   }
   if (e.code === 'Escape') {
-    if (state.kind === 'wiring' || state.kind === 'wire-focus') {
+    if (state.kind === 'dragging-comp') {
+      transitionTo({ kind: 'edit-idle' });
+      statusModeEl.textContent = '已取消拖拽，元件已回到原位';
+    } else if (state.kind === 'wiring' || state.kind === 'wire-focus') {
       transitionTo({ kind: 'edit-idle' });
     } else if (state.kind === 'replugging') {
       transitionTo(state.returnToWireFocus ? { kind: 'wire-focus', wireUid: state.wireUid } : { kind: 'edit-idle' });
@@ -1711,6 +1844,8 @@ window.addEventListener('keydown', (e) => {
     performUndo();
     return;
   }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+
   if (e.code === 'KeyR' && selectedCompUid && state.kind === 'edit-idle') {
     const comp = components.find((c) => c.uid === selectedCompUid);
     if (comp) tryRotateComponent(comp);
@@ -1725,7 +1860,11 @@ window.addEventListener('keydown', (e) => {
     }
     return;
   }
-  if ((e.code === 'Delete' || e.code === 'Backspace') && (selectedCompUid || selectedWireUid)) {
+  if (
+    (e.code === 'Delete' || e.code === 'Backspace') &&
+    (state.kind === 'edit-idle' || state.kind === 'wire-focus') &&
+    (selectedCompUid || selectedWireUid)
+  ) {
     e.preventDefault();
     deleteSelected();
   }
@@ -1782,6 +1921,10 @@ function buildSceneRenderState(): SceneRenderState {
 }
 
 function syncOverlays() {
+  // Read canvas viewport dimensions ONCE per frame (eliminates forced synchronous reflow per pin!)
+  const canvasW = domEl.clientWidth;
+  const canvasH = domEl.clientHeight;
+
   // Inspect mode single top probe badge (never shown in distraction-free Play mode!)
   if (state.kind === 'inspect' && selectedCompUid) {
     const comp = components.find((c) => c.uid === selectedCompUid);
@@ -1789,7 +1932,7 @@ function syncOverlays() {
     if (comp && anchor) {
       const spec = getCatalogItem(comp.modelId);
       const tel = lastSimResult.components[comp.uid];
-      const scr = simScene.projectToCanvas(anchor);
+      const scr = simScene.projectToCanvas(anchor, canvasW, canvasH);
       if (scr.visible && spec.kind !== 'breadboard') {
         let txt = `🔬 ${spec.shortName}`;
         if (tel?.health === 'burned') {
@@ -1846,12 +1989,12 @@ function syncOverlays() {
   }
 
   for (const item of pinTagPool) {
-    const a = simScene.getComponentPinAnchors(item.compUid).find((x) => x.pinId === item.pinId);
-    if (!a) {
+    const worldPos = simScene.getComponentPinWorldPos(item.compUid, item.pinId);
+    if (!worldPos) {
       item.el.style.display = 'none';
       continue;
     }
-    const scr = simScene.projectToCanvas(a.worldPos);
+    const scr = simScene.projectToCanvas(worldPos, canvasW, canvasH);
     item.el.style.display = scr.visible ? 'block' : 'none';
     if (scr.visible) {
       item.el.style.left = `${scr.x}px`;
@@ -1880,5 +2023,5 @@ window.addEventListener('resize', () => {
   simScene.resize(canvasWrap.clientWidth, canvasWrap.clientHeight);
 });
 
-loadPreset('breadboard-led');
+loadPreset('breadboard-led', false);
 animate();

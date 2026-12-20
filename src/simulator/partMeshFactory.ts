@@ -511,8 +511,18 @@ export function disposeGroupChildren(
   const disposedTexs = new Set<THREE.Texture>();
 
   group.traverse((obj) => {
+    // 1. Free InstancedMesh GPU instanceMatrix buffer (e.g. breadboard 400 holes)
+    if (obj instanceof THREE.InstancedMesh) {
+      obj.dispose();
+    }
+    // 2. NEVER dispose THREE.Sprite's global singleton _geometry!
     const mesh = obj as THREE.Mesh;
-    if (mesh.geometry && !sharedSet.has(mesh.geometry) && !disposedGeos.has(mesh.geometry)) {
+    if (
+      !(obj instanceof THREE.Sprite) &&
+      mesh.geometry &&
+      !sharedSet.has(mesh.geometry) &&
+      !disposedGeos.has(mesh.geometry)
+    ) {
       disposedGeos.add(mesh.geometry);
       mesh.geometry.dispose();
     }
@@ -533,17 +543,22 @@ export function disposeGroupChildren(
   group.clear();
 }
 
-export function tempToThermalColor(tempC: number): THREE.Color {
+const _thBlue = new THREE.Color(0x1d4ed8);
+const _thGreen = new THREE.Color(0x10b981);
+const _thYellow = new THREE.Color(0xfacc15);
+const _thRed = new THREE.Color(0xef4444);
+const _thScratch = new THREE.Color();
+
+export function tempToThermalColor(tempC: number, target: THREE.Color = _thScratch): THREE.Color {
   const t = Math.max(0, Math.min(1, (tempC - 25) / 115));
-  const c = new THREE.Color();
   if (t < 0.33) {
-    c.lerpColors(new THREE.Color(0x1d4ed8), new THREE.Color(0x10b981), t / 0.33);
+    target.lerpColors(_thBlue, _thGreen, t / 0.33);
   } else if (t < 0.66) {
-    c.lerpColors(new THREE.Color(0x10b981), new THREE.Color(0xfacc15), (t - 0.33) / 0.33);
+    target.lerpColors(_thGreen, _thYellow, (t - 0.33) / 0.33);
   } else {
-    c.lerpColors(new THREE.Color(0xfacc15), new THREE.Color(0xef4444), (t - 0.66) / 0.34);
+    target.lerpColors(_thYellow, _thRed, (t - 0.66) / 0.34);
   }
-  return c;
+  return target;
 }
 
 export function buildComponentNode(
@@ -1161,14 +1176,17 @@ export function buildComponentNode(
     s.lineTo(-hw, hd);
     s.closePath();
 
-    const deckGeo = new THREE.ExtrudeGeometry(s, {
-      depth: spec.size.h,
-      bevelEnabled: true,
-      bevelThickness: 0.03,
-      bevelSize: 0.03,
-      bevelSegments: 2
+    const deckGeo = getCachedGeo(assets, `chassis-deck:${spec.modelId}`, () => {
+      const g = new THREE.ExtrudeGeometry(s, {
+        depth: spec.size.h,
+        bevelEnabled: true,
+        bevelThickness: 0.03,
+        bevelSize: 0.03,
+        bevelSegments: 2
+      });
+      g.rotateX(-Math.PI / 2);
+      return g;
     });
-    deckGeo.rotateX(-Math.PI / 2);
     const deck = new THREE.Mesh(
       deckGeo,
       new THREE.MeshStandardMaterial({
@@ -1176,10 +1194,12 @@ export function buildComponentNode(
         roughness: 0.22,
         metalness: 0.15,
         transparent: true,
-        opacity: 0.56
+        opacity: 0.56,
+        depthWrite: false
       })
     );
     deck.position.set(0, 0.03, 0);
+    deck.userData.isAcrylicPlate = true;
     trackBody(deck);
 
     // Subtle mounting slot trim rails on deck
@@ -1208,6 +1228,7 @@ export function buildComponentNode(
       })
     );
     plate.position.set(0, plateY, 0);
+    plate.userData.isAcrylicPlate = true;
     trackBody(plate);
 
     // Subtle edge trim frame around the upper deck plate so its elevation reads unmistakably in 3D
@@ -1543,7 +1564,9 @@ export function buildComponentNode(
     group.add(padFrame);
 
     // Hitbox centered squarely on the actual vertical pin post (or straight axial lead tip for flat resistors)
+    // visible = false eliminates invisible hitbox WebGL draw calls while Three.js Raycaster still intersects it!
     const hit = new THREE.Mesh(assets.pinHitGeo, assets.pinHitMat);
+    hit.visible = false;
     hit.position.set(px, isFlatAxialResistor ? pinTopY : Math.max(0.12, pinTopY - 0.08), pz);
     hit.userData = { hitKind: 'pin', compUid: comp.uid, pinId: p.id };
     group.add(hit);
@@ -1621,6 +1644,7 @@ export function buildWirePlugNode(
 
     const hitCenter = new THREE.Vector3(pos.x, boardTopY + 0.17, pos.z);
     const plugHit = new THREE.Mesh(assets.plugHitGeo, assets.plugHitMat);
+    plugHit.visible = false;
     plugHit.position.copy(hitCenter);
     plugHit.userData = { hitKind: 'wireHandle', wireUid, end };
     wireRoot.add(plugHit);
@@ -1652,6 +1676,7 @@ export function buildWirePlugNode(
   const hitOffset = stackIndex > 0 ? 0.11 : 0.03;
   const hitCenter = basePos.clone().addScaledVector(dir, hitOffset);
   const plugHit = new THREE.Mesh(assets.plugHitGeo, assets.plugHitMat);
+  plugHit.visible = false;
   plugHit.position.copy(hitCenter);
   plugHit.userData = { hitKind: 'wireHandle', wireUid, end };
   wireRoot.add(plugHit);
@@ -1694,6 +1719,7 @@ export function buildWireNode(
     new THREE.TubeGeometry(curve, Math.max(16, Math.round(curveLength * 8)), 0.048, 6, false),
     assets.wireHitMat
   );
+  hitMesh.visible = false;
   hitMesh.userData = { hitKind: 'wire', wireUid: w.uid };
   wireHitMeshes.push(hitMesh);
 

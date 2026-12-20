@@ -87,6 +87,13 @@ export const BREADBOARD_400_HOLES: BreadboardHoleDef[] = generate400HoleDefs();
 export const BREADBOARD_HOLE_MAP = new Map<string, BreadboardHoleDef>(
   BREADBOARD_400_HOLES.map((h) => [h.holeId, h])
 );
+const BREADBOARD_GRID_MAP = new Map<string, BreadboardHoleDef>(
+  BREADBOARD_400_HOLES.map((h) => [`${h.gx},${h.gz}`, h])
+);
+const BOARD_MIN_GX = -14;
+const BOARD_MAX_GX = 15;
+const BOARD_MIN_GZ = -8;
+const BOARD_MAX_GZ = 8;
 
 const BUS_TO_HOLES = new Map<string, BreadboardHoleDef[]>();
 for (const h of BREADBOARD_400_HOLES) {
@@ -118,11 +125,12 @@ export function getHoleWorldPos(
 /** True when a component at base elevation compY is on the same layer as the breadboard */
 export function isCompOnBoardLayer(compY: number, board: SimComponentInstance): boolean {
   const by = board.y ?? 0;
-  return Math.abs(compY - by) <= 0.35 || Math.abs(compY - (by + BREADBOARD_TOP_Y)) <= 0.22;
+  return Math.abs(compY - by) <= 0.12 || Math.abs(compY - (by + BREADBOARD_TOP_Y)) <= 0.12;
 }
 
 /**
  * Find the closest breadboard hole within maxDist world units of (wx, wz).
+ * Uses O(1) inverse-rotation grid lookup instead of scanning all 400 holes.
  * If compY is provided, ONLY considers breadboards on the same vertical layer so Layer-2 parts
  * floating above a Layer-1 breadboard never falsely plug into or short with Layer-1 holes!
  */
@@ -142,18 +150,41 @@ export function findNearestBoardHole(
     dist: number;
   } | null = null;
 
+  const rGrid = Math.ceil(maxDist / PITCH) + 1;
+
   for (const board of boards) {
     if (compY !== undefined && !isCompOnBoardLayer(compY, board)) continue;
-    // Quick bounding-box reject
-    if (Math.abs(wx - board.x) > 5.4 || Math.abs(wz - board.z) > 5.4) continue;
+    const dx = wx - board.x;
+    const dz = wz - board.z;
+    // Transform world delta into breadboard local grid coordinates (inverse of rotateGridOffset)
+    const [lx, lz] = rotateGridOffset(dx, dz, -board.rotQuarter);
+    const gxF = lx / PITCH;
+    const gzF = lz / PITCH;
+
+    const minGx = Math.max(BOARD_MIN_GX, Math.floor(gxF - rGrid));
+    const maxGx = Math.min(BOARD_MAX_GX, Math.ceil(gxF + rGrid));
+    if (minGx > maxGx) continue;
+    const minGz = Math.max(BOARD_MIN_GZ, Math.floor(gzF - rGrid));
+    const maxGz = Math.min(BOARD_MAX_GZ, Math.ceil(gzF + rGrid));
+    if (minGz > maxGz) continue;
+
     const topY = (board.y ?? 0) + BREADBOARD_TOP_Y;
-    for (const h of BREADBOARD_400_HOLES) {
-      const [rx, rz] = rotateGridOffset(h.gx, h.gz, board.rotQuarter);
-      const hx = board.x + rx * PITCH;
-      const hz = board.z + rz * PITCH;
-      const d = Math.hypot(wx - hx, wz - hz);
-      if (d <= maxDist && (!best || d < best.dist)) {
-        best = { boardUid: board.uid, hole: h, x: hx, y: topY, z: hz, dist: d };
+    for (let gx = minGx; gx <= maxGx; gx++) {
+      for (let gz = minGz; gz <= maxGz; gz++) {
+        const h = BREADBOARD_GRID_MAP.get(`${gx},${gz}`);
+        if (!h) continue;
+        const d = Math.hypot((gxF - gx) * PITCH, (gzF - gz) * PITCH);
+        if (d <= maxDist && (!best || d < best.dist)) {
+          const [rx, rz] = rotateGridOffset(h.gx, h.gz, board.rotQuarter);
+          best = {
+            boardUid: board.uid,
+            hole: h,
+            x: board.x + rx * PITCH,
+            y: topY,
+            z: board.z + rz * PITCH,
+            dist: d
+          };
+        }
       }
     }
   }
@@ -207,7 +238,9 @@ export function resolveComponentBaseY(
 ): number {
   const rawY = comp.y ?? 0;
   const spec = getCatalogItem(comp.modelId);
-  if (spec.kind === 'breadboard' || boards.length === 0) return rawY;
+  if (spec.kind === 'breadboard' || spec.kind === 'chassis' || spec.kind === 'deck' || boards.length === 0) {
+    return rawY;
+  }
 
   for (const p of spec.pins) {
     const wp = getPinWorldXZ(comp.x, comp.z, comp.rotQuarter, p.gx, p.gz);
