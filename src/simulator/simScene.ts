@@ -175,10 +175,16 @@ export class SimulatorScene3D {
   private previewStartFemaleGroup = new THREE.Group();
   private previewStartFemaleBootMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.38 });
 
-  // Placement ghost preview while dragging a part from the palette
+  // Placement ghost preview while dragging a part from the palette (uses real cached 3D component models!)
   private ghostGroup = new THREE.Group();
-  private ghostMesh: THREE.Mesh;
+  private ghostModelCache = new Map<
+    string,
+    { root: THREE.Group; bodyMats: THREE.MeshStandardMaterial[] }
+  >();
+  private activeGhostModelKey: string | null = null;
   private ghostPinDots: THREE.Mesh[] = [];
+  private scratchPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  private frameSeenMats = new Set<THREE.Material>();
 
   // Smoke particle system for hot/burned components
   private smokePuffs: SmokePuff[] = [];
@@ -221,12 +227,7 @@ export class SimulatorScene3D {
 
     this.scene.add(this.compRoot, this.wireRoot, this.fxRoot, this.busHighlightGroup, this.traceBusGroup);
 
-    // Placement ghost
-    this.ghostMesh = new THREE.Mesh(
-      new THREE.BoxGeometry(1, 0.4, 0.6),
-      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.25, depthWrite: false })
-    );
-    this.ghostGroup.add(this.ghostMesh);
+    // Placement ghost pin highlight frames (real 3D component model is lazily cached per modelId)
     for (let i = 0; i < 16; i++) {
       const pm = new THREE.Mesh(
         this.assets.socketFrameGeo,
@@ -746,9 +747,9 @@ export class SimulatorScene3D {
         }
       }
       // Register each metal pin post as a thin obstacle so unrelated wires never cut across it.
-      // For flat axial resistors, also register the straight horizontal wire shaft (trimmed slightly inside both tips)
+      // For flat axial resistors & diodes, also register the straight horizontal wire shaft (trimmed slightly inside both tips)
       // so wires approach the solder tips cleanly from outside instead of entering mid-lead and doubling back!
-      const isFlatAxialRes = spec.kind === 'resistor' && !node.isPluggedOnBoard;
+      const isFlatAxialRes = (spec.kind === 'resistor' || spec.kind === 'diode') && !node.isPluggedOnBoard;
       if (isFlatAxialRes && node.pinAnchors.size >= 2) {
         const anchors = Array.from(node.pinAnchors.values());
         const a = anchors[0].worldPos;
@@ -809,8 +810,8 @@ export class SimulatorScene3D {
       if (ep.type !== 'pin') return base.y;
       const node = this.compNodes.get(ep.compUid);
       const compSpec = node ? getCatalogItem(node.modelId) : null;
-      // Flat axial resistor off-breadboard: solder directly onto the straight horizontal lead tip!
-      if (compSpec?.kind === 'resistor' && node && !node.isPluggedOnBoard) {
+      // Flat axial resistor/diode off-breadboard: solder directly onto the straight horizontal lead tip!
+      if ((compSpec?.kind === 'resistor' || compSpec?.kind === 'diode') && node && !node.isPluggedOnBoard) {
         return base.y;
       }
       const compBaseY = node?.baseY ?? 0;
@@ -1510,6 +1511,82 @@ export class SimulatorScene3D {
     this.fxRoot.add(this.previewWireMesh, this.previewWireXrayMesh);
   }
 
+  /** Intersect pointer ray with an arbitrary horizontal plane Y = planeY (eliminates height parallax while dragging!) */
+  raycastPlaneAtY(ndc: THREE.Vector2, planeY: number): THREE.Vector3 | null {
+    this.raycaster.setFromCamera(ndc, this.camera);
+    this.scratchPlane.constant = -planeY;
+    const out = new THREE.Vector3();
+    return this.raycaster.ray.intersectPlane(this.scratchPlane, out);
+  }
+
+  private getOrBuildGhostModel(modelId: string, isOnBoard: boolean) {
+    const key = `${modelId}:${isOnBoard ? 'b' : 'd'}`;
+    let entry = this.ghostModelCache.get(key);
+    if (!entry) {
+      const spec = getCatalogItem(modelId);
+      const dummyComp: SimComponentInstance = {
+        uid: `__ghost_${key}`,
+        modelId,
+        x: 0,
+        y: 0,
+        z: 0,
+        rotQuarter: 0,
+        switchClosed: spec.kind === 'switch' ? true : spec.kind === 'button' ? false : undefined,
+        customValue: spec.kind === 'potentiometer' ? 50 : undefined
+      };
+      const node = buildComponentNode(dummyComp, spec, 0, isOnBoard, this.assets, {
+        boardHitMeshes: [],
+        compHitMeshes: [],
+        pinHitMeshes: []
+      });
+      const root = node.group;
+      const bodyMats: THREE.MeshStandardMaterial[] = [];
+      const seenMats = new Set<THREE.Material>();
+      const pinMeshSet = new Set<THREE.Object3D>();
+      node.pinAnchors.forEach((pa) => {
+        pinMeshSet.add(pa.mesh);
+        pa.padFrame.visible = false;
+      });
+      // Strip lights & invisible hit meshes so the ghost is ultra-lightweight and clean
+      const toRemove: THREE.Object3D[] = [];
+      root.traverse((obj) => {
+        if (obj instanceof THREE.Light) {
+          toRemove.push(obj);
+          return;
+        }
+        if (obj instanceof THREE.Mesh) {
+          if (obj.material === this.assets.pinHitMat || obj.material === this.assets.plugHitMat) {
+            toRemove.push(obj);
+            return;
+          }
+          obj.castShadow = false;
+          obj.receiveShadow = false;
+          const isPinMesh = pinMeshSet.has(obj);
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          const clonedMats = mats.map((m) => {
+            if (this.assets.sharedSet.has(m)) return m;
+            if (m instanceof THREE.MeshStandardMaterial && !seenMats.has(m)) {
+              seenMats.add(m);
+              m.transparent = true;
+              m.opacity = isPinMesh ? 0.92 : Math.min(m.opacity, 0.72);
+              m.depthWrite = isPinMesh;
+              bodyMats.push(m);
+            }
+            return m;
+          });
+          obj.material = Array.isArray(obj.material) ? clonedMats : clonedMats[0];
+          obj.renderOrder = isPinMesh ? 20 : 18;
+        }
+      });
+      toRemove.forEach((o) => o.parent?.remove(o));
+      root.visible = false;
+      this.ghostGroup.add(root);
+      entry = { root, bodyMats };
+      this.ghostModelCache.set(key, entry);
+    }
+    return { key, entry };
+  }
+
   setPlacementGhost(
     modelId: string | null,
     x = 0,
@@ -1518,22 +1595,38 @@ export class SimulatorScene3D {
     rotQuarter = 0,
     boards: SimComponentInstance[] = [],
     occupiedKeys?: Set<string>,
-    ghostState: 'none' | 'lift' | 'blocked' = 'none'
+    ghostState: 'none' | 'lift' | 'blocked' = 'none',
+    isOnBoard = false
   ) {
     if (!modelId) {
       this.ghostGroup.visible = false;
+      if (this.activeGhostModelKey) {
+        const prev = this.ghostModelCache.get(this.activeGhostModelKey);
+        if (prev) prev.root.visible = false;
+        this.activeGhostModelKey = null;
+      }
       return;
     }
     const spec = getCatalogItem(modelId);
-    const [rbx, rbz] = spec.bodyCenter ? rotateGridOffset(spec.bodyCenter.x, spec.bodyCenter.z, rotQuarter) : [0, 0];
-    const liftY = ghostState === 'none' ? 0 : 0.18;
+    const liftY = ghostState === 'none' ? 0 : 0.16;
     this.ghostGroup.visible = true;
-    (this.ghostMesh.material as THREE.MeshBasicMaterial).color.setHex(
-      ghostState === 'blocked' ? 0xf43f5e : 0x38bdf8
-    );
-    this.ghostMesh.scale.set(spec.size.w, Math.max(0.15, spec.size.h), spec.size.d);
-    this.ghostMesh.position.set(x + rbx, y + liftY + spec.size.h * 0.5, z + rbz);
-    this.ghostMesh.rotation.y = -(rotQuarter * Math.PI) / 2;
+
+    const { key, entry } = this.getOrBuildGhostModel(modelId, isOnBoard);
+    if (this.activeGhostModelKey && this.activeGhostModelKey !== key) {
+      const prev = this.ghostModelCache.get(this.activeGhostModelKey);
+      if (prev) prev.root.visible = false;
+    }
+    this.activeGhostModelKey = key;
+    entry.root.visible = true;
+    entry.root.position.set(x, y + liftY, z);
+    entry.root.rotation.y = -(rotQuarter * Math.PI) / 2;
+
+    const emissiveHex = ghostState === 'blocked' ? 0xdc2626 : 0x0ea5e9;
+    const emissiveInt = ghostState === 'blocked' ? 0.55 : 0.14;
+    for (const m of entry.bodyMats) {
+      m.emissive.setHex(emissiveHex);
+      m.emissiveIntensity = emissiveInt;
+    }
 
     const busTargets: { board: SimComponentInstance; holeId: string }[] = [];
     this.ghostPinDots.forEach((dot, idx) => {
@@ -1543,9 +1636,17 @@ export class SimulatorScene3D {
         return;
       }
       const wp = getPinWorldXZ(x, z, rotQuarter, p.gx, p.gz);
-      dot.position.set(wp.x, y + liftY + 0.025, wp.z);
+      dot.position.set(wp.x, y + liftY + 0.02, wp.z);
       const mat = dot.material as THREE.MeshBasicMaterial;
-      mat.color.setHex(p.polarity === '+' ? 0xef4444 : p.polarity === '-' ? 0x3b82f6 : 0x38bdf8);
+      mat.color.setHex(
+        ghostState === 'blocked'
+          ? 0xf43f5e
+          : p.polarity === '+'
+            ? 0xef4444
+            : p.polarity === '-'
+              ? 0x3b82f6
+              : 0x38bdf8
+      );
       dot.visible = true;
 
       if (ghostState !== 'lift') {
@@ -1718,6 +1819,33 @@ export class SimulatorScene3D {
     }
   }
 
+  /**
+   * Unified zero-flash opacity/transparent/depthWrite transition helper:
+   * - Restoring solid materials to opaque (>= 0.99) snaps atomically to opaque+depthWrite=true in 1 frame
+   *   so hollow/multi-part housings (battery trays, switches, wires) NEVER suffer mid-alpha Z-cull color flashes!
+   * - Fading into or holding translucent states (< 0.99) lerps smoothly with proper depthWrite rules.
+   */
+  private applyFadeOpacity(
+    mat: THREE.MeshStandardMaterial,
+    targetOp: number,
+    fadeLerp: number,
+    alwaysTranslucent = false,
+    depthWriteWhenTranslucent = false
+  ) {
+    const snapToOpaque = !alwaysTranslucent && targetOp >= 0.99;
+    const nextOp =
+      snapToOpaque || Math.abs(targetOp - mat.opacity) < 0.012
+        ? targetOp
+        : mat.opacity + (targetOp - mat.opacity) * fadeLerp;
+    const wantTrans = alwaysTranslucent || nextOp < 0.99;
+    if (mat.transparent !== wantTrans) {
+      mat.transparent = wantTrans;
+      mat.needsUpdate = true;
+    }
+    mat.opacity = nextOp;
+    mat.depthWrite = wantTrans ? depthWriteWhenTranslucent : true;
+  }
+
   private updateComponentsAndSmoke(
     dt: number,
     sim: SimFrameResult,
@@ -1752,6 +1880,36 @@ export class SimulatorScene3D {
         const closed = comp.switchClosed !== false;
         node.switchActuator.rotation.z +=
           ((closed ? 0.22 : -0.22) - node.switchActuator.rotation.z) * Math.min(1, dt * 16);
+      }
+      if (node.buttonPlunger && node.buttonPlungerBaseY !== undefined) {
+        const pressed = comp.switchClosed === true;
+        const targetY = node.buttonPlungerBaseY - (pressed ? 0.055 : 0);
+        node.buttonPlunger.position.y += (targetY - node.buttonPlunger.position.y) * Math.min(1, dt * 26);
+      }
+      if (node.potKnobGroup) {
+        const pct =
+          comp.customValue !== undefined && Number.isFinite(comp.customValue)
+            ? Math.max(0, Math.min(100, comp.customValue))
+            : 50;
+        const targetRot = (0.5 - pct / 100) * Math.PI * 1.5;
+        node.potKnobGroup.rotation.y += (targetRot - node.potKnobGroup.rotation.y) * Math.min(1, dt * 22);
+      }
+      if (node.buzzerWaveRings && node.buzzerWaveBaseY !== undefined) {
+        const lvl = sim.running && tel.health !== 'burned' ? (tel.buzzerLevel ?? 0) : 0;
+        const active = lvl > 0.05 && !this.thermalMode;
+        const tWave = sim.simTime * 3.4;
+        for (let i = 0; i < node.buzzerWaveRings.length; i++) {
+          const ring = node.buzzerWaveRings[i];
+          const mat = ring.material as THREE.MeshBasicMaterial;
+          ring.visible = active;
+          if (!active) continue;
+          const phase = (tWave + i / node.buzzerWaveRings.length) % 1;
+          ring.position.y = node.buzzerWaveBaseY + phase * 0.42;
+          const s = 0.7 + phase * 1.55;
+          ring.scale.set(s, 1, s);
+          mat.opacity = Math.sin(phase * Math.PI) * (0.45 + lvl * 0.4);
+          mat.color.setHex(this.studioEnv.theme === 'light' ? 0x0284c7 : 0x38bdf8);
+        }
       }
       const spec = getCatalogItem(comp.modelId);
       const isChassis = spec.kind === 'chassis' || spec.kind === 'deck';
@@ -1841,26 +1999,19 @@ export class SimulatorScene3D {
               : false;
 
       if (node.breadboardHolesMat) {
-        const targetHoleOp = carrierUnderView ? 0.15 : 1.0;
-        const nextHoleOp =
-          Math.abs(targetHoleOp - node.breadboardHolesMat.opacity) < 0.012
-            ? targetHoleOp
-            : node.breadboardHolesMat.opacity + (targetHoleOp - node.breadboardHolesMat.opacity) * fadeLerp;
-        const wantHoleTrans = nextHoleOp < 0.99;
-        if (node.breadboardHolesMat.transparent !== wantHoleTrans) {
-          node.breadboardHolesMat.transparent = wantHoleTrans;
-          node.breadboardHolesMat.needsUpdate = true;
-        }
-        node.breadboardHolesMat.opacity = nextHoleOp;
-        node.breadboardHolesMat.depthWrite = !carrierUnderView && nextHoleOp >= 0.55;
+        this.applyFadeOpacity(node.breadboardHolesMat, carrierUnderView ? 0.15 : 1.0, fadeLerp);
       }
 
+      // Deduplicate materials per component so shared materials (cells, springs, lugs, posts) NEVER multi-lerp 2x-5x faster than outer housings!
+      const seenMats = this.frameSeenMats;
+      seenMats.clear();
       for (const m of node.bodyMeshes) {
         const isAcrylicMesh = isChassis && Boolean(m.userData.isAcrylicPlate);
         const isCarrierTrim = isChassis && Boolean(m.userData.isCarrierTrim);
         const mats = Array.isArray(m.material) ? m.material : [m.material];
         for (const rawMat of mats) {
-          if (!(rawMat instanceof THREE.MeshStandardMaterial)) continue;
+          if (!(rawMat instanceof THREE.MeshStandardMaterial) || seenMats.has(rawMat)) continue;
+          seenMats.add(rawMat);
           const isLedDome = rawMat === node.ledDomeMat;
           let targetOp = 1;
           if (spec.kind === 'breadboard') {
@@ -1893,25 +2044,13 @@ export class SimulatorScene3D {
             targetOp = 0.88;
           }
 
-          const nextOp =
-            Math.abs(targetOp - rawMat.opacity) < 0.012
-              ? targetOp
-              : rawMat.opacity + (targetOp - rawMat.opacity) * fadeLerp;
-          const wantTransparent = nextOp < 0.99 || isLedDome || isAcrylicMesh;
-          if (rawMat.transparent !== wantTransparent) {
-            rawMat.transparent = wantTransparent;
-            rawMat.needsUpdate = true;
-          }
-          rawMat.opacity = nextOp;
-          // Acrylic sheets & underside-faded carriers stay depthWrite=false so components/wires above remain crisp;
-          // solid housings enable depthWrite >= 0.55 to prevent internal-to-outer occlusion pops during fade-in.
-          rawMat.depthWrite = isAcrylicMesh
-            ? false
-            : (spec.kind === 'breadboard' || isCarrierTrim) && carrierUnderView
-              ? false
-              : isLedDome
-                ? targetOp >= 0.6 || nextOp >= 0.6
-                : targetOp >= 0.55 || nextOp >= 0.55;
+          this.applyFadeOpacity(
+            rawMat,
+            targetOp,
+            fadeLerp,
+            isLedDome || isAcrylicMesh,
+            isLedDome && targetOp >= 0.6
+          );
 
           if (tel.health === 'burned') {
             rawMat.color.setHex(0x18181b);
@@ -2008,17 +2147,7 @@ export class SimulatorScene3D {
       wireTemp: number
     ) => {
       for (const m of [plug.housingMat, plug.bootMat]) {
-        const nextOp =
-          Math.abs(targetPlugOpacity - m.opacity) < 0.012
-            ? targetPlugOpacity
-            : m.opacity + (targetPlugOpacity - m.opacity) * fadeLerp;
-        const wantTrans = nextOp < 0.99;
-        if (m.transparent !== wantTrans) {
-          m.transparent = wantTrans;
-          m.needsUpdate = true;
-        }
-        m.opacity = nextOp;
-        m.depthWrite = targetPlugOpacity >= 0.55 || nextOp >= 0.55;
+        this.applyFadeOpacity(m, targetPlugOpacity, fadeLerp);
       }
 
       if (wireHealth === 'burned') {
@@ -2154,19 +2283,7 @@ export class SimulatorScene3D {
               : rs.isWireFocus || this.xrayMode
                 ? 0.55
                 : 1.0;
-      const nextWireOp =
-        Math.abs(targetOpacity - wn.normalMat.opacity) < 0.012
-          ? targetOpacity
-          : wn.normalMat.opacity + (targetOpacity - wn.normalMat.opacity) * fadeLerp;
-      const wantTransparent = nextWireOp < 0.99;
-      if (wn.normalMat.transparent !== wantTransparent) {
-        wn.normalMat.transparent = wantTransparent;
-        wn.normalMat.needsUpdate = true;
-      }
-      wn.normalMat.opacity = nextWireOp;
-      // Enable depthWrite during opaque fade-in and >=0.55 translucency so overlapping 3D wire tubes
-      // never invert front/back occlusion order while transitioning back to opaque!
-      wn.normalMat.depthWrite = targetOpacity >= 0.55 || nextWireOp >= 0.55;
+      this.applyFadeOpacity(wn.normalMat, targetOpacity, fadeLerp);
 
       // Wire thermal coloring, hot glow & burned charred appearance
       if (wireHealth === 'burned') {
@@ -2276,17 +2393,7 @@ export class SimulatorScene3D {
                 ? 0.42
                 : 1.0;
 
-      const nextOp =
-        Math.abs(targetOp - bp.mat.opacity) < 0.012
-          ? targetOp
-          : bp.mat.opacity + (targetOp - bp.mat.opacity) * fadeLerp;
-      const wantTrans = nextOp < 0.99;
-      if (bp.mat.transparent !== wantTrans) {
-        bp.mat.transparent = wantTrans;
-        bp.mat.needsUpdate = true;
-      }
-      bp.mat.opacity = nextOp;
-      bp.mat.depthWrite = targetOp >= 0.55 || nextOp >= 0.55;
+      this.applyFadeOpacity(bp.mat, targetOp, fadeLerp);
 
       if (allBurned) {
         bp.mat.color.setHex(0x18181b);

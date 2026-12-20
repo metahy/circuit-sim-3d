@@ -13,10 +13,14 @@ export type SimCategory =
 export type SimPartKind =
   | 'battery'
   | 'switch'
+  | 'button'
   | 'regulator'
   | 'resistor'
+  | 'potentiometer'
+  | 'diode'
   | 'capacitor'
   | 'led'
+  | 'buzzer'
   | 'motor'
   | 'breadboard'
   | 'chassis'
@@ -110,6 +114,7 @@ export interface SimComponentTelemetry {
   burnReason?: string;
   /** Extra live state for visuals */
   ledBrightness?: number; // 0..1
+  buzzerLevel?: number;   // 0..1 audible intensity
   motorRpm?: number;      // signed RPM
   capChargeV?: number;    // capacitor stored voltage
   pinVoltages: Record<string, number>;

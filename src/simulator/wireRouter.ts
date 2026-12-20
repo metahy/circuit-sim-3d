@@ -92,17 +92,18 @@ function segmentIntersectsBox3D(
   b: THREE.Vector3,
   box: WireObstacleBox,
   padXZ: number,
-  padY: number,
+  padYBottom: number,
   pinA: THREE.Vector3,
-  pinB: THREE.Vector3
+  pinB: THREE.Vector3,
+  padYTop = padYBottom
 ): boolean {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const dz = b.z - a.z;
   const minX = box.minX - padXZ;
   const maxX = box.maxX + padXZ;
-  const minY = box.minY - padY;
-  const maxY = box.maxY + padY;
+  const minY = box.minY - padYBottom;
+  const maxY = box.maxY + padYTop;
   const minZ = box.minZ - padXZ;
   const maxZ = box.maxZ + padXZ;
 
@@ -219,7 +220,8 @@ function findOverheadEscapePoint(
       pin.x <= box.maxX + 0.035 &&
       pin.z >= box.minZ - 0.035 &&
       pin.z <= box.maxZ + 0.035;
-    const blocksUpward = box.minY > pin.y - 0.01 && box.minY < travelY + 0.025 && box.maxY > pin.y + 0.03;
+    // Detect BOTH overhanging housings above the pin AND tall adjacent housings grazing the vertical riser
+    const blocksUpward = box.minY < travelY + 0.025 && box.maxY > pin.y + 0.03;
     if (inXZ && blocksUpward) {
       hasCover = true;
       coverMinX = Math.min(coverMinX, box.minX);
@@ -245,11 +247,12 @@ function findOverheadEscapePoint(
     const riserTop = new THREE.Vector3(cand.x, travelY, cand.z);
     let hits = 0;
     for (const box of obstacles) {
-      const pXZ = box.isPin ? 0.026 : 0.032;
-      const pY = box.isPin ? 0.015 : 0.022;
+      const pXZ = box.isPin ? 0.026 : 0.036;
+      const pYBot = box.isPin ? 0.015 : 0.024;
+      const pYTop = box.isPin ? 0.015 : 0.06;
       if (
-        segmentIntersectsBox3D(pin, cand, box, pXZ, pY, pin, toward) ||
-        segmentIntersectsBox3D(cand, riserTop, box, pXZ, pY, pin, toward)
+        segmentIntersectsBox3D(pin, cand, box, pXZ, pYBot, pin, toward, pYTop) ||
+        segmentIntersectsBox3D(cand, riserTop, box, pXZ, pYBot, pin, toward, pYTop)
       ) {
         hits++;
       }
@@ -269,16 +272,18 @@ function collectHitObstacles(
   obstacles: WireObstacleBox[],
   pA: THREE.Vector3,
   pB: THREE.Vector3,
-  padXZ = 0.032,
-  padY = 0.022
+  padXZ = 0.036,
+  padYBottom = 0.024,
+  padYTop = 0.06
 ): WireObstacleBox[] {
   const hits: WireObstacleBox[] = [];
   if (obstacles.length === 0) return hits;
   for (const box of obstacles) {
     const pXZ = box.isPin ? 0.026 : padXZ;
-    const pY = box.isPin ? 0.015 : padY;
+    const pYBot = box.isPin ? 0.015 : padYBottom;
+    const pYTop = box.isPin ? 0.015 : padYTop;
     for (let i = 0; i < corners.length - 1; i++) {
-      if (segmentIntersectsBox3D(corners[i], corners[i + 1], box, pXZ, pY, pA, pB)) {
+      if (segmentIntersectsBox3D(corners[i], corners[i + 1], box, pXZ, pYBot, pA, pB, pYTop)) {
         hits.push(box);
         break;
       }
@@ -287,12 +292,44 @@ function collectHitObstacles(
   return hits;
 }
 
-function pathScore(corners: THREE.Vector3[], hitCount: number, heightPenalty: number): number {
+function segmentSolidOverlapLen(a: THREE.Vector3, b: THREE.Vector3, box: WireObstacleBox): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const dz = b.z - a.z;
+  let tMin = 0;
+  let tMax = 1;
+  const clip = (o: number, d: number, bMin: number, bMax: number) => {
+    if (Math.abs(d) < 1e-8) return o >= bMin && o <= bMax;
+    let t1 = (bMin - o) / d;
+    let t2 = (bMax - o) / d;
+    if (t1 > t2) [t1, t2] = [t2, t1];
+    tMin = Math.max(tMin, t1);
+    tMax = Math.min(tMax, t2);
+    return tMin <= tMax;
+  };
+  if (!clip(a.x, dx, box.minX, box.maxX)) return 0;
+  if (!clip(a.y, dy, box.minY, box.maxY)) return 0;
+  if (!clip(a.z, dz, box.minZ, box.maxZ)) return 0;
+  return Math.max(0, tMax - tMin) * Math.hypot(dx, dy, dz);
+}
+
+function pathScore(
+  corners: THREE.Vector3[],
+  hits: WireObstacleBox[],
+  heightPenalty: number
+): number {
   let len = 0;
   for (let i = 0; i < corners.length - 1; i++) {
     len += corners[i].distanceTo(corners[i + 1]);
   }
-  return hitCount * 1000 + len + corners.length * 0.08 + heightPenalty;
+  let solidPenetration = 0;
+  for (const box of hits) {
+    if (box.isPin) continue;
+    for (let i = 0; i < corners.length - 1; i++) {
+      solidPenetration += segmentSolidOverlapLen(corners[i], corners[i + 1], box);
+    }
+  }
+  return hits.length * 1000 + solidPenetration * 5000 + len + corners.length * 0.08 + heightPenalty;
 }
 
 export interface WireRoutePlan {
@@ -500,7 +537,7 @@ export function computeWireRoutePlan(
           maxHitObsTopY = Math.max(maxHitObsTopY, h.maxY);
         }
       }
-      const sc = pathScore(corners, hits.length, penalty);
+      const sc = pathScore(corners, hits, penalty);
       if (sc < bestScore) {
         bestScore = sc;
         bestHits = hits.length;
@@ -999,6 +1036,7 @@ function assignWireLayersInternal<
 
   const assignedLayer = new Int32Array(n).fill(-1);
   const committedPlans: (WireRoutePlan | null)[] = Array(n).fill(null);
+  const committedRiserObs: WireObstacleBox[] = [];
   const MAX_SAFE_LAYER = 48;
 
   for (const i of order) {
@@ -1016,11 +1054,12 @@ function assignWireLayersInternal<
     const it = entries[i].item;
     let chosenLayer = minLayer;
     let chosenPlan: WireRoutePlan | null = null;
+    const obsWithRisers = committedRiserObs.length > 0 ? [...obstacles, ...committedRiserObs] : obstacles;
 
     for (let cand = minLayer; cand <= MAX_SAFE_LAYER; cand++) {
       if (used.has(cand)) continue;
       const candPlan =
-        cand === 0
+        cand === 0 && committedRiserObs.length === 0
           ? entries[i].plan0
           : computeWireRoutePlan(
               it.pA,
@@ -1028,7 +1067,7 @@ function assignWireLayersInternal<
               cand,
               Boolean(it.underEntryHigh),
               Boolean(it.directSolder),
-              obstacles
+              obsWithRisers
             );
 
       // Exact 3D verification against every already-committed wire (catches vertical-riser piercing,
@@ -1067,7 +1106,7 @@ function assignWireLayersInternal<
     }
 
     assignedLayer[i] = chosenLayer;
-    committedPlans[i] =
+    const finalPlan =
       chosenPlan ??
       computeWireRoutePlan(
         it.pA,
@@ -1075,8 +1114,28 @@ function assignWireLayersInternal<
         chosenLayer,
         Boolean(it.underEntryHigh),
         Boolean(it.directSolder),
-        obstacles
+        obsWithRisers
       );
+    committedPlans[i] = finalPlan;
+
+    // Register vertical riser segments of this committed wire as thin pin-like obstacles so later wires
+    // naturally choose clean non-colliding 2D L-paths instead of piercing vertical risers or dropping layers!
+    for (let k = 0; k < finalPlan.corners.length - 1; k++) {
+      const a = finalPlan.corners[k];
+      const b = finalPlan.corners[k + 1];
+      if (Math.hypot(a.x - b.x, a.z - b.z) < 0.01 && Math.abs(a.y - b.y) > 0.05) {
+        committedRiserObs.push({
+          uid: `__riser_${i}_${k}`,
+          minX: a.x - 0.028,
+          maxX: a.x + 0.028,
+          minY: Math.min(a.y, b.y) + 0.03,
+          maxY: Math.max(a.y, b.y) - 0.03,
+          minZ: a.z - 0.028,
+          maxZ: a.z + 0.028,
+          isPin: true
+        });
+      }
+    }
   }
 
   const result = new Map<T, { layer: number; plan: WireRoutePlan }>();

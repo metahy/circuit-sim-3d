@@ -28,7 +28,7 @@ export const CATEGORY_META: { id: SimCategory; domain: SimDomain; label: string;
   { id: 'board', domain: 'circuit', label: '实验载板', icon: '🧩' },
   { id: 'power', domain: 'circuit', label: '电源与稳压', icon: '🔋' },
   { id: 'passive', domain: 'circuit', label: '阻容元件', icon: '⚡' },
-  { id: 'active', domain: 'circuit', label: '发光指示', icon: '💡' },
+  { id: 'active', domain: 'circuit', label: '声光指示', icon: '💡' },
   { id: 'actuator', domain: 'circuit', label: '动力电机', icon: '⚙️' },
   { id: 'chassis', domain: 'mechanical', label: '车架与行走', icon: '🛞' },
   { id: 'drivetrain', domain: 'mechanical', label: '传动轴与齿轮', icon: '🔩' }
@@ -133,8 +133,24 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
       { id: 'p1', name: 'IN', gx: 0, gz: 0, pinY: 0.14 },
       { id: 'p2', name: 'COM', gx: 1, gz: 0, pinY: 0.14 }
     ],
-    size: { w: 0.62, h: 0.40, d: 0.32 },
+    size: { w: 0.62, h: 0.44, d: 0.32 },
     bodyCenter: { x: 0.5 * PITCH, z: 0 }
+  },
+  {
+    modelId: 'btn-tact',
+    kind: 'button',
+    category: 'power',
+    name: '6×6mm 轻触按键开关',
+    shortName: '轻触按键',
+    specBadge: '点动 · 0.5A',
+    description: '常开点动轻触微动开关：预览模式下按住接通、松开自动弹起断开！适合做门铃、蜂鸣器触发或单片机按键输入。',
+    maxCurrent: 0.5,
+    bodyColor: 0x263142,
+    pins: [
+      { id: 'p1', name: 'PIN1', gx: -1, gz: 0, pinY: 0.21 },
+      { id: 'p2', name: 'PIN2', gx: 1, gz: 0, pinY: 0.21 }
+    ],
+    size: { w: 0.62, h: 0.45, d: 0.44 }
   },
   {
     modelId: 'reg-7805',
@@ -208,6 +224,41 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     size: { w: 4 * PITCH + 0.06, h: 0.26, d: 0.20 }
   },
   {
+    modelId: 'pot-10k',
+    kind: 'potentiometer',
+    category: 'passive',
+    name: '10kΩ 旋转可调电位器',
+    shortName: '10kΩ 电位器',
+    specBadge: '10kΩ · 0~100%',
+    description: '三脚滑动变阻器：三脚全接可作连续分压器，接 1+2 或 2+3 脚可作可调限流电阻。预览模式下可直接左右拖动旋钮调光/调压！',
+    resistance: 10000,
+    maxPower: 0.5,
+    bodyColor: 0x0369a1,
+    pins: [
+      { id: 'ccw', name: '1 左端 (CCW)', gx: -1, gz: 0, pinY: 0.16 },
+      { id: 'wiper', name: '2 滑动端 (W)', gx: 0, gz: 0, pinY: 0.16 },
+      { id: 'cw', name: '3 右端 (CW)', gx: 1, gz: 0, pinY: 0.16 }
+    ],
+    size: { w: 0.68, h: 0.54, d: 0.46 }
+  },
+  {
+    modelId: 'diode-1n4007',
+    kind: 'diode',
+    category: 'passive',
+    name: '1N4007 整流二极管',
+    shortName: '1N4007 二极管',
+    specBadge: '0.7V · 1A 单向',
+    description: '经典单向导电硅二极管：正向压降约 0.7V，反向严格截止（银色环一侧为负极 K）。常用于电源防反接与马达续流保护！',
+    forwardVoltage: 0.7,
+    maxCurrent: 1.0,
+    maxPower: 1.2,
+    pins: [
+      { id: 'anode', name: '+ 正极 (A)', gx: -2, gz: 0, pinY: 0.18, polarity: '+' },
+      { id: 'cathode', name: '- 负极银环 (K)', gx: 2, gz: 0, pinY: 0.18, polarity: '-' }
+    ],
+    size: { w: 4 * PITCH + 0.06, h: 0.26, d: 0.18 }
+  },
+  {
     modelId: 'cap-100u',
     kind: 'capacitor',
     category: 'passive',
@@ -254,10 +305,10 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     polarized: false,
     maxVoltage: 50,
     pins: [
-      { id: 'a', name: 'LEG1', gx: 0, gz: 0, pinY: 0.16 },
-      { id: 'b', name: 'LEG2', gx: 1, gz: 0, pinY: 0.16 }
+      { id: 'a', name: 'LEG1', gx: 0, gz: 0, pinY: 0.19 },
+      { id: 'b', name: 'LEG2', gx: 1, gz: 0, pinY: 0.19 }
     ],
-    size: { w: 0.40, h: 0.48, d: 0.14 },
+    size: { w: 0.40, h: 0.56, d: 0.14 },
     bodyCenter: { x: 0.5 * PITCH, z: 0 }
   },
 
@@ -320,7 +371,28 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     bodyCenter: { x: 0.5 * PITCH, z: 0 }
   },
 
-  // ========= ACTUATORS (MOTORS) =========
+  // ========= ACTUATORS (BUZZER & MOTORS) =========
+  {
+    modelId: 'buzzer-5v',
+    kind: 'buzzer',
+    category: 'active',
+    name: '5V 有源蜂鸣器 (TMB12A05)',
+    shortName: '5V 蜂鸣器',
+    specBadge: '5V · 真实发声',
+    description: '内置震荡源的有源蜂鸣器，正向通电（2.2V~9V）即发出清脆“滴—”蜂鸣声并显示声波纹；反接不响，超压 12V 会烧毁！',
+    forwardVoltage: 1.8,
+    internalResistance: 150,
+    polarized: true,
+    maxVoltage: 12,
+    maxCurrent: 0.08,
+    maxPower: 0.6,
+    bodyColor: 0x1e2634,
+    pins: [
+      { id: 'pos', name: '+ 正极 (+)', gx: -1, gz: 0, pinY: 0.16, polarity: '+' },
+      { id: 'neg', name: '- 负极 (-)', gx: 1, gz: 0, pinY: 0.16, polarity: '-' }
+    ],
+    size: { w: 0.67, h: 0.42, d: 0.67 }
+  },
   {
     modelId: 'motor-130',
     kind: 'motor',
@@ -414,7 +486,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     name: '不锈钢驱动车轴',
     shortName: '不锈钢车轴',
     specBadge: 'Ø3mm × 100mm',
-    description: '高强度金属传动光轴，用于串联左右两个驱动轮胎与中心减速齿轮；靠近运转马达时同步旋转。',
+    description: '高强度金属传动光轴，拖近轮胎中心即可自动旋转并抬升穿入轮毂同轴装配（先放轴再拖轮胎同样会自动抬升对齐）；套上减速齿轮即可联动运转。',
     pins: [],
     size: { w: 0.28, h: 0.28, d: 3.8 }
   },

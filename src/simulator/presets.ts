@@ -135,5 +135,39 @@ export const SIM_PRESETS: SimPreset[] = [
         { uid: 'w6', from: { type: 'pin', compUid: 'm1', pinId: 'neg' }, to: { type: 'pin', compUid: 'bat1', pinId: 'neg' }, color: 0x475569 }
       ]
     })
+  },
+  {
+    id: 'interactive-kit',
+    name: '实验 6：按键蜂鸣器 + 电位器调光 + 二极管防反接',
+    summary: '7.4V 电源经 1N4007 二极管防反接接入面包板；上支路用 10kΩ 电位器平滑调节绿 LED 亮度，下支路在预览模式下按住轻触按键即可触发 5V 有源蜂鸣器发声！',
+    build: () => ({
+      components: [
+        { uid: 'bb1', modelId: 'breadboard-400', x: 0, z: 0, rotQuarter: 0 },
+        { uid: 'bat1', modelId: 'bat-2s', x: -24 * PITCH, z: -3 * PITCH, rotQuarter: 0 },
+        // 1N4007 reverse-polarity protection diode: C2(A) -> C6(K)
+        { uid: 'd1', modelId: 'diode-1n4007', x: colX(4), z: rowZ(-3), rotQuarter: 0 },
+        // Branch 1: 10kΩ rotary pot (C11=CCW, C12=Wiper, C13=CW) -> 220Ω resistor (D12..D16) -> Green LED (E16..E17)
+        { uid: 'pot1', modelId: 'pot-10k', x: colX(12), z: rowZ(-3), rotQuarter: 0, customValue: 92 },
+        { uid: 'r1', modelId: 'res-220', x: colX(14), z: rowZ(-2), rotQuarter: 0 },
+        { uid: 'led1', modelId: 'led-green', x: colX(16), z: rowZ(-1), rotQuarter: 0 },
+        // Branch 2: Tactile button (H11..H13, normally open) -> 5V active buzzer (H16..H18)
+        { uid: 'btn1', modelId: 'btn-tact', x: colX(12), z: rowZ(3), rotQuarter: 0, switchClosed: false },
+        { uid: 'buz1', modelId: 'buzzer-5v', x: colX(17), z: rowZ(3), rotQuarter: 0 }
+      ],
+      wires: [
+        // Battery -> Diode A -> Top + Rail
+        { uid: 'w1', from: { type: 'pin', compUid: 'bat1', pinId: 'pos' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A2' }, color: 0xef4444 },
+        { uid: 'w2', from: { type: 'pin', compUid: 'bat1', pinId: 'neg' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN1' }, color: 0x475569 },
+        { uid: 'w3', from: { type: 'hole', boardUid: 'bb1', holeId: 'A6' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TP6' }, color: 0xef4444 },
+        // Potentiometer CW -> +Rail, CCW -> GND, LED cathode -> GND
+        { uid: 'w4', from: { type: 'hole', boardUid: 'bb1', holeId: 'TP11' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A13' }, color: 0xf59e0b },
+        { uid: 'w5', from: { type: 'hole', boardUid: 'bb1', holeId: 'A11' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN10' }, color: 0x475569 },
+        { uid: 'w6', from: { type: 'hole', boardUid: 'bb1', holeId: 'A17' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN16' }, color: 0x475569 },
+        // Tactile button -> Buzzer -> GND
+        { uid: 'w7', from: { type: 'hole', boardUid: 'bb1', holeId: 'TP14' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'F11' }, color: 0xf59e0b },
+        { uid: 'w8', from: { type: 'hole', boardUid: 'bb1', holeId: 'F13' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'F16' }, color: 0xfacc15 },
+        { uid: 'w9', from: { type: 'hole', boardUid: 'bb1', holeId: 'F18' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN18' }, color: 0x475569 }
+      ]
+    })
   }
 ];

@@ -1,0 +1,304 @@
+import { BREADBOARD_HOLE_MAP } from './breadboard';
+import { CATALOG_MAP } from './catalog';
+import { MAX_GEAR_TEETH, MIN_GEAR_TEETH } from './drivetrain';
+import {
+  SimComponentInstance,
+  SimProjectSnapshot,
+  SimWireInstance,
+  WireEndpoint
+} from './types';
+
+export const PROJECT_SCHEMA_VERSION = 1;
+export const AUTOSAVE_STORAGE_KEY = 'circuit-sim-3d:autosave:v1';
+
+export interface SimProjectFile {
+  schemaVersion: number;
+  app: 'circuit-sim-3d';
+  savedAt: string;
+  name?: string;
+  components: SimComponentInstance[];
+  wires: SimWireInstance[];
+}
+
+export type ParseProjectResult =
+  | {
+      ok: true;
+      snapshot: SimProjectSnapshot;
+      warnings: string[];
+      savedAt?: string;
+      name?: string;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+/** Escape untrusted text before interpolating into innerHTML (prevents XSS from imported JSON files). */
+export function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function cloneSnapshot(snapshot: SimProjectSnapshot): SimProjectSnapshot {
+  return {
+    components: snapshot.components.map((c) => ({ ...c })),
+    wires: snapshot.wires.map((w) => ({
+      ...w,
+      from: { ...w.from },
+      to: { ...w.to }
+    }))
+  };
+}
+
+export function serializeProject(snapshot: SimProjectSnapshot, name?: string): string {
+  const payload: SimProjectFile = {
+    schemaVersion: PROJECT_SCHEMA_VERSION,
+    app: 'circuit-sim-3d',
+    savedAt: new Date().toISOString(),
+    ...(name ? { name } : {}),
+    components: snapshot.components.map((c) => {
+      const out: SimComponentInstance = {
+        uid: c.uid,
+        modelId: c.modelId,
+        x: Number(c.x.toFixed(4)),
+        z: Number(c.z.toFixed(4)),
+        rotQuarter: ((Math.round(c.rotQuarter) % 4) + 4) % 4
+      };
+      if (c.y !== undefined && Math.abs(c.y) > 1e-4) out.y = Number(c.y.toFixed(4));
+      if (c.switchClosed !== undefined) out.switchClosed = c.switchClosed;
+      if (c.stalled !== undefined) out.stalled = c.stalled;
+      if (c.customValue !== undefined && Number.isFinite(c.customValue)) out.customValue = c.customValue;
+      return out;
+    }),
+    wires: snapshot.wires.map((w) => ({
+      uid: w.uid,
+      from: { ...w.from },
+      to: { ...w.to },
+      color: w.color
+    }))
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+function sanitizeCustomValForKind(kind: string, raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  switch (kind) {
+    case 'battery':
+      return Math.max(0.5, Math.min(48, raw));
+    case 'resistor':
+      return Math.max(1, Math.min(1e7, raw));
+    case 'potentiometer':
+      return Math.max(0, Math.min(100, Math.round(raw)));
+    case 'gear':
+      return Math.max(MIN_GEAR_TEETH, Math.min(MAX_GEAR_TEETH, Math.round(raw)));
+    default:
+      return undefined;
+  }
+}
+
+function sanitizeId(raw: unknown, fallbackPrefix: string, used: Set<string>): string {
+  const base =
+    typeof raw === 'string' && raw.trim().length > 0
+      ? raw.trim().slice(0, 48).replace(/[^\w-]/g, '_')
+      : `${fallbackPrefix}_${used.size + 1}`;
+  let candidate = base;
+  let suffix = 2;
+  while (used.has(candidate)) {
+    candidate = `${base}_${suffix++}`;
+  }
+  used.add(candidate);
+  return candidate;
+}
+
+function endpointsMatch(a: WireEndpoint, b: WireEndpoint): boolean {
+  if (a.type !== b.type) return false;
+  if (a.type === 'pin' && b.type === 'pin') return a.compUid === b.compUid && a.pinId === b.pinId;
+  if (a.type === 'hole' && b.type === 'hole') return a.boardUid === b.boardUid && a.holeId === b.holeId;
+  return false;
+}
+
+export function parseAndValidateProject(rawJson: string): ParseProjectResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return { ok: false, error: '文件不是合法的 JSON 格式，请检查文件内容。' };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: '项目 JSON 根节点必须是对象。' };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (obj.schemaVersion !== undefined) {
+    if (typeof obj.schemaVersion !== 'number' || !Number.isInteger(obj.schemaVersion) || obj.schemaVersion < 1) {
+      return { ok: false, error: '无效的 schemaVersion 字段。' };
+    }
+    if (obj.schemaVersion > PROJECT_SCHEMA_VERSION) {
+      return {
+        ok: false,
+        error: `该项目由更新版本导出（schema v${obj.schemaVersion}），当前仅支持至 v${PROJECT_SCHEMA_VERSION}。`
+      };
+    }
+  }
+
+  if (!Array.isArray(obj.components) || !Array.isArray(obj.wires)) {
+    return { ok: false, error: '项目缺少 components 或 wires 数组字段。' };
+  }
+
+  if (obj.components.length > 500 || obj.wires.length > 1000) {
+    return { ok: false, error: '项目元器件或导线数量超出安全上限（最多 500 器件 / 1000 导线）。' };
+  }
+
+  const warnings: string[] = [];
+  const usedCompUids = new Set<string>();
+  const uidRemap = new Map<string, string>();
+  const components: SimComponentInstance[] = [];
+
+  for (let i = 0; i < obj.components.length; i++) {
+    const raw = obj.components[i];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      warnings.push(`跳过第 ${i + 1} 个无效元器件条目`);
+      continue;
+    }
+    const r = raw as Record<string, unknown>;
+    const modelId = typeof r.modelId === 'string' ? r.modelId : '';
+    const spec = CATALOG_MAP.get(modelId);
+    if (!spec) {
+      warnings.push(`跳过未知元器件型号：${modelId || '(空)'}`);
+      continue;
+    }
+    if (typeof r.x !== 'number' || !Number.isFinite(r.x) || typeof r.z !== 'number' || !Number.isFinite(r.z)) {
+      warnings.push(`跳过坐标无效的元器件：${spec.shortName}`);
+      continue;
+    }
+    const rawUid = typeof r.uid === 'string' ? r.uid : '';
+    const uid = sanitizeId(rawUid, spec.kind, usedCompUids);
+    if (rawUid && !uidRemap.has(rawUid)) uidRemap.set(rawUid, uid);
+
+    const rotRaw = typeof r.rotQuarter === 'number' && Number.isFinite(r.rotQuarter) ? Math.round(r.rotQuarter) : 0;
+    const comp: SimComponentInstance = {
+      uid,
+      modelId,
+      x: Math.max(-50, Math.min(50, r.x)),
+      z: Math.max(-50, Math.min(50, r.z)),
+      rotQuarter: ((rotRaw % 4) + 4) % 4
+    };
+    if (typeof r.y === 'number' && Number.isFinite(r.y)) {
+      comp.y = Math.max(0, Math.min(8, r.y));
+    }
+    if (typeof r.switchClosed === 'boolean') comp.switchClosed = r.switchClosed;
+    if (typeof r.stalled === 'boolean') comp.stalled = r.stalled;
+    const cv = sanitizeCustomValForKind(spec.kind, r.customValue);
+    if (cv !== undefined) comp.customValue = cv;
+
+    components.push(comp);
+  }
+
+  const compByUid = new Map(components.map((c) => [c.uid, c]));
+  const usedWireUids = new Set<string>();
+  const wires: SimWireInstance[] = [];
+
+  const parseEndpoint = (raw: unknown): WireEndpoint | null => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const ep = raw as Record<string, unknown>;
+    if (ep.type === 'pin') {
+      if (typeof ep.compUid !== 'string' || typeof ep.pinId !== 'string') return null;
+      const mappedUid = uidRemap.get(ep.compUid) ?? ep.compUid;
+      const comp = compByUid.get(mappedUid);
+      if (!comp) return null;
+      const spec = CATALOG_MAP.get(comp.modelId);
+      if (!spec || !spec.pins.some((p) => p.id === ep.pinId)) return null;
+      return { type: 'pin', compUid: mappedUid, pinId: ep.pinId };
+    }
+    if (ep.type === 'hole') {
+      if (typeof ep.boardUid !== 'string' || typeof ep.holeId !== 'string') return null;
+      const mappedUid = uidRemap.get(ep.boardUid) ?? ep.boardUid;
+      const board = compByUid.get(mappedUid);
+      if (!board) return null;
+      const spec = CATALOG_MAP.get(board.modelId);
+      if (!spec || spec.kind !== 'breadboard') return null;
+      if (!BREADBOARD_HOLE_MAP.has(ep.holeId)) return null;
+      return { type: 'hole', boardUid: mappedUid, holeId: ep.holeId };
+    }
+    return null;
+  };
+
+  for (let i = 0; i < obj.wires.length; i++) {
+    const raw = obj.wires[i];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      warnings.push(`跳过第 ${i + 1} 条无效导线`);
+      continue;
+    }
+    const r = raw as Record<string, unknown>;
+    const from = parseEndpoint(r.from);
+    const to = parseEndpoint(r.to);
+    if (!from || !to || endpointsMatch(from, to)) {
+      warnings.push(`跳过端点失效的导线 #${i + 1}`);
+      continue;
+    }
+    const color =
+      typeof r.color === 'number' && Number.isInteger(r.color) && r.color >= 0 && r.color <= 0xffffff
+        ? r.color
+        : 0xef4444;
+    const uid = sanitizeId(r.uid, 'wire', usedWireUids);
+    wires.push({ uid, from, to, color });
+  }
+
+  return {
+    ok: true,
+    snapshot: { components, wires },
+    warnings,
+    savedAt: typeof obj.savedAt === 'string' ? obj.savedAt : undefined,
+    name: typeof obj.name === 'string' ? obj.name.slice(0, 80) : undefined
+  };
+}
+
+/** Ensure newly generated UIDs never collide with numeric suffixes in an imported project. */
+export function computeNextUidCounter(components: SimComponentInstance[], wires: SimWireInstance[], minVal = 100): number {
+  let maxId = minVal;
+  const scan = (uid: string) => {
+    const m = uid.match(/_(\d+)$/);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > maxId) maxId = n;
+    }
+  };
+  components.forEach((c) => scan(c.uid));
+  wires.forEach((w) => scan(w.uid));
+  return maxId + 1;
+}
+
+export function saveAutosave(snapshot: SimProjectSnapshot): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    window.localStorage.setItem(AUTOSAVE_STORAGE_KEY, serializeProject(snapshot, 'autosave'));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadAutosave(): ParseProjectResult | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(AUTOSAVE_STORAGE_KEY);
+    if (!raw) return null;
+    return parseAndValidateProject(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function clearAutosave(): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.removeItem(AUTOSAVE_STORAGE_KEY);
+  } catch {
+    // ignore storage errors in restricted browsing modes
+  }
+}

@@ -405,6 +405,7 @@ export class CircuitMNASolver {
           health: st.health,
           burnReason: st.burnReason,
           ledBrightness: 0,
+          buzzerLevel: 0,
           motorRpm: 0,
           capChargeV: st.capV,
           pinVoltages
@@ -490,7 +491,7 @@ export class CircuitMNASolver {
 
           if (st.health === 'burned') {
             stampConductance(n0, n1, 1e-8);
-            if (spec.kind === 'regulator' && pins.length >= 3) {
+            if ((spec.kind === 'regulator' || spec.kind === 'potentiometer') && pins.length >= 3) {
               stampConductance(pins[2], n1, 1e-8);
             }
             continue;
@@ -511,9 +512,55 @@ export class CircuitMNASolver {
               stampConductance(n0, n1, 1 / r);
               break;
             }
+            case 'button': {
+              // Momentary normally-open tactile button: only conducts when explicitly pressed!
+              const closed = comp.switchClosed === true;
+              const r = closed ? SW_CLOSED_R : 1e8;
+              stampConductance(n0, n1, 1 / r);
+              break;
+            }
             case 'resistor': {
               const r = sanitizeCustomValue(comp.customValue, spec.resistance ?? 220, 0.1, 1e7);
               stampConductance(n0, n1, 1 / r);
+              break;
+            }
+            case 'potentiometer': {
+              if (pins.length < 3) break;
+              const n2 = pins[2];
+              const pct =
+                comp.customValue !== undefined && Number.isFinite(comp.customValue)
+                  ? Math.max(0, Math.min(100, comp.customValue))
+                  : 50;
+              const alpha = pct / 100;
+              const rTot = spec.resistance ?? 10000;
+              const r1 = Math.max(0.5, rTot * alpha);
+              const r2 = Math.max(0.5, rTot * (1 - alpha));
+              stampConductance(n0, n1, 1 / r1);
+              stampConductance(n1, n2, 1 / r2);
+              break;
+            }
+            case 'diode': {
+              const vf = spec.forwardVoltage ?? 0.7;
+              if (st.ledConducting) {
+                const rd = 0.6;
+                const g = 1 / rd;
+                stampConductance(n0, n1, g);
+                stampCurrent(n1, n0, vf * g);
+              } else {
+                stampConductance(n0, n1, 1e-7);
+              }
+              break;
+            }
+            case 'buzzer': {
+              const vf = spec.forwardVoltage ?? 1.8;
+              const rOn = spec.internalResistance ?? 150;
+              if (st.ledConducting) {
+                const g = 1 / rOn;
+                stampConductance(n0, n1, g);
+                stampCurrent(n1, n0, vf * g);
+              } else {
+                stampConductance(n0, n1, 1e-7);
+              }
               break;
             }
             case 'capacitor': {
@@ -588,10 +635,10 @@ export class CircuitMNASolver {
           if (st.health === 'burned') continue;
           const pins = topo.compPinNodes[ci];
 
-          if (spec.kind === 'led' && pins.length >= 2) {
+          if ((spec.kind === 'led' || spec.kind === 'diode' || spec.kind === 'buzzer') && pins.length >= 2) {
             const v0 = pins[0] >= 0 ? lastV[pins[0]] : 0;
             const v1 = pins[1] >= 0 ? lastV[pins[1]] : 0;
-            const vf = spec.forwardVoltage ?? 2.0;
+            const vf = spec.forwardVoltage ?? (spec.kind === 'diode' ? 0.7 : spec.kind === 'buzzer' ? 1.8 : 2.0);
             // Strict forward-current check: when conducting, turn OFF as soon as v0 - v1 <= vf (no reverse pumping!)
             const shouldConduct = v0 - v1 > vf + 1e-4;
             if (shouldConduct !== st.ledConducting) {
@@ -683,8 +730,9 @@ export class CircuitMNASolver {
             }
             break;
           }
-          case 'switch': {
-            const closed = comp.switchClosed !== false;
+          case 'switch':
+          case 'button': {
+            const closed = spec.kind === 'button' ? comp.switchClosed === true : comp.switchClosed !== false;
             current = closed ? vDiff / SW_CLOSED_R : 0;
             powerLoss = closed ? current * current * SW_CLOSED_R : 0;
             displayPower = powerLoss;
@@ -713,6 +761,79 @@ export class CircuitMNASolver {
               if (st.temp >= 165) {
                 st.health = 'burned';
                 st.burnReason = `${spec.shortName} 电阻超功率烧毁！实际发热 ${powerLoss.toFixed(2)}W 超过额定 ${pMax}W，建议换更大阻值或更大功率（如 1W）电阻。`;
+              }
+            }
+            break;
+          }
+          case 'potentiometer': {
+            if (pins.length < 3) break;
+            const v2 = pins[2] >= 0 ? lastV[pins[2]] : 0;
+            const pct =
+              comp.customValue !== undefined && Number.isFinite(comp.customValue)
+                ? Math.max(0, Math.min(100, comp.customValue))
+                : 50;
+            const alpha = pct / 100;
+            const rTot = spec.resistance ?? 10000;
+            const r1 = Math.max(0.5, rTot * alpha);
+            const r2 = Math.max(0.5, rTot * (1 - alpha));
+            const i1 = (v0 - v1) / r1;
+            const i2 = (v1 - v2) / r2;
+            const p1 = i1 * i1 * r1;
+            const p2 = i2 * i2 * r2;
+            powerLoss = p1 + p2;
+            displayPower = powerLoss;
+            // Show wiper-to-CCW voltage in 3-pin divider mode, or active leg voltage drop in 2-pin rheostat mode
+            displayVoltage = Math.abs(i1) >= Math.abs(i2) ? v1 - v0 : v2 - v1;
+            current = Math.abs(i1) >= Math.abs(i2) ? i1 : i2;
+            const pMax = spec.maxPower ?? 0.5;
+            ratedPower = pMax;
+            const pMax1 = pMax * Math.max(0.15, alpha);
+            const pMax2 = pMax * Math.max(0.15, 1 - alpha);
+            const segStress = Math.max(p1 / pMax1, p2 / pMax2, powerLoss / pMax);
+            if (segStress > 1.1) {
+              overstressed = true;
+              st.temp += Math.min(480, segStress * 85) * dt;
+              if (st.temp >= 160) {
+                st.health = 'burned';
+                st.burnReason = `${spec.shortName} 碳膜超功率烧毁！局部发热过载（总功耗 ${powerLoss.toFixed(2)}W / 额定 ${pMax}W），建议串联限流保护电阻！`;
+              }
+            }
+            break;
+          }
+          case 'diode': {
+            const vf = spec.forwardVoltage ?? 0.7;
+            current = st.ledConducting ? Math.max(0, (vDiff - vf) / 0.6) : 0;
+            powerLoss = current * Math.max(0, vDiff);
+            displayPower = powerLoss;
+            const iMax = spec.maxCurrent ?? 1.0;
+            ratedPower = spec.maxPower ?? 1.2;
+            if (current > iMax * 1.1 || powerLoss > ratedPower * 1.1) {
+              overstressed = true;
+              const ratio = Math.max(current / iMax, powerLoss / ratedPower);
+              st.temp += Math.min(480, ratio * ratio * 75) * dt;
+              if (st.temp >= 160) {
+                st.health = 'burned';
+                st.burnReason = `${spec.shortName} 正向过流击穿烧毁！电流 ${current.toFixed(2)}A 超过额定 ${iMax}A。`;
+              }
+            }
+            break;
+          }
+          case 'buzzer': {
+            const vf = spec.forwardVoltage ?? 1.8;
+            const rOn = spec.internalResistance ?? 150;
+            current = st.ledConducting ? Math.max(0, (vDiff - vf) / rOn) : 0;
+            powerLoss = current * Math.max(0, vDiff);
+            displayPower = powerLoss;
+            const vMax = spec.maxVoltage ?? 12;
+            const iMax = spec.maxCurrent ?? 0.08;
+            ratedPower = spec.maxPower ?? 0.6;
+            if (Math.abs(vDiff) > vMax * 1.1 || current > iMax * 1.1) {
+              overstressed = true;
+              const ratio = Math.max(Math.abs(vDiff) / vMax, current / iMax);
+              st.temp += Math.min(450, ratio * ratio * 85) * dt;
+              if (st.temp >= 145) {
+                st.health = 'burned';
+                st.burnReason = `${spec.shortName} 过压/过流烧毁！电压 ${vDiff.toFixed(1)}V（上限 ${vMax}V）、电流 ${(current * 1000).toFixed(0)}mA，请改用 5V 稳压或串联限流电阻。`;
               }
             }
             break;
@@ -891,10 +1012,14 @@ export class CircuitMNASolver {
       const current = st.health === 'burned' ? 0 : finalCompCurrent[ci];
       const power = st.health === 'burned' ? 0 : finalCompPower[ci];
       let ledBrightness = 0;
+      let buzzerLevel = 0;
 
       if (spec.kind === 'led' && st.health !== 'burned') {
         const iRated = spec.ratedCurrent ?? 0.02;
         ledBrightness = current > 1e-5 ? Math.min(1.25, current / iRated) : 0;
+      } else if (spec.kind === 'buzzer' && st.health !== 'burned' && st.ledConducting && current > 0.002) {
+        const vf = spec.forwardVoltage ?? 1.8;
+        buzzerLevel = Math.min(1, Math.max(0.15, (voltage - vf) / 3.2));
       }
 
       if (st.health === 'burned' && st.burnReason) {
@@ -912,6 +1037,7 @@ export class CircuitMNASolver {
         health: st.health,
         burnReason: st.burnReason,
         ledBrightness,
+        buzzerLevel,
         motorRpm: (st.motorOmega * 60) / (2 * Math.PI),
         capChargeV: st.capV,
         pinVoltages

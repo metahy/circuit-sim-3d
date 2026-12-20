@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { mergeGeometries, toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { BREADBOARD_400_HOLES, BREADBOARD_TOP_Y } from './breadboard';
 import { PITCH } from './catalog';
 import {
@@ -81,6 +81,11 @@ export interface Comp3DNode {
   ledOffHex?: number;
   ledLight?: THREE.PointLight;
   switchActuator?: THREE.Object3D;
+  buttonPlunger?: THREE.Object3D;
+  buttonPlungerBaseY?: number;
+  potKnobGroup?: THREE.Group;
+  buzzerWaveRings?: THREE.Mesh[];
+  buzzerWaveBaseY?: number;
   motorShaft?: THREE.Group;
   rotorGroup?: THREE.Group;
   rotorAxis?: 'x' | 'z';
@@ -259,6 +264,587 @@ function createResistorBandTexture(bodyHex: number, bands: number[], bodyLen: nu
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 4;
   return tex;
+}
+
+/** Single-shell chamfered DO-41 axial diode capsule via LatheGeometry (zero internal disks!) */
+function buildDiodeLatheGeo(rBody: number, bodyLen: number): THREE.BufferGeometry {
+  const halfL = bodyLen * 0.48;
+  const rLead = 0.028;
+  const bevel = 0.022;
+  const pts: THREE.Vector2[] = [
+    new THREE.Vector2(rLead, -halfL),
+    new THREE.Vector2(rBody - bevel, -halfL),
+    new THREE.Vector2(rBody, -halfL + bevel),
+    new THREE.Vector2(rBody, 0),
+    new THREE.Vector2(rBody, halfL - bevel),
+    new THREE.Vector2(rBody - bevel, halfL),
+    new THREE.Vector2(rLead, halfL)
+  ];
+  const geo = new THREE.LatheGeometry(pts, 20);
+  const posAttr = geo.attributes.position;
+  const uvAttr = geo.attributes.uv;
+  const invSpan = 1 / (halfL * 2);
+  for (let i = 0; i < posAttr.count; i++) {
+    const y = posAttr.getY(i);
+    uvAttr.setY(i, Math.max(0, Math.min(1, (y + halfL) * invSpan)));
+  }
+  uvAttr.needsUpdate = true;
+  return geo;
+}
+
+/** Procedural DO-41 charcoal epoxy + crisp silver cathode ring texture (single-shell, zero floating ring!) */
+function createDiodeTexture(): THREE.CanvasTexture {
+  const w = 64;
+  const h = 256;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#1f2735';
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle axial bevel shading
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0.0, 'rgba(0,0,0,0.28)');
+  grad.addColorStop(0.12, 'rgba(255,255,255,0.06)');
+  grad.addColorStop(0.88, 'rgba(255,255,255,0.04)');
+  grad.addColorStop(1.0, 'rgba(0,0,0,0.28)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  // Crisp metallic silver cathode ring near +X end (Lathe +Y = v near 0.78 -> canvas top y ~ 0.14..0.31)
+  const bandTop = Math.round(h * 0.14);
+  const bandH = Math.round(h * 0.17);
+  const silverGrad = ctx.createLinearGradient(0, bandTop, 0, bandTop + bandH);
+  silverGrad.addColorStop(0, '#cbd5e1');
+  silverGrad.addColorStop(0.5, '#f8fafc');
+  silverGrad.addColorStop(1, '#94a3b8');
+  ctx.fillStyle = silverGrad;
+  ctx.fillRect(0, bandTop, w, bandH);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/** Single-shell cylindrical active buzzer with beveled rim and true recessed top acoustic cavity */
+function buildBuzzerLatheGeo(r: number, h: number): THREE.BufferGeometry {
+  const rWell = r * 0.36;
+  const wellDepth = Math.min(0.055, h * 0.22);
+  const bevel = 0.022;
+  const pts: THREE.Vector2[] = [
+    new THREE.Vector2(0.001, 0),
+    new THREE.Vector2(r - bevel * 0.6, 0),
+    new THREE.Vector2(r, bevel * 0.6),
+    new THREE.Vector2(r, h - bevel),
+    new THREE.Vector2(r - bevel, h),
+    new THREE.Vector2(rWell + 0.022, h),
+    new THREE.Vector2(rWell, h - 0.012),
+    new THREE.Vector2(rWell * 0.92, h - wellDepth),
+    new THREE.Vector2(0.001, h - wellDepth)
+  ];
+  return new THREE.LatheGeometry(pts, 28);
+}
+
+/** Clean rounded-corner rectangular prism centered at X/Z=0, base at Y=0 */
+function buildRoundedBoxGeo(w: number, h: number, d: number, radius: number): THREE.BufferGeometry {
+  const hw = w * 0.5;
+  const hd = d * 0.5;
+  const r = Math.min(radius, hw * 0.45, hd * 0.45);
+  const s = new THREE.Shape();
+  s.moveTo(-hw + r, -hd);
+  s.lineTo(hw - r, -hd);
+  s.quadraticCurveTo(hw, -hd, hw, -hd + r);
+  s.lineTo(hw, hd - r);
+  s.quadraticCurveTo(hw, hd, hw - r, hd);
+  s.lineTo(-hw + r, hd);
+  s.quadraticCurveTo(-hw, hd, -hw, hd - r);
+  s.lineTo(-hw, -hd + r);
+  s.quadraticCurveTo(-hw, -hd, -hw + r, -hd);
+  const g = new THREE.ExtrudeGeometry(s, {
+    depth: h,
+    bevelEnabled: true,
+    bevelThickness: 0.012,
+    bevelSize: 0.012,
+    bevelSegments: 2
+  });
+  g.rotateX(-Math.PI / 2);
+  g.translate(0, 0.012, 0);
+  return toCreasedNormals(g, Math.PI * 0.38);
+}
+
+/** Procedural 270° calibration scale faceplate for rotary potentiometer top (scaled to wide 0.60×0.39 housing) */
+function createPotDialTexture(): THREE.CanvasTexture {
+  const w = 320;
+  const h = 208;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#0369a1';
+  ctx.fillRect(0, 0, w, h);
+
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+  // Subtle recessed inner ring outside the metallic collar (collar radius ≈ 63px)
+  ctx.strokeStyle = 'rgba(224, 242, 254, 0.28)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 70, 0.72 * Math.PI, 2.28 * Math.PI);
+  ctx.stroke();
+
+  // 270° calibration ticks sitting cleanly OUTSIDE the 63px bushing collar (r = 72..94px)
+  for (let i = 0; i <= 10; i++) {
+    const frac = i / 10;
+    const ang = (0.75 + frac * 1.5) * Math.PI;
+    const r0 = i % 5 === 0 ? 71 : 76;
+    const r1 = 94;
+    ctx.strokeStyle = i === 10 ? '#fbbf24' : '#e0f2fe';
+    ctx.lineWidth = i % 5 === 0 ? 5.5 : 3;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(ang) * r0, cy + Math.sin(ang) * r0);
+    ctx.lineTo(cx + Math.cos(ang) * r1, cy + Math.sin(ang) * r1);
+    ctx.stroke();
+  }
+
+  // Crisp unobstructed '10K' and '0' legends placed on the open left/right housing shoulders
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#e0f2fe';
+  ctx.font = 'bold 24px monospace';
+  ctx.fillText('10K', 36, h * 0.5);
+  ctx.fillStyle = '#bae6fd';
+  ctx.font = 'bold 18px monospace';
+  ctx.fillText('0%', 54, h - 26);
+  ctx.fillStyle = '#fbbf24';
+  ctx.fillText('MAX', w - 38, h - 26);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/** Concave saddle-curved KCD1-101 boat rocker geometry (ExtrudeGeometry along Z, centered at X=0, Z=0, base at Y=0) */
+function buildConcaveRockerGeo(w: number, h: number, d: number): THREE.BufferGeometry {
+  const hw = w * 0.5;
+  const s = new THREE.Shape();
+  s.moveTo(-hw * 0.88, 0);
+  s.lineTo(hw * 0.88, 0);
+  s.lineTo(hw, h);
+  // Subtle concave thumb saddle across top
+  s.quadraticCurveTo(0, h * 0.66, -hw, h);
+  s.closePath();
+  const g = new THREE.ExtrudeGeometry(s, {
+    depth: d - 0.016,
+    bevelEnabled: true,
+    bevelThickness: 0.008,
+    bevelSize: 0.008,
+    bevelSegments: 2
+  });
+  g.translate(0, 0, -(d - 0.016) * 0.5);
+  return toCreasedNormals(g, Math.PI * 0.36);
+}
+
+/** Crisp white 'I / O' rocker switch cap texture */
+function createRockerCapTexture(bgHex: number): THREE.CanvasTexture {
+  const w = 256;
+  const h = 128;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = `#${bgHex.toString(16).padStart(6, '0')}`;
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle center shade to accentuate the concave curve
+  const grad = ctx.createLinearGradient(0, 0, w, 0);
+  grad.addColorStop(0, 'rgba(255,255,255,0.12)');
+  grad.addColorStop(0.5, 'rgba(0,0,0,0.14)');
+  grad.addColorStop(1, 'rgba(255,255,255,0.12)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+  ctx.lineWidth = 10;
+  ctx.lineCap = 'round';
+  // Left 'I' (ON)
+  ctx.beginPath();
+  ctx.moveTo(w * 0.25, h * 0.3);
+  ctx.lineTo(w * 0.25, h * 0.7);
+  ctx.stroke();
+  // Right 'O' (OFF)
+  ctx.beginPath();
+  ctx.arc(w * 0.75, h * 0.5, 22, 0, Math.PI * 2);
+  ctx.stroke();
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/** Authentic TO-220 aluminum heatsink tab with chamfered top corners and a TRUE circular through-hole! */
+function buildHeatsinkTabGeo(w: number, h: number, thick: number): THREE.BufferGeometry {
+  const hw = w * 0.5;
+  const ch = Math.min(0.08, w * 0.12);
+  const s = new THREE.Shape();
+  s.moveTo(-hw, 0);
+  s.lineTo(hw, 0);
+  s.lineTo(hw, h - ch);
+  s.lineTo(hw - ch, h);
+  s.lineTo(-hw + ch, h);
+  s.lineTo(-hw, h - ch);
+  s.closePath();
+
+  const hole = new THREE.Path();
+  hole.absarc(0, h * 0.54, Math.min(h * 0.26, w * 0.16), 0, Math.PI * 2, true);
+  s.holes.push(hole);
+
+  const g = new THREE.ExtrudeGeometry(s, {
+    depth: thick,
+    bevelEnabled: true,
+    bevelThickness: 0.006,
+    bevelSize: 0.006,
+    bevelSegments: 1
+  });
+  g.translate(0, 0, -thick * 0.5);
+  return g;
+}
+
+/** Laser-etched TO-220 LM7805 front silkscreen texture */
+function createReg7805Texture(): THREE.CanvasTexture {
+  const w = 256;
+  const h = 192;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#202a3b';
+  ctx.fillRect(0, 0, w, h);
+
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(10, 10, w - 20, h - 20);
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = 'bold 42px monospace';
+  ctx.fillText('LM7805', w * 0.5, h * 0.32);
+
+  ctx.fillStyle = '#38bdf8';
+  ctx.font = '600 22px monospace';
+  ctx.fillText('+5.0V · 1.5A', w * 0.5, h * 0.58);
+
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = 'bold 20px monospace';
+  ctx.fillText('IN   GND   OUT', w * 0.5, h * 0.82);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/** Single-shell radial electrolytic aluminum can with rolled lower crimp groove & chamfered top rim */
+function buildElectrolyticCanLatheGeo(r: number, h: number): THREE.BufferGeometry {
+  const grooveY = h * 0.16;
+  const grooveR = r * 0.935;
+  const bevel = Math.min(0.024, r * 0.11);
+  const pts: THREE.Vector2[] = [
+    new THREE.Vector2(0.001, 0),
+    new THREE.Vector2(r - bevel, 0),
+    new THREE.Vector2(r, bevel),
+    new THREE.Vector2(r, grooveY - 0.025),
+    new THREE.Vector2(grooveR, grooveY),
+    new THREE.Vector2(r, grooveY + 0.025),
+    new THREE.Vector2(r, h - bevel),
+    new THREE.Vector2(r - bevel, h),
+    new THREE.Vector2(0.001, h)
+  ];
+  const geo = new THREE.LatheGeometry(pts, 26);
+  const posAttr = geo.attributes.position;
+  const uvAttr = geo.attributes.uv;
+  const invH = 1 / Math.max(0.001, h);
+  for (let i = 0; i < posAttr.count; i++) {
+    uvAttr.setY(i, Math.max(0, Math.min(1, posAttr.getY(i) * invH)));
+  }
+  uvAttr.needsUpdate = true;
+  return geo;
+}
+
+/** Stamped aluminum top cap with authentic K-vent / X-vent safety scoring lines */
+function createElecCapTopTexture(): THREE.CanvasTexture {
+  const size = 192;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  const cx = size * 0.5;
+  const cy = size * 0.5;
+  const grad = ctx.createRadialGradient(cx - 18, cy - 18, 6, cx, cy, size * 0.52);
+  grad.addColorStop(0, '#f8fafc');
+  grad.addColorStop(0.55, '#cbd5e1');
+  grad.addColorStop(1, '#94a3b8');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Subtle concentric spun-aluminum rings
+  ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+  ctx.lineWidth = 2;
+  for (const rr of [34, 58, 78]) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, rr, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Authentic stamped K-vent safety relief groove
+  ctx.strokeStyle = 'rgba(51, 65, 85, 0.52)';
+  ctx.lineWidth = 5;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(cx - 46, cy);
+  ctx.lineTo(cx + 46, cy);
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(cx + 34, cy - 34);
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(cx + 34, cy + 34);
+  ctx.stroke();
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/**
+ * Seamless single-piece dipped-epoxy 104 ceramic disc capacitor via ExtrudeGeometry + smooth multi-segment bevel!
+ * Unifies the circular coin disc and both organic teardrop lead sleeves into ONE continuous glossy shell,
+ * with clean planar UVs on front/back faces so '104' prints directly onto the ceramic with ZERO sticker seam!
+ */
+function buildCeramic104Geo(rOuter: number, thick: number, pinHalfSpan: number): THREE.BufferGeometry {
+  const bevelSize = 0.034;
+  const bevelThick = Math.min(0.046, thick * 0.35);
+  const depth = Math.max(0.024, thick - bevelThick * 2);
+  const R = Math.max(0.12, rOuter - bevelSize);
+  const legX = pinHalfSpan;
+  const legTipY = -(R + 0.008);
+  const hwTip = 0.004;
+
+  const s = new THREE.Shape();
+  const outerAng = Math.acos(Math.min(0.96, (legX + hwTip) / R));
+  const innerAng = Math.acos(Math.min(0.96, (legX - 0.048) / R));
+
+  // Start at right leg outer junction on the circle and sweep counter-clockwise over the top
+  const startA = -outerAng;
+  const endA = Math.PI + outerAng;
+  const topSteps = 20;
+  for (let i = 0; i <= topSteps; i++) {
+    const a = startA + (i / topSteps) * (endA - startA);
+    const x = Math.cos(a) * R;
+    const y = Math.sin(a) * R;
+    if (i === 0) s.moveTo(x, y);
+    else s.lineTo(x, y);
+  }
+
+  // Left organic teardrop lead sleeve
+  s.quadraticCurveTo(-(legX + 0.012), legTipY * 0.72, -(legX + hwTip), legTipY);
+  s.lineTo(-(legX - hwTip), legTipY);
+  s.quadraticCurveTo(-(legX - 0.022), legTipY * 0.78, -Math.cos(innerAng) * R, -Math.sin(innerAng) * R);
+
+  // Smooth bottom belly arc between the two dipped sleeves
+  const botStart = Math.PI + innerAng;
+  const botEnd = Math.PI * 2 - innerAng;
+  const botSteps = 6;
+  for (let i = 1; i <= botSteps; i++) {
+    const a = botStart + (i / botSteps) * (botEnd - botStart);
+    s.lineTo(Math.cos(a) * R, Math.sin(a) * R);
+  }
+
+  // Right organic teardrop lead sleeve back to start
+  s.quadraticCurveTo(legX - 0.022, legTipY * 0.78, legX - hwTip, legTipY);
+  s.lineTo(legX + hwTip, legTipY);
+  s.quadraticCurveTo(legX + 0.012, legTipY * 0.72, Math.cos(startA) * R, Math.sin(startA) * R);
+  s.closePath();
+
+  const g = new THREE.ExtrudeGeometry(s, {
+    depth,
+    bevelEnabled: true,
+    bevelThickness: bevelThick,
+    bevelSize,
+    bevelSegments: 3,
+    curveSegments: 6
+  });
+  g.translate(0, 0, -depth * 0.5);
+  g.computeVertexNormals();
+
+  // Remap UVs so front/back flat faces get crisp upright '104' text while beveled rims sample pure ceramic orange!
+  const pos = g.attributes.position;
+  const norm = g.attributes.normal;
+  const uv = g.attributes.uv;
+  const uvSpan = rOuter * 2.05;
+  for (let i = 0; i < pos.count; i++) {
+    const nz = norm.getZ(i);
+    if (Math.abs(nz) > 0.72) {
+      const px = pos.getX(i);
+      const py = pos.getY(i);
+      let u = px / uvSpan + 0.5;
+      const v = py / uvSpan + 0.5;
+      if (nz < 0) u = 1 - u; // Upright left-to-right on back face too
+      uv.setXY(i, Math.max(0.02, Math.min(0.98, u)), Math.max(0.02, Math.min(0.98, v)));
+    } else {
+      // Sample solid glossy ceramic corner pixel so silkscreen text never bleeds onto the rounded edge
+      uv.setXY(i, 0.02, 0.02);
+    }
+  }
+  uv.needsUpdate = true;
+  // Average vertex normals across shared positions so ExtrudeGeometry's non-indexed triangles shade silky-smooth like LatheGeometry!
+  return toCreasedNormals(g, Math.PI * 0.45);
+}
+
+/** Glossy dipped ceramic orange texture with laser-printed '104' & authentic ceramic underline */
+function createCeramic104Texture(): THREE.CanvasTexture {
+  const size = 256;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+
+  // Warm authentic dipped ceramic disc ochre-orange
+  ctx.fillStyle = '#e59a2d';
+  ctx.fillRect(0, 0, size, size);
+
+  // Crisp charcoal '104' marking centered cleanly on the coin face
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#1e1b18';
+  ctx.font = 'bold 54px monospace';
+  ctx.fillText('104', size * 0.5, size * 0.48);
+
+  // Classic thin underline bar printed below '104' on real ceramic disc capacitors
+  ctx.fillRect(size * 0.34, size * 0.62, size * 0.32, 6);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/** Chamfered cylindrical battery cell with rolled top/bottom shoulder crimps */
+function buildBatteryCellLatheGeo(r: number, len: number): THREE.BufferGeometry {
+  const hl = len * 0.5;
+  const bevel = Math.min(0.032, r * 0.16);
+  const pts: THREE.Vector2[] = [
+    new THREE.Vector2(0.001, -hl),
+    new THREE.Vector2(r - bevel, -hl),
+    new THREE.Vector2(r, -hl + bevel),
+    new THREE.Vector2(r, hl - bevel),
+    new THREE.Vector2(r - bevel, hl),
+    new THREE.Vector2(0.001, hl)
+  ];
+  const g = new THREE.LatheGeometry(pts, 24);
+  const posAttr = g.attributes.position;
+  const uvAttr = g.attributes.uv;
+  const invLen = 1 / Math.max(0.001, len);
+  for (let i = 0; i < posAttr.count; i++) {
+    uvAttr.setY(i, Math.max(0, Math.min(1, (posAttr.getY(i) + hl) * invLen)));
+  }
+  uvAttr.needsUpdate = true;
+  g.rotateZ(Math.PI / 2);
+  return g;
+}
+
+/** High-contrast cylindrical battery wrap texture (18650 cobalt blue or AA charcoal + copper band) */
+function createBatteryCellTexture(is18650: boolean, volts: number): THREE.CanvasTexture {
+  const w = 256;
+  const h = 256;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d')!;
+
+  ctx.fillStyle = is18650 ? '#1d4ed8' : '#1e293b';
+  ctx.fillRect(0, 0, w, h);
+
+  // Authentic metallic shoulder band near positive end
+  ctx.fillStyle = is18650 ? '#60a5fa' : '#d97706';
+  ctx.fillRect(0, 0, w, Math.round(h * 0.24));
+  ctx.fillStyle = is18650 ? '#eff6ff' : '#fef3c7';
+  ctx.fillRect(0, Math.round(h * 0.24), w, 6);
+
+  // Subtle dark negative collar band
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, Math.round(h * 0.88), w, Math.round(h * 0.12));
+
+  // Crisp printed voltage & polarity markings aligned to u=0.25 (+Y top face after rotateZ(PI/2)!)
+  const topU = w * 0.25;
+  ctx.save();
+  ctx.translate(topU, h * 0.56);
+  ctx.rotate(Math.PI / 2);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 26px monospace';
+  ctx.fillText(is18650 ? '18650 Li-Ion' : 'AA ALKALINE', 0, -14);
+  ctx.fillStyle = is18650 ? '#bae6fd' : '#fcd34d';
+  ctx.font = 'bold 20px monospace';
+  ctx.fillText(`${volts}V PACK`, 0, 14);
+  ctx.restore();
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#0f172a';
+  ctx.font = 'bold 30px monospace';
+  ctx.fillText('+', topU, h * 0.12);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/** Chamfered stamped-steel DC motor can with front bearing boss ring */
+function buildMotorCanLatheGeo(r: number, len: number): THREE.BufferGeometry {
+  const hl = len * 0.5;
+  const ch = Math.min(0.055, r * 0.14);
+  const bossR = r * 0.36;
+  const bossH = 0.055;
+  const pts: THREE.Vector2[] = [
+    new THREE.Vector2(0.001, -hl),
+    new THREE.Vector2(r - ch * 0.5, -hl),
+    new THREE.Vector2(r, -hl + ch * 0.5),
+    new THREE.Vector2(r, hl - ch),
+    new THREE.Vector2(r - ch, hl),
+    new THREE.Vector2(bossR + 0.02, hl),
+    new THREE.Vector2(bossR, hl + bossH),
+    new THREE.Vector2(0.001, hl + bossH)
+  ];
+  const g = new THREE.LatheGeometry(pts, 28);
+  g.rotateZ(-Math.PI / 2);
+  return g;
+}
+
+/** Rounded-shoulder rubber drive tire profile with recessed wheel rim cavity */
+function buildTireLatheGeo(rOuter: number, rRim: number, width: number): THREE.BufferGeometry {
+  const hw = width * 0.5;
+  const sh = Math.min(0.07, width * 0.14);
+  const rInner = rRim * 0.96;
+  const pts: THREE.Vector2[] = [
+    new THREE.Vector2(rInner, -hw * 0.62),
+    new THREE.Vector2(rInner, -hw + 0.02),
+    new THREE.Vector2(rOuter - sh, -hw),
+    new THREE.Vector2(rOuter, -hw + sh),
+    new THREE.Vector2(rOuter, hw - sh),
+    new THREE.Vector2(rOuter - sh, hw),
+    new THREE.Vector2(rInner, hw - 0.02),
+    new THREE.Vector2(rInner, hw * 0.62)
+  ];
+  const g = new THREE.LatheGeometry(pts, 32);
+  g.rotateZ(Math.PI / 2);
+  return g;
 }
 
 /** Single-shell 5mm LED epoxy body via LatheGeometry (flange + cylinder + hemisphere, zero internal seams!) */
@@ -679,6 +1265,11 @@ export function buildComponentNode(
   let ledOffHex: number | undefined;
   let ledLight: THREE.PointLight | undefined;
   let switchActuator: THREE.Object3D | undefined;
+  let buttonPlunger: THREE.Object3D | undefined;
+  let buttonPlungerBaseY: number | undefined;
+  let potKnobGroup: THREE.Group | undefined;
+  let buzzerWaveRings: THREE.Mesh[] | undefined;
+  let buzzerWaveBaseY: number | undefined;
   let motorShaft: THREE.Group | undefined;
   let rotorGroup: THREE.Group | undefined;
   let rotorAxis: 'x' | 'z' | undefined;
@@ -738,41 +1329,56 @@ export function buildComponentNode(
     const boxRightX = boxW * 0.5;
 
     if (spec.modelId === 'bat-9v') {
-      // Classic 9V 6F22 metallic block (black lower body + brushed copper-gold top band)
-      const tex = createTextCanvas(
-        ['9V 6F22', `${comp.customValue ?? spec.voltage}V`],
-        '#0f172a',
-        '#fbbf24',
-        '#f8fafc',
-        256,
-        128,
-        assets
-      );
-      const sideMat = new THREE.MeshStandardMaterial({ color: 0x222c3c, roughness: 0.38, metalness: 0.25 });
-      const topMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.35, metalness: 0.18 });
-      const goldMat = new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.28, metalness: 0.72 });
+      // Refined 9V 6F22 metallic battery: rounded beveled shell, brushed copper-gold shoulder, crisp label & top snap posts!
+      const volts = comp.customValue ?? spec.voltage ?? 9;
       const mainLen = boxW * 0.72;
       const goldLen = boxW * 0.28;
-      const mainBox = new THREE.Mesh(new THREE.BoxGeometry(mainLen, h, d), [
-        sideMat,
-        sideMat,
-        topMat,
-        sideMat,
-        sideMat,
-        sideMat
-      ]);
-      mainBox.position.set(-goldLen * 0.5, h * 0.5, 0);
+      const mainGeo = getCachedGeo(assets, `bat9v-main:${mainLen.toFixed(3)}:${h.toFixed(3)}:${d.toFixed(3)}`, () =>
+        buildRoundedBoxGeo(mainLen - 0.024, h - 0.024, d - 0.024, 0.09)
+      );
+      const mainBox = new THREE.Mesh(
+        mainGeo,
+        new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.36, metalness: 0.28 })
+      );
+      mainBox.position.set(-goldLen * 0.5, 0, 0);
       trackBody(mainBox);
 
-      const goldBand = new THREE.Mesh(new THREE.BoxGeometry(goldLen, h * 0.99, d * 0.99), goldMat);
-      goldBand.position.set(mainLen * 0.5, h * 0.5, 0);
+      const goldGeo = getCachedGeo(assets, `bat9v-gold:${goldLen.toFixed(3)}:${h.toFixed(3)}:${d.toFixed(3)}`, () =>
+        buildRoundedBoxGeo(goldLen - 0.016, h - 0.028, d - 0.028, 0.06)
+      );
+      const goldBand = new THREE.Mesh(
+        goldGeo,
+        new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.26, metalness: 0.76 })
+      );
+      goldBand.position.set(mainLen * 0.5, 0.002, 0);
       trackBody(goldBand);
+
+      const labelTex = createTextCanvas(['9V 6F22', `${volts}V ALKALINE`], '#151e2d', '#fbbf24', '#f8fafc', 256, 128, assets);
+      const labelPlate = new THREE.Mesh(
+        new THREE.PlaneGeometry(mainLen * 0.84, d * 0.78),
+        new THREE.MeshStandardMaterial({ map: labelTex, roughness: 0.34, metalness: 0.14 })
+      );
+      labelPlate.rotation.x = -Math.PI / 2;
+      labelPlate.position.set(-goldLen * 0.5, h + 0.002, 0);
+      trackBody(labelPlate, false);
+
+      // Authentic 9V snap-post details (circular + stud & hexagonal - socket) on the front brass shoulder
+      const snapMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.92, roughness: 0.18 });
+      const posSnap = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.095, 0.07, 16), snapMat);
+      posSnap.rotation.z = Math.PI / 2;
+      posSnap.position.set(boxRightX + 0.02, h * 0.62, -d * 0.22);
+      group.add(posSnap);
+      const negSnap = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.07, 6), snapMat);
+      negSnap.rotation.z = Math.PI / 2;
+      negSnap.position.set(boxRightX + 0.02, h * 0.62, d * 0.22);
+      group.add(negSnap);
     } else {
-      // Open-top 2×AA (3V) or 2×18650 (7.4V) holder cradle (merged into 1 clean geometry, 6 -> 1 Draw Call!)
+      // Refined open-top 2×AA (3V) or 2×18650 (7.4V) holder cradle with chamfered cells & internal contact springs!
       const is18650 = spec.modelId === 'bat-2s';
-      const trayMat = new THREE.MeshStandardMaterial({ color: 0x263143, roughness: 0.44, metalness: 0.12 });
+      const volts = comp.customValue ?? spec.voltage ?? (is18650 ? 7.4 : 3.0);
+      const trayMat = new THREE.MeshStandardMaterial({ color: 0x222c3e, roughness: 0.44, metalness: 0.14 });
       const wallT = 0.12;
-      const trayGeoKey = `bat-tray:${boxW.toFixed(3)}:${h.toFixed(3)}:${d.toFixed(3)}`;
+      const trayGeoKey = `bat-tray2:${boxW.toFixed(3)}:${h.toFixed(3)}:${d.toFixed(3)}`;
       const trayGeo = getCachedGeo(assets, trayGeoKey, () => {
         const parts: THREE.BufferGeometry[] = [];
         const addBox = (bw: number, bh: number, bd: number, tx: number, ty: number, tz: number) => {
@@ -780,14 +1386,14 @@ export function buildComponentNode(
           g.translate(tx, ty, tz);
           parts.push(g);
         };
-        addBox(boxW, h * 0.24, d, 0, h * 0.12, 0);
+        addBox(boxW, h * 0.22, d, 0, h * 0.11, 0);
         for (const sz of [-1, 1]) {
-          addBox(boxW, h * 0.76, wallT, 0, h * 0.38, sz * (d * 0.5 - wallT * 0.5));
+          addBox(boxW, h * 0.78, wallT, 0, h * 0.39, sz * (d * 0.5 - wallT * 0.5));
         }
         for (const sx of [-1, 1]) {
-          addBox(wallT * 1.4, h * 0.85, d, sx * (boxW * 0.5 - wallT * 0.7), h * 0.425, 0);
+          addBox(wallT * 1.4, h * 0.86, d, sx * (boxW * 0.5 - wallT * 0.7), h * 0.43, 0);
         }
-        addBox(boxW - wallT * 2.5, h * 0.52, wallT * 0.7, 0, h * 0.32, 0);
+        addBox(boxW - wallT * 2.5, h * 0.54, wallT * 0.7, 0, h * 0.33, 0);
         const merged = mergeGeometries(parts, false)!;
         parts.forEach((g) => g.dispose());
         return merged;
@@ -795,60 +1401,56 @@ export function buildComponentNode(
       const trayMesh = new THREE.Mesh(trayGeo, trayMat);
       trackBody(trayMesh);
 
-      // Two cylindrical cells nestled inside the holder, proportioned cleanly to spec.size!
       const cellR = Math.min(h * 0.34, d * 0.21);
-      const cellLen = boxW - wallT * 3.8;
+      const cellLen = boxW - wallT * 4.2;
       const cellY = h * 0.22 + cellR;
-      const cellTex = createTextCanvas(
-        [is18650 ? '18650 3.7V' : 'AA 1.5V', `${comp.customValue ?? spec.voltage}V PACK`],
-        is18650 ? '#1d4ed8' : '#1e293b',
-        '#e2e8f0',
-        '#ffffff',
-        256,
-        96,
-        assets
+      const cellTex = getCachedTex(assets, `bat-cell-tex2:${is18650 ? '18650' : 'aa'}:${volts}`, () =>
+        createBatteryCellTexture(is18650, volts)
       );
-      const cellSideMat = new THREE.MeshStandardMaterial({ map: cellTex, roughness: 0.32, metalness: 0.18 });
-      const metalCapMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.9, roughness: 0.2 });
-      const copperMat = new THREE.MeshStandardMaterial({ color: 0xd97706, metalness: 0.75, roughness: 0.28 });
-      const cellGeo = getCachedGeo(assets, `bat-cell:${cellR.toFixed(3)}:${cellLen.toFixed(3)}`, () => {
-        const g = new THREE.CylinderGeometry(cellR, cellR, cellLen, 20);
-        g.rotateZ(Math.PI / 2);
-        return g;
-      });
+      const cellSideMat = new THREE.MeshStandardMaterial({ map: cellTex, roughness: 0.28, metalness: 0.2 });
+      const metalCapMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.92, roughness: 0.18 });
+      const cellGeo = getCachedGeo(assets, `bat-cell-lathe:${cellR.toFixed(3)}:${cellLen.toFixed(3)}`, () =>
+        buildBatteryCellLatheGeo(cellR, cellLen)
+      );
       const btnGeo = getCachedGeo(assets, `bat-btn:${cellR.toFixed(3)}`, () => {
-        const g = new THREE.CylinderGeometry(cellR * 0.36, cellR * 0.36, 0.06, 12);
+        const g = new THREE.CylinderGeometry(cellR * 0.34, cellR * 0.38, 0.06, 16);
         g.rotateZ(Math.PI / 2);
         return g;
       });
-      const aaBandGeo = !is18650
-        ? getCachedGeo(assets, `bat-aab:${cellR.toFixed(3)}:${cellLen.toFixed(3)}`, () => {
-            // openEnded=true so no inner solid disks appear when translucent!
-            const g = new THREE.CylinderGeometry(cellR + 0.005, cellR + 0.005, cellLen * 0.24, 20, 1, true);
-            g.rotateZ(Math.PI / 2);
-            return g;
-          })
-        : null;
+      const springGeo = getCachedGeo(assets, `bat-spring:${cellR.toFixed(3)}`, () => {
+        const parts: THREE.BufferGeometry[] = [];
+        for (let k = 0; k < 3; k++) {
+          const g = new THREE.TorusGeometry(cellR * (0.46 - k * 0.09), 0.018, 6, 14);
+          g.rotateY(Math.PI / 2);
+          g.translate(k * 0.032, 0, 0);
+          parts.push(g);
+        }
+        const merged = mergeGeometries(parts, false)!;
+        parts.forEach((g) => g.dispose());
+        return merged;
+      });
 
       for (const sz of [-1, 1]) {
         const cz = sz * (d * 0.24);
-        const cell = new THREE.Mesh(cellGeo, [cellSideMat, metalCapMat, metalCapMat]);
+        const cell = new THREE.Mesh(cellGeo, cellSideMat);
         cell.position.set(0, cellY, cz);
+        // Orient cell wrap so opposite bay faces head-to-tail like real series battery holders!
+        cell.rotation.y = sz > 0 ? Math.PI : 0;
         trackBody(cell);
 
         const btn = new THREE.Mesh(btnGeo, metalCapMat);
         btn.position.set(sz * (cellLen * 0.5 + 0.025), cellY, cz);
         group.add(btn);
 
-        if (aaBandGeo) {
-          const band = new THREE.Mesh(aaBandGeo, copperMat);
-          band.position.set(sz * (cellLen * 0.36), cellY, cz);
-          trackBody(band, false);
-        }
+        // Coiled negative spring nestled at the opposite end of each bay
+        const spr = new THREE.Mesh(springGeo, metalCapMat);
+        spr.position.set(-sz * (cellLen * 0.5 + 0.01), cellY, cz);
+        if (sz > 0) spr.rotation.y = Math.PI;
+        group.add(spr);
       }
     }
 
-    // Protruding molded red (+) / blue (−) terminal lugs solidly attached to the battery end wall!
+    // Rounded molded red (+) / blue (−) terminal lugs solidly attached to the battery end wall!
     for (const p of spec.pins) {
       const px = p.gx * PITCH;
       const pz = p.gz * PITCH;
@@ -857,22 +1459,24 @@ export function buildComponentNode(
       const isPos = p.polarity === '+';
       const collarColor = isPos ? 0xef4444 : 0x3b82f6;
       const lugLen = Math.max(0.18, px - boxRightX + 0.10);
-
-      const collar = new THREE.Mesh(
-        new THREE.BoxGeometry(lugLen, 0.18, 0.20),
-        new THREE.MeshStandardMaterial({ color: collarColor, roughness: 0.35 })
+      const collarGeo = getCachedGeo(assets, `bat-lug:${lugLen.toFixed(3)}`, () =>
+        buildRoundedBoxGeo(lugLen - 0.02, 0.16, 0.18, 0.035)
       );
-      collar.position.set(boxRightX + lugLen * 0.5 - 0.05, lugY, pz);
+      const collar = new THREE.Mesh(
+        collarGeo,
+        new THREE.MeshStandardMaterial({ color: collarColor, roughness: 0.34, metalness: 0.08 })
+      );
+      collar.position.set(boxRightX + lugLen * 0.5 - 0.05, lugY - 0.09, pz);
       trackBody(collar, false);
 
       // Embossed + / - top symbol on protruding terminal block
-      const symMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.3 });
-      const barH = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.02, 0.024), symMat);
-      barH.position.set(boxRightX + lugLen * 0.36, lugY + 0.10, pz);
+      const symMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.28 });
+      const barH = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.016, 0.024), symMat);
+      barH.position.set(boxRightX + lugLen * 0.36, lugY + 0.098, pz);
       group.add(barH);
       if (isPos) {
-        const barV = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.02, 0.08), symMat);
-        barV.position.set(boxRightX + lugLen * 0.36, lugY + 0.10, pz);
+        const barV = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.016, 0.08), symMat);
+        barV.position.set(boxRightX + lugLen * 0.36, lugY + 0.098, pz);
         group.add(barV);
       }
 
@@ -884,49 +1488,51 @@ export function buildComponentNode(
       tab.position.set(boxRightX + lugLen * 0.5 - 0.02, lugY + 0.04, pz);
       group.add(tab);
 
-      // Raised terminal pin starts right inside the molded terminal lug
       pinBottomMap.set(p.id, lugY - 0.03);
     }
   } else if (spec.kind === 'regulator') {
-    // Classic TO-220 LM7805 sitting directly over its 3 pins!
+    // Refined TO-220 LM7805: beveled epoxy package, laser-etched front face & REAL perforated aluminum heatsink tab!
     const pinTopY = spec.pins[0]?.pinY ?? 0.18;
     const bodyW = spec.size.w;
-    const bodyH = (spec.size.h - pinTopY) * 0.62;
+    const bodyH = (spec.size.h - pinTopY) * 0.58;
     const bodyD = spec.size.d;
-    const tabH = (spec.size.h - pinTopY) * 0.38;
+    const tabH = (spec.size.h - pinTopY) * 0.42;
 
-    const regTex = createTextCanvas(['LM7805', 'IN GND 5V'], '#0f172a', '#93c5fd', '#f8fafc', 256, 128, assets);
-    const bodySideMat = new THREE.MeshStandardMaterial({ color: 0x253042, roughness: 0.38, metalness: 0.12 });
-    const bodyFrontMat = new THREE.MeshStandardMaterial({ map: regTex, roughness: 0.38 });
-    const body = new THREE.Mesh(new THREE.BoxGeometry(bodyW, bodyH, bodyD), [
-      bodySideMat,
-      bodySideMat,
-      bodySideMat,
-      bodySideMat,
-      bodyFrontMat,
-      bodySideMat
-    ]);
-    body.position.set(0, pinTopY + bodyH * 0.5, 0);
+    const bodyGeo = getCachedGeo(assets, `reg-body:${bodyW}:${bodyH.toFixed(3)}:${bodyD}`, () =>
+      buildRoundedBoxGeo(bodyW - 0.024, bodyH - 0.024, bodyD - 0.024, 0.035)
+    );
+    const body = new THREE.Mesh(
+      bodyGeo,
+      new THREE.MeshStandardMaterial({ color: 0x202a3b, roughness: 0.4, metalness: 0.14 })
+    );
+    body.position.set(0, pinTopY, 0);
     trackBody(body);
 
+    const regTex = getCachedTex(assets, 'reg-7805-tex', createReg7805Texture);
+    const labelPlane = new THREE.Mesh(
+      new THREE.PlaneGeometry(bodyW * 0.9, bodyH * 0.88),
+      new THREE.MeshStandardMaterial({ map: regTex, roughness: 0.38, metalness: 0.06 })
+    );
+    labelPlane.position.set(0, pinTopY + bodyH * 0.5, bodyD * 0.5 + 0.002);
+    trackBody(labelPlane, false);
+
+    // Authentic chamfered TO-220 aluminum heatsink tab with real circular through-hole cutout!
+    const tabThick = bodyD * 0.26;
+    const tabGeo = getCachedGeo(assets, `reg-tab:${bodyW}:${tabH.toFixed(3)}:${tabThick.toFixed(3)}`, () =>
+      buildHeatsinkTabGeo(bodyW - 0.012, tabH, tabThick)
+    );
     const tab = new THREE.Mesh(
-      new THREE.BoxGeometry(bodyW, tabH, bodyD * 0.28),
-      new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.88, roughness: 0.22 })
+      tabGeo,
+      new THREE.MeshStandardMaterial({ color: 0xd1dce8, metalness: 0.9, roughness: 0.22 })
     );
-    tab.position.set(0, pinTopY + bodyH + tabH * 0.5 - 0.01, -bodyD * 0.35);
-    trackBody(tab, false);
+    tab.position.set(0, pinTopY + bodyH - 0.012, -bodyD * 0.34);
+    trackBody(tab, true, true);
 
-    const holeRing = new THREE.Mesh(
-      new THREE.CylinderGeometry(tabH * 0.26, tabH * 0.26, bodyD * 0.32, 16),
-      new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.8 })
-    );
-    holeRing.rotation.x = Math.PI / 2;
-    holeRing.position.set(0, pinTopY + bodyH + tabH * 0.52, -bodyD * 0.35);
-    group.add(holeRing);
-
+    // Tapered brushed-tin TO-220 lead shoulders seamlessly linking epoxy underside to round pins
     const shoulderMat = new THREE.MeshStandardMaterial({ color: 0xdbeafe, metalness: 0.88, roughness: 0.22 });
+    const shGeo = getCachedGeo(assets, 'reg-shoulder', () => new THREE.CylinderGeometry(0.042, 0.028, 0.075, 10));
     for (const p of spec.pins) {
-      const sh = new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.08, 0.042), shoulderMat);
+      const sh = new THREE.Mesh(shGeo, shoulderMat);
       sh.position.set(p.gx * PITCH, pinTopY - 0.025, p.gz * PITCH);
       group.add(sh);
     }
@@ -936,64 +1542,413 @@ export function buildComponentNode(
     const isMini = spec.modelId === 'sw-mini';
 
     if (isMini) {
-      // SS-12D00 mini slide switch: brushed steel shell + phenolic bottom plate + sliding black knob
-      const basePlate = new THREE.Mesh(
-        new THREE.BoxGeometry(w * 0.96, 0.07, d * 0.94),
-        new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.65 })
+      // Refined SS-12D00 mini slide switch: rounded phenolic base, brushed steel shell, recessed slide track & ribbed knob!
+      const availH = Math.max(0.24, h - pinTopY);
+      const baseH = availH * 0.16;
+      const baseGeo = getCachedGeo(assets, `swmini-base:${w}:${baseH.toFixed(3)}:${d}`, () =>
+        buildRoundedBoxGeo(w * 0.94 - 0.02, baseH - 0.014, d * 0.92 - 0.02, 0.03)
       );
-      basePlate.position.set(bcX, pinTopY + 0.035, bcZ);
+      const basePlate = new THREE.Mesh(
+        baseGeo,
+        new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.6 })
+      );
+      basePlate.position.set(bcX, pinTopY, bcZ);
       trackBody(basePlate, false);
 
-      const shellH = h * 0.48;
-      const shell = new THREE.Mesh(
-        new THREE.BoxGeometry(w, shellH, d),
-        new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.78, roughness: 0.28 })
+      const shellH = availH * 0.46;
+      const shellGeo = getCachedGeo(assets, `swmini-shell:${w}:${shellH.toFixed(3)}:${d}`, () =>
+        buildRoundedBoxGeo(w - 0.024, shellH - 0.02, d - 0.024, 0.035)
       );
-      shell.position.set(bcX, pinTopY + 0.07 + shellH * 0.5, bcZ);
+      const shell = new THREE.Mesh(
+        shellGeo,
+        new THREE.MeshStandardMaterial({ color: 0xb0becf, metalness: 0.84, roughness: 0.24 })
+      );
+      shell.position.set(bcX, pinTopY + baseH - 0.004, bcZ);
       trackBody(shell);
 
-      const act = new THREE.Mesh(
-        new THREE.BoxGeometry(w * 0.24, h * 0.36, d * 0.62),
-        new THREE.MeshStandardMaterial({ color: 0x263143, roughness: 0.38 })
+      // Recessed dark guide slot on top of the steel shell
+      const slot = new THREE.Mesh(
+        new THREE.BoxGeometry(w * 0.62, 0.014, d * 0.36),
+        new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.85 })
       );
-      act.position.set(bcX, pinTopY + 0.07 + shellH + h * 0.16, bcZ);
+      slot.position.set(bcX, pinTopY + baseH + shellH - 0.002, bcZ);
+      trackBody(slot, false);
+
+      // Ribbed matte-black slider actuator (normalize non-indexed attributes before merging Extrude + Box!)
+      const actH = availH * 0.38;
+      const actGeo = getCachedGeo(assets, `swmini-act:${w}:${actH.toFixed(3)}:${d}`, () => {
+        const parts: THREE.BufferGeometry[] = [];
+        const core = buildRoundedBoxGeo(w * 0.24 - 0.012, actH - 0.012, d * 0.56 - 0.012, 0.022);
+        core.translate(0, -actH * 0.5, 0);
+        parts.push(core.index ? core.toNonIndexed() : core);
+        for (const rx of [-0.032, 0, 0.032]) {
+          const raw = new THREE.BoxGeometry(0.016, 0.014, d * 0.52);
+          raw.translate(rx, actH * 0.5 + 0.004, 0);
+          parts.push(raw.toNonIndexed());
+          raw.dispose();
+        }
+        const merged = mergeGeometries(parts, false)!;
+        parts.forEach((g) => g.dispose());
+        return merged;
+      });
+      const act = new THREE.Mesh(
+        actGeo,
+        new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.42, metalness: 0.1 })
+      );
+      act.position.set(bcX, pinTopY + baseH + shellH + actH * 0.44, bcZ);
       act.rotation.z = comp.switchClosed !== false ? 0.22 : -0.22;
       trackBody(act);
       switchActuator = act;
     } else {
-      // KCD1-101 mini rocker switch: black flanged body + pivoting red rocker + brass spade lugs
-      const bodyH = h * 0.66;
-      const housing = new THREE.Mesh(
-        new THREE.BoxGeometry(w * 0.92, bodyH, d * 0.9),
-        new THREE.MeshStandardMaterial({ color: 0x243042, roughness: 0.42, metalness: 0.12 })
+      // Refined KCD1-101 boat rocker switch: rounded nylon housing, beveled bezel, recessed concave saddle rocker w/ 'I / O' print!
+      const bodyH = h * 0.5;
+      const bodyBaseY = pinTopY - 0.005;
+      const housingGeo = getCachedGeo(assets, `kcd-house:${w}:${bodyH.toFixed(3)}:${d}`, () =>
+        buildRoundedBoxGeo(w * 0.9 - 0.024, bodyH - 0.024, d * 0.88 - 0.024, 0.045)
       );
-      housing.position.set(bcX, pinTopY + bodyH * 0.5, bcZ);
+      const housing = new THREE.Mesh(
+        housingGeo,
+        new THREE.MeshStandardMaterial({ color: 0x202b3d, roughness: 0.42, metalness: 0.14 })
+      );
+      housing.position.set(bcX, bodyBaseY, bcZ);
       trackBody(housing);
 
+      const flangeGeo = getCachedGeo(assets, `kcd-flange:${w}:${d}`, () =>
+        buildRoundedBoxGeo(w - 0.024, 0.055, d - 0.024, 0.05)
+      );
       const flange = new THREE.Mesh(
-        new THREE.BoxGeometry(w, 0.08, d),
-        new THREE.MeshStandardMaterial({ color: 0x2d3b50, roughness: 0.4 })
+        flangeGeo,
+        new THREE.MeshStandardMaterial({ color: 0x2c3a50, roughness: 0.38, metalness: 0.15 })
       );
-      flange.position.set(bcX, pinTopY + bodyH - 0.02, bcZ);
-      trackBody(flange, false);
+      flange.position.set(bcX, bodyBaseY + bodyH - 0.032, bcZ);
+      trackBody(flange, true, true);
 
-      const act = new THREE.Mesh(
-        new THREE.BoxGeometry(w * 0.66, h * 0.32, d * 0.66),
-        new THREE.MeshStandardMaterial({ color: spec.bodyColor ?? 0xdc2626, roughness: 0.35 })
+      // Authentic concave curved rocker seated slightly inside the bezel + curved 'I / O' power print!
+      const rockerH = h * 0.25;
+      const rockerW = w * 0.66;
+      const rockerD = d * 0.64;
+      const rockerGeo = getCachedGeo(assets, `kcd-rocker:${rockerW.toFixed(3)}:${rockerH.toFixed(3)}:${rockerD.toFixed(3)}`, () =>
+        buildConcaveRockerGeo(rockerW, rockerH, rockerD)
       );
-      act.position.set(bcX, pinTopY + bodyH + h * 0.12, bcZ);
-      act.rotation.z = comp.switchClosed !== false ? 0.22 : -0.22;
-      trackBody(act);
-      switchActuator = act;
+      const rockerColor = spec.bodyColor ?? 0xdc2626;
+      const rockerTex = getCachedTex(assets, `kcd-tex:${rockerColor}`, () => createRockerCapTexture(rockerColor));
+      const actGroup = new THREE.Group();
+      actGroup.position.set(bcX, bodyBaseY + bodyH - 0.02, bcZ);
+      actGroup.rotation.z = comp.switchClosed !== false ? 0.2 : -0.2;
 
-      // Wide brass terminal collars connecting switch underside straight into both pins
-      const brassMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.85, roughness: 0.25 });
+      const rockerMesh = new THREE.Mesh(
+        rockerGeo,
+        new THREE.MeshStandardMaterial({ color: rockerColor, roughness: 0.32, metalness: 0.08 })
+      );
+      rockerMesh.castShadow = true;
+      Object.assign(rockerMesh.userData, { hitKind: 'comp', compUid: comp.uid });
+      hitCollectors.compHitMeshes.push(rockerMesh);
+      bodyMeshes.push(rockerMesh);
+      obstacleMeshes.push(rockerMesh);
+      originalColors.set(rockerMesh.material as THREE.Material, rockerColor);
+      actGroup.add(rockerMesh);
+
+      const ioCapGeo = getCachedGeo(
+        assets,
+        `kcd-iocap:${rockerW.toFixed(3)}:${rockerH.toFixed(3)}:${rockerD.toFixed(3)}`,
+        () => {
+          const g = new THREE.PlaneGeometry(rockerW * 0.86, rockerD * 0.78, 12, 1);
+          g.rotateX(-Math.PI / 2);
+          const pos = g.attributes.position;
+          const hw = rockerW * 0.5;
+          for (let i = 0; i < pos.count; i++) {
+            const px = pos.getX(i);
+            const u = Math.min(1, Math.abs(px) / Math.max(0.001, hw));
+            // Exact quadratic saddle curve matching buildConcaveRockerGeo top + 0.012 clearance above bevel
+            pos.setY(i, rockerH * (0.83 + 0.17 * u * u) + 0.012);
+          }
+          g.computeVertexNormals();
+          return g;
+        }
+      );
+      const ioCap = new THREE.Mesh(
+        ioCapGeo,
+        new THREE.MeshStandardMaterial({ map: rockerTex, roughness: 0.34 })
+      );
+      bodyMeshes.push(ioCap);
+      originalColors.set(ioCap.material as THREE.Material, 0xffffff);
+      actGroup.add(ioCap);
+
+      group.add(actGroup);
+      switchActuator = actGroup;
+
+      // Chamfered brass spade terminal collars linking underside smoothly into both pins
+      const brassMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.86, roughness: 0.24 });
+      const lugGeo = getCachedGeo(assets, 'kcd-lug', () => new THREE.CylinderGeometry(0.052, 0.036, 0.085, 10));
       for (const p of spec.pins) {
-        const lug = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.10, 0.06), brassMat);
-        lug.position.set(p.gx * PITCH, pinTopY - 0.02, p.gz * PITCH);
+        const lug = new THREE.Mesh(lugGeo, brassMat);
+        lug.position.set(p.gx * PITCH, pinTopY - 0.025, p.gz * PITCH);
         group.add(lug);
       }
     }
+  } else if (spec.kind === 'button') {
+    // Refined 6x6mm tactile pushbutton: rounded nylon body, brushed steel cover, center boss collar,
+    // depressible stepped red cap, and seamless cylindrical horizontal leads (r=0.028) emerging cleanly
+    // from the vertical side wall of the base (never poking beneath the bottom!) + spherical elbows!
+    const pinTopY = spec.pins[0]?.pinY ?? 0.21;
+    const bodyW = 0.42;
+    const bodyD = 0.42;
+    const bodyH = 0.16;
+    const bodyBaseY = 0.155;
+
+    const baseGeo = getCachedGeo(assets, `btn-body:${bodyW}:${bodyH}:${bodyD}`, () =>
+      buildRoundedBoxGeo(bodyW - 0.024, bodyH - 0.024, bodyD - 0.024, 0.045)
+    );
+    const baseBody = new THREE.Mesh(
+      baseGeo,
+      new THREE.MeshStandardMaterial({ color: spec.bodyColor ?? 0x263142, roughness: 0.46, metalness: 0.12 })
+    );
+    baseBody.position.set(bcX, bodyBaseY, bcZ);
+    trackBody(baseBody);
+
+    const coverY = bodyBaseY + bodyH;
+    const metalCover = new THREE.Mesh(
+      new THREE.BoxGeometry(bodyW * 0.92, 0.024, bodyD * 0.92),
+      new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.84, roughness: 0.26 })
+    );
+    metalCover.position.set(bcX, coverY + 0.012, bcZ);
+    trackBody(metalCover, true, true);
+
+    // Molded circular center guide collar around the plunger stem
+    const collar = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.132, 0.142, 0.024, 20),
+      new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.42, metalness: 0.25 })
+    );
+    collar.position.set(bcX, coverY + 0.032, bcZ);
+    trackBody(collar, false);
+
+    // 4 crisp corner heat-stake dots merged into 1 draw call
+    const rivetGeo = getCachedGeo(assets, `btn-rivets:${bodyW}:${bodyD}`, () => {
+      const parts: THREE.BufferGeometry[] = [];
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          const g = new THREE.CylinderGeometry(0.026, 0.028, 0.022, 10);
+          g.translate(sx * bodyW * 0.34, 0, sz * bodyD * 0.34);
+          parts.push(g);
+        }
+      }
+      const merged = mergeGeometries(parts, false)!;
+      parts.forEach((g) => g.dispose());
+      return merged;
+    });
+    const rivets = new THREE.Mesh(rivetGeo, new THREE.MeshStandardMaterial({ color: 0x18202c, roughness: 0.55 }));
+    rivets.position.set(bcX, coverY + 0.026, bcZ);
+    trackBody(rivets, false);
+
+    // Depressible matte red tactile plunger with subtle top chamfer
+    const plungerH = 0.095;
+    buttonPlungerBaseY = coverY + 0.036 + plungerH * 0.5;
+    const plungerGeo = getCachedGeo(assets, `btn-plunger:${plungerH}`, () => {
+      const pts = [
+        new THREE.Vector2(0.112, -plungerH * 0.5),
+        new THREE.Vector2(0.112, plungerH * 0.36),
+        new THREE.Vector2(0.096, plungerH * 0.5),
+        new THREE.Vector2(0.001, plungerH * 0.5)
+      ];
+      return new THREE.LatheGeometry(pts, 20);
+    });
+    const plunger = new THREE.Mesh(
+      plungerGeo,
+      new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.32, metalness: 0.08 })
+    );
+    plunger.position.set(bcX, buttonPlungerBaseY - (comp.switchClosed === true ? 0.055 : 0), bcZ);
+    trackBody(plunger);
+    buttonPlunger = plunger;
+
+    // Seamless bent cylindrical leads (r=0.028 exact match to vertical pin & elbow sphere!)
+    const leadMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.9, roughness: 0.2 });
+    const pinHalfSpan = Math.abs(spec.pins[1].gx - spec.pins[0].gx) * PITCH * 0.5;
+    const stubLen = Math.max(0.06, pinHalfSpan - bodyW * 0.42);
+    const btnLeadsGeo = getCachedGeo(assets, `btn-leads:${pinHalfSpan.toFixed(3)}:${stubLen.toFixed(3)}`, () => {
+      const parts: THREE.BufferGeometry[] = [];
+      for (const sx of [-1, 1]) {
+        const g = new THREE.CylinderGeometry(0.028, 0.028, stubLen, 10);
+        g.rotateZ(Math.PI / 2);
+        g.translate(sx * (pinHalfSpan - stubLen * 0.5), 0, 0);
+        parts.push(g);
+      }
+      const merged = mergeGeometries(parts, false)!;
+      parts.forEach((g) => g.dispose());
+      return merged;
+    });
+    const leadMesh = new THREE.Mesh(btnLeadsGeo, leadMat);
+    leadMesh.position.set(bcX, pinTopY, bcZ);
+    group.add(leadMesh);
+
+    for (const p of spec.pins) {
+      const elbow = new THREE.Mesh(assets.pinElbowGeo, leadMat);
+      elbow.position.set(p.gx * PITCH, pinTopY, p.gz * PITCH);
+      group.add(elbow);
+    }
+  } else if (spec.kind === 'potentiometer') {
+    // Refined 10kΩ rotary potentiometer: rounded blue body cleanly enclosing ALL 3 pins (±0.28 inside ±0.34!),
+    // 270° calibrated scale faceplate, metallic collar, knurled dial knob & flush amber pointer!
+    const pinTopY = spec.pins[0]?.pinY ?? 0.16;
+    const bodyW = 0.68;
+    const bodyD = 0.46;
+    const baseH = 0.19;
+    const bodyBaseY = pinTopY - 0.005;
+
+    const bodyGeo = getCachedGeo(assets, `pot-body:${bodyW}:${baseH}:${bodyD}`, () =>
+      buildRoundedBoxGeo(bodyW - 0.024, baseH - 0.024, bodyD - 0.024, 0.05)
+    );
+    const body = new THREE.Mesh(
+      bodyGeo,
+      new THREE.MeshStandardMaterial({ color: spec.bodyColor ?? 0x0369a1, roughness: 0.38, metalness: 0.1 })
+    );
+    body.position.set(bcX, bodyBaseY, bcZ);
+    trackBody(body);
+
+    // Wide flush 270° calibration dial plate on top of housing (keeps ticks & '10K' 100% outside collar!)
+    const dialTex = getCachedTex(assets, 'pot-dial-tex2', createPotDialTexture);
+    const dialPlate = new THREE.Mesh(
+      new THREE.PlaneGeometry(bodyW * 0.88, bodyD * 0.84),
+      new THREE.MeshStandardMaterial({ map: dialTex, roughness: 0.42, metalness: 0.05 })
+    );
+    dialPlate.rotation.x = -Math.PI / 2;
+    dialPlate.position.set(bcX, bodyBaseY + baseH + 0.002, bcZ);
+    trackBody(dialPlate, false);
+
+    // Compact metallic threaded bushing collar (r=0.118 sits cleanly inside the 270° tick ring)
+    const collarH = 0.036;
+    const collar = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.106, 0.118, collarH, 20),
+      new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.86, roughness: 0.24 })
+    );
+    collar.position.set(bcX, bodyBaseY + baseH + collarH * 0.5, bcZ);
+    trackBody(collar, true, true);
+
+    // Rotary dial group (0% -> +135° CCW, 50% -> 0° straight, 100% -> -135° CW)
+    const knobH = 0.155;
+    const knobR = 0.102;
+    const pct =
+      comp.customValue !== undefined && Number.isFinite(comp.customValue)
+        ? Math.max(0, Math.min(100, comp.customValue))
+        : 50;
+    potKnobGroup = new THREE.Group();
+    potKnobGroup.position.set(bcX, bodyBaseY + baseH + collarH, bcZ);
+    potKnobGroup.rotation.y = (0.5 - pct / 100) * Math.PI * 1.5;
+
+    const knobGeo = getCachedGeo(assets, `pot-knob:${knobR}:${knobH}`, () => {
+      const pts = [
+        new THREE.Vector2(knobR, 0),
+        new THREE.Vector2(knobR, knobH * 0.82),
+        new THREE.Vector2(knobR * 0.86, knobH),
+        new THREE.Vector2(0.001, knobH)
+      ];
+      return new THREE.LatheGeometry(pts, 20);
+    });
+    const knobShaft = new THREE.Mesh(
+      knobGeo,
+      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.34, metalness: 0.22 })
+    );
+    knobShaft.castShadow = true;
+    Object.assign(knobShaft.userData, { hitKind: 'comp', compUid: comp.uid });
+    hitCollectors.compHitMeshes.push(knobShaft);
+    bodyMeshes.push(knobShaft);
+    obstacleMeshes.push(knobShaft);
+    originalColors.set(knobShaft.material as THREE.Material, 0xe2e8f0);
+    potKnobGroup.add(knobShaft);
+
+    // Flush amber pointer bar kept cleanly inside knobR so AABB stays exact at every rotation angle!
+    const ptr = new THREE.Mesh(
+      new THREE.BoxGeometry(0.036, 0.024, knobR * 0.92),
+      new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.3 })
+    );
+    ptr.position.set(0, knobH + 0.006, -knobR * 0.36);
+    ptr.castShadow = true;
+    Object.assign(ptr.userData, { hitKind: 'comp', compUid: comp.uid });
+    hitCollectors.compHitMeshes.push(ptr);
+    bodyMeshes.push(ptr);
+    obstacleMeshes.push(ptr);
+    originalColors.set(ptr.material as THREE.Material, 0xf59e0b);
+    potKnobGroup.add(ptr);
+    group.add(potKnobGroup);
+  } else if (spec.kind === 'diode') {
+    // Seamless single-shell DO-41 1N4007 silicon diode via LatheGeometry + procedural silver-band texture!
+    const pinTopY = spec.pins[0]?.pinY ?? 0.18;
+    const rBody = 0.082;
+    const bodyLen = 0.48;
+    const axisY = isPluggedOnBoard ? pinTopY : rBody * 1.12;
+
+    const bodyGeo = getCachedGeo(assets, `diode-lathe:${rBody}:${bodyLen}`, () =>
+      buildDiodeLatheGeo(rBody, bodyLen)
+    );
+    const diodeTex = getCachedTex(assets, 'diode-1n4007-tex', createDiodeTexture);
+    const body = new THREE.Mesh(
+      bodyGeo,
+      new THREE.MeshStandardMaterial({ color: 0xffffff, map: diodeTex, roughness: 0.4, metalness: 0.12 })
+    );
+    body.rotation.z = -Math.PI / 2;
+    body.position.set(0, axisY, 0);
+    trackBody(body);
+
+    // Seamless exterior horizontal leads (r=0.028 exact match to pinElbowGeo & pinUnitCylGeo!)
+    const wireMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.9, roughness: 0.2 });
+    const halfBody = bodyLen * 0.47;
+    const pinHalfSpan = Math.abs(spec.pins[1].gx - spec.pins[0].gx) * PITCH * 0.5;
+    const stubLen = Math.max(0.05, pinHalfSpan - halfBody + 0.015);
+    const leadsGeo = getCachedGeo(assets, `axial-leads-28:${pinHalfSpan.toFixed(3)}:${halfBody.toFixed(3)}`, () => {
+      const parts: THREE.BufferGeometry[] = [];
+      for (const sx of [-1, 1]) {
+        const g = new THREE.CylinderGeometry(0.028, 0.028, stubLen, 10);
+        g.rotateZ(Math.PI / 2);
+        g.translate(sx * (pinHalfSpan - stubLen * 0.5), 0, 0);
+        parts.push(g);
+      }
+      const merged = mergeGeometries(parts, false)!;
+      parts.forEach((g) => g.dispose());
+      return merged;
+    });
+    const leadMesh = new THREE.Mesh(leadsGeo, wireMat);
+    leadMesh.position.set(0, axisY, 0);
+    group.add(leadMesh);
+
+    for (const p of spec.pins) {
+      const elbow = new THREE.Mesh(assets.pinElbowGeo, wireMat);
+      elbow.position.set(p.gx * PITCH, axisY, p.gz * PITCH);
+      group.add(elbow);
+    }
+  } else if (spec.kind === 'buzzer') {
+    // Refined cylindrical 5V active buzzer: r=0.335 cleanly encloses BOTH pins (±0.28, outer ±0.308!),
+    // single-shell LatheGeometry with true recessed acoustic cavity & sunken brass piezo disc!
+    const pinTopY = spec.pins[0]?.pinY ?? 0.16;
+    const r = 0.335;
+    const bodyBaseY = pinTopY - 0.005;
+    const drumH = spec.size.h - bodyBaseY;
+
+    const drumGeo = getCachedGeo(assets, `buzzer-lathe:${r.toFixed(3)}:${drumH.toFixed(3)}`, () =>
+      buildBuzzerLatheGeo(r, drumH)
+    );
+    const drum = new THREE.Mesh(
+      drumGeo,
+      new THREE.MeshStandardMaterial({ color: spec.bodyColor ?? 0x1e2634, roughness: 0.4, metalness: 0.14 })
+    );
+    drum.position.set(bcX, bodyBaseY, bcZ);
+    trackBody(drum);
+
+    // Sunken gleaming brass piezo resonator disc seated INSIDE the recessed acoustic well
+    const wellDepth = Math.min(0.055, drumH * 0.22);
+    const piezoDisc = new THREE.Mesh(
+      new THREE.CylinderGeometry(r * 0.31, r * 0.31, 0.012, 18),
+      new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.86, roughness: 0.22 })
+    );
+    piezoDisc.position.set(bcX, bodyBaseY + drumH - wellDepth + 0.008, bcZ);
+    trackBody(piezoDisc, false);
+
+    // Crisp white '+' polarity symbol on the left (-X = pos pin) top shoulder
+    const plusMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.3 });
+    const barH = new THREE.Mesh(new THREE.BoxGeometry(0.084, 0.012, 0.022), plusMat);
+    barH.position.set(bcX - r * 0.65, bodyBaseY + drumH + 0.005, bcZ);
+    group.add(barH);
+    const barV = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.012, 0.084), plusMat);
+    barV.position.set(bcX - r * 0.65, bodyBaseY + drumH + 0.005, bcZ);
+    group.add(barV);
   } else if (spec.kind === 'resistor') {
     const is1W = (spec.maxPower ?? 0.25) >= 1;
     const pinTopY = spec.pins[0]?.pinY ?? 0.18;
@@ -1024,7 +1979,7 @@ export function buildComponentNode(
     body.position.set(0, axisY, 0);
     trackBody(body);
 
-    // Exterior horizontal lead segments (exit cleanly from both ends without piercing inside the ceramic belly!)
+    // Exterior horizontal lead segments (r=0.028 exact match to pinElbowGeo & pinUnitCylGeo!)
     const wireMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.9, roughness: 0.2 });
     const halfBody = bodyLen * 0.46;
     const pinHalfSpan = Math.abs(spec.pins[1].gx - spec.pins[0].gx) * PITCH * 0.5;
@@ -1032,7 +1987,7 @@ export function buildComponentNode(
     const leadsGeo = getCachedGeo(assets, `res-leads:${pinHalfSpan.toFixed(3)}:${halfBody.toFixed(3)}`, () => {
       const parts: THREE.BufferGeometry[] = [];
       for (const sx of [-1, 1]) {
-        const g = new THREE.CylinderGeometry(0.026, 0.026, stubLen, 10);
+        const g = new THREE.CylinderGeometry(0.028, 0.028, stubLen, 10);
         g.rotateZ(Math.PI / 2);
         g.translate(sx * (pinHalfSpan - stubLen * 0.5), 0, 0);
         parts.push(g);
@@ -1053,43 +2008,54 @@ export function buildComponentNode(
   } else if (spec.kind === 'capacitor') {
     const pinTopY = spec.pins[0]?.pinY ?? 0.20;
     if (spec.polarized) {
-      // Single-cylinder radial electrolytic can with cached sleeve texture (built-in white negative stripe at +Z!)
-      // 3 meshes -> 1 mesh, eliminating internal white-box & bottom-bung translucency artifacts!
+      // Refined radial electrolytic can: single-shell LatheGeometry with rolled neck crimp groove + stamped K-vent aluminum top!
       const r = spec.size.w * 0.5;
       const canH = spec.size.h - pinTopY;
       const capTex = getCachedTex(assets, `ecap-tex:${spec.shortName}`, () =>
         createElectrolyticCapTexture(spec.shortName)
       );
-      const canGeo = getCachedGeo(assets, `ecap-geo:${r.toFixed(3)}:${canH.toFixed(3)}`, () =>
-        new THREE.CylinderGeometry(r, r, canH, 24)
+      const topTex = getCachedTex(assets, 'ecap-top-vent', createElecCapTopTexture);
+      const canGeo = getCachedGeo(assets, `ecap-lathe:${r.toFixed(3)}:${canH.toFixed(3)}`, () =>
+        buildElectrolyticCanLatheGeo(r, canH)
       );
-      const body = new THREE.Mesh(canGeo, [
-        new THREE.MeshStandardMaterial({ color: 0xffffff, map: capTex, roughness: 0.35 }),
-        new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.2, metalness: 0.92 }),
-        new THREE.MeshStandardMaterial({ color: 0x27303e, roughness: 0.78 })
-      ]);
-      body.position.set(bcX, pinTopY + canH * 0.5, bcZ);
+      const body = new THREE.Mesh(
+        canGeo,
+        new THREE.MeshStandardMaterial({ color: 0xffffff, map: capTex, roughness: 0.32, metalness: 0.12 })
+      );
+      body.position.set(bcX, pinTopY, bcZ);
       trackBody(body);
+
+      const topCap = new THREE.Mesh(
+        getCachedGeo(assets, `ecap-top:${r.toFixed(3)}`, () => {
+          const g = new THREE.CircleGeometry(r * 0.87, 24);
+          g.rotateX(-Math.PI / 2);
+          return g;
+        }),
+        new THREE.MeshStandardMaterial({ map: topTex, roughness: 0.22, metalness: 0.86 })
+      );
+      topCap.position.set(bcX, pinTopY + canH + 0.002, bcZ);
+      trackBody(topCap, false);
     } else {
-      // True-scale 104 ceramic disc (Ø4.8mm × 2.4mm) centered at x=+0.14 with dipped orange leg boots!
+      // Seamless single-shell organic dipped-epoxy 104 ceramic disc (coin body + teardrop sleeves + baked '104' UV!)
       const r = spec.size.w * 0.5;
       const thick = spec.size.d;
-      const discTex = createTextCanvas(['104'], '#f59e0b', '#1e293b', '#1e293b', 128, 128, assets);
-      const discMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.35 });
-      const faceMat = new THREE.MeshStandardMaterial({ map: discTex, roughness: 0.35 });
-      const disc = new THREE.Mesh(new THREE.CylinderGeometry(r, r, thick, 20), [discMat, faceMat, faceMat]);
-      disc.rotation.x = Math.PI / 2;
-      disc.position.set(bcX, pinTopY + r + 0.05, bcZ);
+      const pinHalfSpan = Math.abs(spec.pins[1].gx - spec.pins[0].gx) * PITCH * 0.5;
+      const discY = 0.36;
+      const discGeo = getCachedGeo(
+        assets,
+        `cer104-uni:${r.toFixed(3)}:${thick.toFixed(3)}:${pinHalfSpan.toFixed(3)}`,
+        () => buildCeramic104Geo(r, thick, pinHalfSpan)
+      );
+      const discTex = getCachedTex(assets, 'cer104-tex', createCeramic104Texture);
+      const discMat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: discTex,
+        roughness: 0.24,
+        metalness: 0.05
+      });
+      const disc = new THREE.Mesh(discGeo, discMat);
+      disc.position.set(bcX, discY, bcZ);
       trackBody(disc);
-
-      // Dipped ceramic epoxy "pants" seamlessly linking the orange disc down onto both vertical legs!
-      for (const p of spec.pins) {
-        const px = p.gx * PITCH;
-        const pz = p.gz * PITCH;
-        const boot = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.036, 0.12, 10), discMat);
-        boot.position.set(px, pinTopY + 0.04, pz);
-        trackBody(boot, false);
-      }
     }
   } else if (spec.kind === 'led') {
     // Seamless single-shell 5mm LED epoxy body via LatheGeometry (3 overlapping translucent meshes -> 1!)
@@ -1108,7 +2074,7 @@ export function buildComponentNode(
       color: ledOffHex,
       emissive: ledBaseHex,
       emissiveIntensity: 0,
-      roughness: 0.24,
+      roughness: 0.22,
       transparent: true,
       opacity: 0.84
     });
@@ -1122,16 +2088,19 @@ export function buildComponentNode(
     domeMesh.position.set(bcX, pinTopY, bcZ);
     trackBody(domeMesh);
 
-    // Internal metallic anode/cathode lead-frame posts visible inside the translucent LED epoxy!
-    const innerLeadMat = new THREE.MeshStandardMaterial({ color: 0xb8c4d4, metalness: 0.88, roughness: 0.25 });
-    const innerLeadGeo = getCachedGeo(assets, `led-leads:${cylH.toFixed(3)}`, () => {
-      const a = new THREE.BoxGeometry(0.045, cylH * 0.72, 0.03);
+    // Internal metallic anode post + authentic flared cathode reflector anvil cup visible inside translucent epoxy!
+    const innerLeadMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.9, roughness: 0.2 });
+    const innerLeadGeo = getCachedGeo(assets, `led-leads2:${cylH.toFixed(3)}`, () => {
+      const a = new THREE.BoxGeometry(0.04, cylH * 0.68, 0.028);
       a.translate(0, pinTopY + flangeH + cylH * 0.34, 0);
-      const c = new THREE.BoxGeometry(0.085, cylH * 0.72, 0.035);
-      c.translate(PITCH, pinTopY + flangeH + cylH * 0.34, 0);
-      const merged = mergeGeometries([a, c], false)!;
+      const c = new THREE.BoxGeometry(0.06, cylH * 0.62, 0.032);
+      c.translate(PITCH, pinTopY + flangeH + cylH * 0.31, 0);
+      const cup = new THREE.CylinderGeometry(0.065, 0.035, 0.06, 12);
+      cup.translate(PITCH * 0.72, pinTopY + flangeH + cylH * 0.68, 0);
+      const merged = mergeGeometries([a, c, cup], false)!;
       a.dispose();
       c.dispose();
+      cup.dispose();
       return merged;
     });
     group.add(new THREE.Mesh(innerLeadGeo, innerLeadMat));
@@ -1156,45 +2125,74 @@ export function buildComponentNode(
     const cy = spec.size.h * 0.5;
     const canCenterX = 0.06;
     const steelMat = new THREE.MeshStandardMaterial({
-      color: is280 ? 0x94a3b8 : 0xb8c4d4,
-      roughness: 0.26,
-      metalness: 0.86
+      color: is280 ? 0x9fb0c4 : 0xc0ccd9,
+      roughness: 0.24,
+      metalness: 0.88
     });
     const endbellMat = new THREE.MeshStandardMaterial({
-      color: is280 ? 0x253042 : 0x334155,
-      roughness: 0.6
+      color: is280 ? 0x202b3d : 0x334155,
+      roughness: 0.52,
+      metalness: 0.1
     });
 
     if (is280) {
       const r = spec.size.h * 0.5;
-      const can = new THREE.Mesh(new THREE.CylinderGeometry(r, r, canLen, 26), steelMat);
-      can.rotation.z = Math.PI / 2;
+      const canGeo = getCachedGeo(assets, `m280-can:${r.toFixed(3)}:${canLen.toFixed(3)}`, () =>
+        buildMotorCanLatheGeo(r, canLen)
+      );
+      const can = new THREE.Mesh(canGeo, steelMat);
       can.position.set(canCenterX, cy, 0);
       trackBody(can);
 
-      const endbell = new THREE.Mesh(new THREE.CylinderGeometry(r - 0.015, r - 0.015, endbellLen, 24), endbellMat);
-      endbell.rotation.z = Math.PI / 2;
-      endbell.position.set(canCenterX - canLen * 0.5 - endbellLen * 0.5, cy, 0);
+      const ebGeo = getCachedGeo(assets, `m280-eb:${r.toFixed(3)}:${endbellLen.toFixed(3)}`, () => {
+        const g = new THREE.CylinderGeometry(r - 0.02, r - 0.035, endbellLen, 26);
+        g.rotateZ(Math.PI / 2);
+        return g;
+      });
+      const endbell = new THREE.Mesh(ebGeo, endbellMat);
+      endbell.position.set(canCenterX - canLen * 0.5 - endbellLen * 0.5 + 0.01, cy, 0);
       trackBody(endbell);
     } else {
-      // Iconic 130 flat-sided oval motor can
+      // Iconic 130 flat-sided oval motor can with chamfered stamped shoulders & front bearing boss!
       const rZ = spec.size.d * 0.5;
       const rY = spec.size.h * 0.5;
-      const can = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, canLen, 24), steelMat);
-      can.rotation.z = Math.PI / 2;
-      can.scale.set(rY, 1, rZ);
+      const canGeo = getCachedGeo(assets, `m130-can:${canLen.toFixed(3)}`, () =>
+        buildMotorCanLatheGeo(1, canLen)
+      );
+      const can = new THREE.Mesh(canGeo, steelMat);
+      can.scale.set(1, rY, rZ);
       can.position.set(canCenterX, cy, 0);
       trackBody(can);
 
-      const endbell = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, endbellLen, 24), endbellMat);
-      endbell.rotation.z = Math.PI / 2;
-      endbell.scale.set(rY - 0.015, 1, rZ - 0.015);
-      endbell.position.set(canCenterX - canLen * 0.5 - endbellLen * 0.5, cy, 0);
+      const ebGeo = getCachedGeo(assets, `m130-eb:${endbellLen.toFixed(3)}`, () => {
+        const g = new THREE.CylinderGeometry(0.96, 0.94, endbellLen, 24);
+        g.rotateZ(Math.PI / 2);
+        return g;
+      });
+      const endbell = new THREE.Mesh(ebGeo, endbellMat);
+      endbell.scale.set(1, rY, rZ);
+      endbell.position.set(canCenterX - canLen * 0.5 - endbellLen * 0.5 + 0.01, cy, 0);
       trackBody(endbell);
     }
 
-    // Solid rear brass L-shaped solder lugs emerging DIRECTLY out of the rear plastic endbell into the pins!
+    // Subtle dark stamped cooling vent slots on both flanks of the motor can
+    const ventMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.85 });
+    const ventZ = spec.size.d * 0.5 + 0.002;
+    for (const sz of [-1, 1]) {
+      const vent = new THREE.Mesh(new THREE.BoxGeometry(canLen * 0.28, spec.size.h * 0.14, 0.012), ventMat);
+      vent.position.set(canCenterX + canLen * 0.18, cy, sz * ventZ);
+      trackBody(vent, false);
+    }
+
+    // Embossed red '+' polarity dot on the rear endbell beside M+ terminal
     const endbellBackX = canCenterX - canLen * 0.5 - endbellLen;
+    const plusDot = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.055, 0.055, 0.018, 12),
+      new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.35 })
+    );
+    plusDot.rotation.z = Math.PI / 2;
+    plusDot.position.set(endbellBackX - 0.004, cy + spec.size.h * 0.16, -PITCH);
+    group.add(plusDot);
     const brassMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.85, roughness: 0.25 });
     for (const p of spec.pins) {
       const px = p.gx * PITCH;
@@ -1221,6 +2219,7 @@ export function buildComponentNode(
       new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.92, roughness: 0.2 })
     );
     shaft.rotation.z = Math.PI / 2;
+    obstacleMeshes.push(shaft);
     motorShaft.add(shaft);
 
     // Authentic 10-tooth brass drive pinion pressed onto motor shaft (meshes directly with gear-spur!)
@@ -1234,6 +2233,7 @@ export function buildComponentNode(
     );
     pinion.position.set(shaftLen * 0.22, 0, 0);
     pinion.castShadow = true;
+    obstacleMeshes.push(pinion);
     motorShaft.add(pinion);
 
     // Subtle dark rotation index dot on the pinion face so solo motor spinning stays unmistakably visible
@@ -1368,22 +2368,20 @@ export function buildComponentNode(
     });
     group.add(new THREE.Mesh(screwsGeo, screwMat));
   } else if (spec.kind === 'wheel') {
-    // True-scale Ø65mm × 26mm Rubber Drive Tire + Yellow 5-Spoke Rim
-    // Merged spokes (5->1) and merged treads (14->1) with cached geometries: 22 -> 5 Draw Calls per wheel!
+    // Refined Ø65mm × 26mm Rubber Drive Tire: curved rounded-shoulder LatheGeometry tire, recessed dish 5-spoke rim & hex hub nut!
     const rOuter = spec.size.h * 0.5;
+    const rRim = rOuter * 0.64;
     const tireW = spec.size.w;
     rotorGroup = new THREE.Group();
     rotorGroup.position.set(0, rOuter, 0);
     rotorAxis = 'x';
 
-    const tireGeo = getCachedGeo(assets, `wheel-tire:${rOuter.toFixed(3)}:${tireW.toFixed(3)}`, () => {
-      const g = new THREE.CylinderGeometry(rOuter, rOuter, tireW, 32);
-      g.rotateZ(Math.PI / 2);
-      return g;
-    });
+    const tireGeo = getCachedGeo(assets, `wheel-tire2:${rOuter.toFixed(3)}:${rRim.toFixed(3)}:${tireW.toFixed(3)}`, () =>
+      buildTireLatheGeo(rOuter, rRim, tireW)
+    );
     const tire = new THREE.Mesh(
       tireGeo,
-      new THREE.MeshStandardMaterial({ color: 0x28313e, roughness: 0.76 })
+      new THREE.MeshStandardMaterial({ color: 0x262f3d, roughness: 0.78 })
     );
     tire.castShadow = true;
     tire.receiveShadow = true;
@@ -1391,28 +2389,34 @@ export function buildComponentNode(
     hitCollectors.compHitMeshes.push(tire);
     bodyMeshes.push(tire);
     obstacleMeshes.push(tire);
-    originalColors.set(tire.material as THREE.Material, 0x28313e);
+    originalColors.set(tire.material as THREE.Material, 0x262f3d);
     rotorGroup.add(tire);
 
-    const rRim = rOuter * 0.64;
-    const rimGeo = getCachedGeo(assets, `wheel-rim:${rRim.toFixed(3)}:${tireW.toFixed(3)}`, () => {
-      const g = new THREE.CylinderGeometry(rRim, rRim, tireW + 0.06, 24);
+    const rimGeo = getCachedGeo(assets, `wheel-rim2:${rRim.toFixed(3)}:${tireW.toFixed(3)}`, () => {
+      const g = new THREE.CylinderGeometry(rRim, rRim, tireW * 0.76, 26);
       g.rotateZ(Math.PI / 2);
       return g;
     });
     const rim = new THREE.Mesh(
       rimGeo,
-      new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.35, metalness: 0.15 })
+      new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.3, metalness: 0.16 })
     );
     bodyMeshes.push(rim);
     originalColors.set(rim.material as THREE.Material, 0xfacc15);
     rotorGroup.add(rim);
 
-    const spokesGeo = getCachedGeo(assets, `wheel-spokes:${rRim.toFixed(3)}:${tireW.toFixed(3)}`, () => {
+    // Outer recessed yellow lip ring + 5 sculpted spokes
+    const spokesGeo = getCachedGeo(assets, `wheel-spokes2:${rRim.toFixed(3)}:${tireW.toFixed(3)}`, () => {
       const parts: THREE.BufferGeometry[] = [];
+      for (const sx of [-1, 1]) {
+        const lip = new THREE.TorusGeometry(rRim * 0.94, 0.042, 8, 24);
+        lip.rotateY(Math.PI / 2);
+        lip.translate(sx * (tireW * 0.42), 0, 0);
+        parts.push(lip);
+      }
       for (let k = 0; k < 5; k++) {
         const ang = (k / 5) * Math.PI * 2;
-        const g = new THREE.BoxGeometry(tireW + 0.1, rRim * 0.72, rRim * 0.18);
+        const g = new THREE.BoxGeometry(tireW * 0.88, rRim * 0.72, rRim * 0.16);
         g.rotateX(ang);
         g.translate(0, Math.cos(ang) * rRim * 0.44, Math.sin(ang) * rRim * 0.44);
         parts.push(g);
@@ -1421,29 +2425,30 @@ export function buildComponentNode(
       parts.forEach((g) => g.dispose());
       return merged;
     });
-    rotorGroup.add(new THREE.Mesh(spokesGeo, new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.5 })));
+    rotorGroup.add(new THREE.Mesh(spokesGeo, new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45 })));
 
-    const treadsGeo = getCachedGeo(assets, `wheel-treads:${rOuter.toFixed(3)}:${tireW.toFixed(3)}`, () => {
+    const treadsGeo = getCachedGeo(assets, `wheel-treads2:${rOuter.toFixed(3)}:${tireW.toFixed(3)}`, () => {
       const parts: THREE.BufferGeometry[] = [];
-      for (let k = 0; k < 14; k++) {
-        const ang = (k / 14) * Math.PI * 2;
-        const g = new THREE.BoxGeometry(tireW * 0.94, 0.055, 0.11);
+      for (let k = 0; k < 16; k++) {
+        const ang = (k / 16) * Math.PI * 2;
+        const g = new THREE.BoxGeometry(tireW * 0.84, 0.048, 0.095);
         g.rotateX(ang);
-        g.translate(0, Math.cos(ang) * (rOuter + 0.015), Math.sin(ang) * (rOuter + 0.015));
+        g.translate(0, Math.cos(ang) * (rOuter + 0.01), Math.sin(ang) * (rOuter + 0.01));
         parts.push(g);
       }
       const merged = mergeGeometries(parts, false)!;
       parts.forEach((g) => g.dispose());
       return merged;
     });
-    rotorGroup.add(new THREE.Mesh(treadsGeo, new THREE.MeshStandardMaterial({ color: 0x27272a, roughness: 0.92 })));
+    rotorGroup.add(new THREE.Mesh(treadsGeo, new THREE.MeshStandardMaterial({ color: 0x1f252f, roughness: 0.9 })));
 
-    const hubGeo = getCachedGeo(assets, `wheel-hub:${rOuter.toFixed(3)}:${tireW.toFixed(3)}`, () => {
-      const g = new THREE.CylinderGeometry(rOuter * 0.15, rOuter * 0.15, tireW + 0.08, 14);
+    // Gleaming brushed-steel hexagonal axle hub locknut
+    const hubGeo = getCachedGeo(assets, `wheel-hub2:${rOuter.toFixed(3)}:${tireW.toFixed(3)}`, () => {
+      const g = new THREE.CylinderGeometry(rOuter * 0.17, rOuter * 0.17, tireW * 0.94, 6);
       g.rotateZ(Math.PI / 2);
       return g;
     });
-    rotorGroup.add(new THREE.Mesh(hubGeo, new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.9, roughness: 0.2 })));
+    rotorGroup.add(new THREE.Mesh(hubGeo, new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.92, roughness: 0.18 })));
     group.add(rotorGroup);
   } else if (spec.kind === 'axle') {
     const rodLen = spec.size.d;
@@ -1526,26 +2531,58 @@ export function buildComponentNode(
     rotorGroup.add(spokeMark);
     group.add(rotorGroup);
   } else if (spec.kind === 'caster') {
-    // True-scale 22×22×18mm chrome ball caster wheel
+    // Refined 22×22×18mm chrome ball caster: rounded steel plate w/ 4 mounting rivets, beveled shroud & mirror chrome ball!
     const { w, h, d } = spec.size;
-    const plate = new THREE.Mesh(
-      new THREE.BoxGeometry(w, h * 0.14, d),
-      new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.85, roughness: 0.25 })
+    const plateH = h * 0.14;
+    const plateGeo = getCachedGeo(assets, `caster-plate:${w}:${plateH.toFixed(3)}:${d}`, () =>
+      buildRoundedBoxGeo(w - 0.024, plateH - 0.016, d - 0.024, 0.08)
     );
-    plate.position.set(0, h - h * 0.07, 0);
+    const plate = new THREE.Mesh(
+      plateGeo,
+      new THREE.MeshStandardMaterial({ color: 0xb0becf, metalness: 0.88, roughness: 0.22 })
+    );
+    plate.position.set(0, h - plateH, 0);
     trackBody(plate);
 
+    // 4 corner screw rivets merged into 1 draw call
+    const rivetsGeo = getCachedGeo(assets, `caster-rivets:${w}:${d}`, () => {
+      const parts: THREE.BufferGeometry[] = [];
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          const g = new THREE.CylinderGeometry(0.055, 0.055, 0.026, 12);
+          g.translate(sx * w * 0.34, 0, sz * d * 0.34);
+          parts.push(g);
+        }
+      }
+      const merged = mergeGeometries(parts, false)!;
+      parts.forEach((g) => g.dispose());
+      return merged;
+    });
+    const rivets = new THREE.Mesh(rivetsGeo, new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.8, roughness: 0.3 }));
+    rivets.position.set(0, h - plateH - 0.008, 0);
+    trackBody(rivets, false);
+
+    // Beveled protective steel ball cup shroud
+    const cupGeo = getCachedGeo(assets, `caster-cup:${w}:${h}`, () => {
+      const pts = [
+        new THREE.Vector2(w * 0.36, 0),
+        new THREE.Vector2(w * 0.42, h * 0.14),
+        new THREE.Vector2(w * 0.38, h * 0.44),
+        new THREE.Vector2(w * 0.31, h * 0.48)
+      ];
+      return new THREE.LatheGeometry(pts, 24);
+    });
     const cup = new THREE.Mesh(
-      new THREE.CylinderGeometry(w * 0.34, w * 0.42, h * 0.48, 20),
-      new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.75, roughness: 0.35 })
+      cupGeo,
+      new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.82, roughness: 0.28 })
     );
-    cup.position.set(0, h * 0.58, 0);
+    cup.position.set(0, h * 0.38, 0);
     trackBody(cup);
 
     const ballR = h * 0.34;
     const ball = new THREE.Mesh(
-      new THREE.SphereGeometry(ballR, 20, 16),
-      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.96, roughness: 0.12 })
+      new THREE.SphereGeometry(ballR, 24, 18),
+      new THREE.MeshStandardMaterial({ color: 0xf1f5f9, metalness: 0.96, roughness: 0.1 })
     );
     ball.position.set(0, ballR, 0);
     trackBody(ball, false);
@@ -1609,14 +2646,42 @@ export function buildComponentNode(
     group.add(ledGlowSprite);
   }
 
-  const isFlatAxialResistor = spec.kind === 'resistor' && !isPluggedOnBoard;
-  const flatResistorAxisY = ((spec.maxPower ?? 0.25) >= 1 ? 0.12 : 0.092) * 1.12;
+  // Add acoustic sound-wave ripple rings AFTER bodyMeshes traversal so they stay vivid even in X-Ray
+  if (spec.kind === 'buzzer') {
+    const pinTopY = spec.pins[0]?.pinY ?? 0.16;
+    buzzerWaveBaseY = pinTopY + (spec.size.h - pinTopY) + 0.05;
+    buzzerWaveRings = [];
+    const ringGeo = getCachedGeo(assets, 'buzzer-wave-ring', () => {
+      const g = new THREE.TorusGeometry(0.18, 0.015, 8, 28);
+      g.rotateX(Math.PI / 2);
+      return g;
+    });
+    for (let i = 0; i < 2; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        toneMapped: false
+      });
+      const ring = new THREE.Mesh(ringGeo, mat);
+      ring.position.set(bcX, buzzerWaveBaseY, bcZ);
+      ring.visible = false;
+      ring.renderOrder = 19;
+      group.add(ring);
+      buzzerWaveRings.push(ring);
+    }
+  }
+
+  const isFlatAxialPart = (spec.kind === 'resistor' || spec.kind === 'diode') && !isPluggedOnBoard;
+  const flatAxialAxisY =
+    (spec.kind === 'diode' ? 0.082 : (spec.maxPower ?? 0.25) >= 1 ? 0.12 : 0.092) * 1.12;
 
   group.updateMatrixWorld(true);
   for (const p of spec.pins) {
     const px = p.gx * PITCH;
     const pz = p.gz * PITCH;
-    const pinTopY = isFlatAxialResistor ? flatResistorAxisY : (p.pinY ?? 0.22);
+    const pinTopY = isFlatAxialPart ? flatAxialAxisY : (p.pinY ?? 0.22);
     const pinBotY = pinBottomMap.get(p.id) ?? 0;
     const pinLen = Math.max(0.12, pinTopY - pinBotY);
 
@@ -1625,8 +2690,8 @@ export function buildComponentNode(
       assets.pinUnitCylGeo,
       new THREE.MeshStandardMaterial({ color: basePinColor, roughness: 0.28, metalness: 0.72 })
     );
-    if (isFlatAxialResistor) {
-      // Straight axial resistor lying flat off-breadboard: no downward vertical stub leg!
+    if (isFlatAxialPart) {
+      // Straight axial resistor/diode lying flat off-breadboard: no downward vertical stub leg!
       pinMesh.visible = false;
     } else {
       pinMesh.scale.set(1, pinLen, 1);
@@ -1650,11 +2715,11 @@ export function buildComponentNode(
     padFrame.renderOrder = 18;
     group.add(padFrame);
 
-    // Hitbox centered squarely on the actual vertical pin post (or straight axial lead tip for flat resistors)
+    // Hitbox centered squarely on the actual vertical pin post (or straight axial lead tip for flat axial parts)
     // visible = false eliminates invisible hitbox WebGL draw calls while Three.js Raycaster still intersects it!
     const hit = new THREE.Mesh(assets.pinHitGeo, assets.pinHitMat);
     hit.visible = false;
-    hit.position.set(px, isFlatAxialResistor ? pinTopY : Math.max(0.12, pinTopY - 0.08), pz);
+    hit.position.set(px, isFlatAxialPart ? pinTopY : Math.max(0.12, pinTopY - 0.08), pz);
     hit.userData = { hitKind: 'pin', compUid: comp.uid, pinId: p.id };
     group.add(hit);
     hitCollectors.pinHitMeshes.push(hit);
@@ -1679,6 +2744,11 @@ export function buildComponentNode(
     ledOffHex,
     ledLight,
     switchActuator,
+    buttonPlunger,
+    buttonPlungerBaseY,
+    potKnobGroup,
+    buzzerWaveRings,
+    buzzerWaveBaseY,
     motorShaft,
     rotorGroup,
     rotorAxis,

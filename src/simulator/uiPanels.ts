@@ -1,15 +1,164 @@
 import { CATEGORY_META, DOMAIN_META, getCatalogItem, LAYER_HEIGHT, PART_CATALOG, WIRE_PALETTE_ITEMS } from './catalog';
 import { InspectTraceResult } from './circuitTrace';
 import { getGearTeeth, MAX_GEAR_TEETH, MIN_GEAR_TEETH } from './drivetrain';
+import { escapeHtml } from './projectStorage';
 import {
   SimComponentInstance,
   SimFrameResult,
+  SimPartCatalogItem,
   SimWireInstance,
   WireEndpoint,
   WirePaletteItem
 } from './types';
 
 const collapsedCategoryKeys = new Set<string>();
+const boundPaletteScrollContainers = new WeakSet<HTMLElement>();
+let paletteTooltipEl: HTMLDivElement | null = null;
+let paletteTooltipSuppressed = false;
+
+function getPaletteTooltipEl(): HTMLDivElement {
+  if (!paletteTooltipEl) {
+    paletteTooltipEl = document.createElement('div');
+    paletteTooltipEl.className = 'pal-hover-tip hidden';
+    paletteTooltipEl.setAttribute('role', 'tooltip');
+    document.body.appendChild(paletteTooltipEl);
+  }
+  return paletteTooltipEl;
+}
+
+function positionPaletteTooltip(clientX: number, clientY: number) {
+  const tip = paletteTooltipEl;
+  if (!tip || tip.classList.contains('hidden')) return;
+  const pad = 12;
+  const offsetX = 16;
+  const offsetY = 14;
+  const rect = tip.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+
+  let left = clientX + offsetX;
+  let top = clientY + offsetY;
+  if (left + rect.width + pad > vw) {
+    left = Math.max(pad, clientX - rect.width - offsetX);
+  }
+  if (top + rect.height + pad > vh) {
+    top = Math.max(pad, clientY - rect.height - offsetY);
+  }
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+}
+
+function showPaletteTooltip(html: string, clientX: number, clientY: number) {
+  if (paletteTooltipSuppressed) return;
+  const tip = getPaletteTooltipEl();
+  tip.innerHTML = html;
+  tip.classList.remove('hidden');
+  positionPaletteTooltip(clientX, clientY);
+}
+
+export function setPaletteTooltipSuppressed(suppressed: boolean) {
+  paletteTooltipSuppressed = suppressed;
+  if (suppressed) hidePaletteTooltip();
+}
+
+export function hidePaletteTooltip() {
+  if (paletteTooltipEl) {
+    paletteTooltipEl.classList.add('hidden');
+  }
+}
+
+function buildPartSpecPills(item: SimPartCatalogItem): { text: string; warn?: boolean }[] {
+  const pills: { text: string; warn?: boolean }[] = [];
+  if (item.voltage !== undefined) {
+    pills.push({ text: item.kind === 'regulator' ? `输出 ${item.voltage}V` : `${item.voltage}V` });
+  }
+  if (item.forwardVoltage !== undefined) {
+    pills.push({ text: `Vf ${item.forwardVoltage}V` });
+  }
+  if (item.resistance !== undefined) {
+    const r = item.resistance;
+    pills.push({ text: r >= 1000 ? `${r / 1000}kΩ` : `${r}Ω` });
+  }
+  if (item.internalResistance !== undefined) {
+    pills.push({ text: `内阻 ${item.internalResistance}Ω` });
+  }
+  if (item.capacitance !== undefined) {
+    const uF = item.capacitance * 1e6;
+    pills.push({ text: uF >= 1 ? `${Math.round(uF)}µF` : `${uF}µF` });
+  }
+  if (item.maxCurrent !== undefined) {
+    const cur = item.maxCurrent >= 1 ? `${item.maxCurrent}A` : `${Math.round(item.maxCurrent * 1000)}mA`;
+    pills.push({ text: `耐流 ${cur}` });
+  }
+  if (item.maxPower !== undefined) {
+    pills.push({ text: `耐功 ${item.maxPower}W` });
+  }
+  if (item.maxVoltage !== undefined) {
+    pills.push({ text: `耐压 ${item.maxVoltage}V` });
+  }
+  if (item.polarized === true) {
+    pills.push({ text: '⚠ 有极性', warn: true });
+  } else if (item.polarized === false) {
+    pills.push({ text: '无极性' });
+  }
+  if (pills.length === 0 && item.specBadge) {
+    pills.push({ text: item.specBadge });
+  }
+  return pills;
+}
+
+function renderPartTooltipHtml(item: SimPartCatalogItem, catLabel: string, catIcon: string): string {
+  const pills = buildPartSpecPills(item);
+  const pillsHtml = pills
+    .map(
+      (p) => `<span class="pal-tip-pill${p.warn ? ' is-warn' : ''}">${escapeHtml(p.text)}</span>`
+    )
+    .join('');
+  const pinsHtml =
+    item.pins.length > 0
+      ? `<div class="pal-tip-pins">
+          <span class="pal-tip-pins-label">引脚 (${item.pins.length})</span>
+          <div class="pal-tip-pins-list">
+            ${item.pins
+              .map((p) => {
+                const polCls = p.polarity === '+' ? ' is-pos' : p.polarity === '-' ? ' is-neg' : '';
+                return `<span class="pal-tip-pin${polCls}">${escapeHtml(p.name)}</span>`;
+              })
+              .join('')}
+          </div>
+        </div>`
+      : '';
+
+  return `
+    <div class="pal-tip-head">
+      <div class="pal-tip-title">${escapeHtml(item.name)}</div>
+      <span class="pal-tip-cat">${escapeHtml(catIcon)} ${escapeHtml(catLabel)}</span>
+    </div>
+    <div class="pal-tip-specs">${pillsHtml}</div>
+    <div class="pal-tip-desc">${escapeHtml(item.description)}</div>
+    ${pinsHtml}
+    <div class="pal-tip-foot">拖拽到工作台精准摆放 · 单击快捷放置</div>
+  `;
+}
+
+function renderWireTooltipHtml(w: WirePaletteItem): string {
+  return `
+    <div class="pal-tip-head">
+      <div class="pal-tip-title">
+        <span class="pal-wire-dot" style="background:${escapeHtml(w.css)}"></span>
+        ${escapeHtml(w.name)}
+      </div>
+      <span class="pal-tip-cat">🔌 杜邦导线</span>
+    </div>
+    <div class="pal-tip-specs">
+      <span class="pal-tip-pill">${escapeHtml(w.badge)}</span>
+      <span class="pal-tip-pill">28AWG</span>
+      <span class="pal-tip-pill">耐流 2.8A</span>
+    </div>
+    <div class="pal-tip-desc">用于连接面包板孔位或元件针脚，超过 2.8A 持续过流会真实发烫并熔断。</div>
+    <div class="pal-tip-foot">点击选用后依次点两点连续连线 · Esc / 右键退出</div>
+  `;
+}
 
 export function formatCurrent(amps: number): string {
   const abs = Math.abs(amps);
@@ -20,9 +169,7 @@ export function formatCurrent(amps: number): string {
 
 export interface PaletteCallbacks {
   onPickWire: (wire: WirePaletteItem) => void;
-  onDragStartPart: (modelId: string, e: DragEvent) => void;
-  onDragEndPart: () => void;
-  onQuickPlacePart: (modelId: string) => void;
+  onStartDragPart: (modelId: string, e: PointerEvent) => void;
 }
 
 export function renderPalettePanel(
@@ -32,13 +179,26 @@ export function renderPalettePanel(
   cb: PaletteCallbacks
 ) {
   const q = filterText.trim().toLowerCase();
+  hidePaletteTooltip();
+  if (!boundPaletteScrollContainers.has(paletteList)) {
+    boundPaletteScrollContainers.add(paletteList);
+    paletteList.addEventListener('scroll', hidePaletteTooltip, { passive: true });
+    paletteList.addEventListener('mouseleave', hidePaletteTooltip);
+  }
   paletteList.innerHTML = '';
+
+  const attachHoverTip = (el: HTMLElement, htmlBuilder: () => string) => {
+    el.addEventListener('mouseenter', (e) => showPaletteTooltip(htmlBuilder(), e.clientX, e.clientY));
+    el.addEventListener('mousemove', (e) => positionPaletteTooltip(e.clientX, e.clientY));
+    el.addEventListener('mouseleave', hidePaletteTooltip);
+  };
 
   const buildCollapsibleCategory = (
     key: string,
     icon: string,
     label: string,
     count: number,
+    useTwoCol: boolean,
     buildItems: (wrap: HTMLElement) => void
   ): HTMLElement => {
     const isCollapsed = !q && collapsedCategoryKeys.has(key);
@@ -56,10 +216,11 @@ export function renderPalettePanel(
       <span class="pal-cat-count">${count}</span>
     `;
     const wrap = document.createElement('div');
-    wrap.className = `pal-items${isCollapsed ? ' collapsed' : ''}`;
+    wrap.className = `pal-items${useTwoCol ? ' is-grid' : ''}${isCollapsed ? ' collapsed' : ''}`;
     buildItems(wrap);
 
     header.addEventListener('click', () => {
+      hidePaletteTooltip();
       const nextCollapsed = !collapsedCategoryKeys.has(key);
       if (nextCollapsed) collapsedCategoryKeys.add(key);
       else collapsedCategoryKeys.delete(key);
@@ -77,7 +238,7 @@ export function renderPalettePanel(
   for (const domain of DOMAIN_META) {
     const domainSections: HTMLElement[] = [];
 
-    // Circuit domain includes 🔌 杜邦导线 right at the top
+    // Circuit domain includes 🔌 杜邦导线 right at the top (compact 2-column grid!)
     if (domain.id === 'circuit') {
       const wireMatches = WIRE_PALETTE_ITEMS.filter(
         (w) =>
@@ -88,21 +249,26 @@ export function renderPalettePanel(
           w.badge.toLowerCase().includes(q)
       );
       if (wireMatches.length > 0) {
+        const useGrid = wireMatches.length >= 2;
         domainSections.push(
-          buildCollapsibleCategory('wires', '🔌', '杜邦导线', wireMatches.length, (wWrap) => {
+          buildCollapsibleCategory('wires', '🔌', '杜邦导线', wireMatches.length, useGrid, (wWrap) => {
             for (const w of wireMatches) {
               const card = document.createElement('div');
               const isSelected = activeWiringColor !== null && activeWiringColor === w.color;
-              card.className = `pal-item pal-wire-item${isSelected ? ' wire-active' : ''}`;
-              card.title = `点击选用 ${w.name}，然后在工作台上依次点击起点与终点连续连线（Esc/右键/点空白退出）`;
+              const compactName = w.name.replace('杜邦线', '线');
+              card.className = `pal-item pal-wire-item${useGrid ? ' is-compact' : ''}${isSelected ? ' wire-active' : ''}`;
               card.innerHTML = `
-                <span class="pal-wire-left">
-                  <span class="pal-wire-dot" style="background:${w.css}"></span>
-                  <span class="pal-name">${w.name}</span>
+                <span class="pal-item-top">
+                  <span class="pal-wire-dot" style="background:${escapeHtml(w.css)}"></span>
+                  <span class="pal-name">${escapeHtml(useGrid ? compactName : w.name)}</span>
                 </span>
-                <span class="pal-badge">${w.badge}</span>
+                <span class="pal-badge">${escapeHtml(w.badge)}</span>
               `;
-              card.addEventListener('click', () => cb.onPickWire(w));
+              attachHoverTip(card, () => renderWireTooltipHtml(w));
+              card.addEventListener('click', () => {
+                hidePaletteTooltip();
+                cb.onPickWire(w);
+              });
               wWrap.appendChild(card);
             }
           })
@@ -122,20 +288,29 @@ export function renderPalettePanel(
       );
       if (items.length === 0) continue;
 
+      // Single-item categories (e.g. 400-hole breadboard or 1 search hit) stay full-width; multi-item categories use crisp 2-col cards
+      const useGrid = cat.id !== 'board' && items.length >= 2;
+
       domainSections.push(
-        buildCollapsibleCategory(`cat:${cat.id}`, cat.icon, cat.label, items.length, (wrap) => {
+        buildCollapsibleCategory(`cat:${cat.id}`, cat.icon, cat.label, items.length, useGrid, (wrap) => {
           for (const item of items) {
             const card = document.createElement('div');
-            card.className = 'pal-item';
-            card.draggable = true;
-            card.title = item.description;
+            card.className = `pal-item${useGrid ? ' is-compact' : ''}`;
+            const colorDot =
+              item.kind === 'led' && item.ledColor !== undefined
+                ? `<span class="pal-led-dot" style="background:#${item.ledColor.toString(16).padStart(6, '0')}"></span>`
+                : '';
             card.innerHTML = `
-              <span class="pal-name">${item.shortName}</span>
-              <span class="pal-badge">${item.specBadge}</span>
+              <span class="pal-item-top">${colorDot}<span class="pal-name">${escapeHtml(item.shortName)}</span></span>
+              <span class="pal-badge">${escapeHtml(item.specBadge)}</span>
             `;
-            card.addEventListener('dragstart', (e) => cb.onDragStartPart(item.modelId, e));
-            card.addEventListener('dragend', () => cb.onDragEndPart());
-            card.addEventListener('click', () => cb.onQuickPlacePart(item.modelId));
+            attachHoverTip(card, () => renderPartTooltipHtml(item, cat.label, cat.icon));
+            card.addEventListener('pointerdown', (e) => {
+              if (e.button !== 0) return;
+              e.preventDefault();
+              hidePaletteTooltip();
+              cb.onStartDragPart(item.modelId, e);
+            });
             wrap.appendChild(card);
           }
         })
@@ -143,19 +318,29 @@ export function renderPalettePanel(
     }
 
     if (domainSections.length === 0) continue;
+    const domainGroup = document.createElement('div');
+    domainGroup.className = `pal-domain-group domain-${domain.id}`;
+
     const domainHead = document.createElement('div');
     domainHead.className = `pal-domain-header domain-${domain.id}`;
     domainHead.innerHTML = `<span>${domain.icon} ${domain.label}</span>`;
-    paletteList.appendChild(domainHead);
-    domainSections.forEach((sec) => paletteList.appendChild(sec));
+    domainGroup.appendChild(domainHead);
+
+    const domainBody = document.createElement('div');
+    domainBody.className = 'pal-domain-body';
+    domainSections.forEach((sec) => domainBody.appendChild(sec));
+    domainGroup.appendChild(domainBody);
+
+    paletteList.appendChild(domainGroup);
   }
 }
 
 export interface InspectorCallbacks {
   getPluggedHoles: (comp: SimComponentInstance) => { pinId: string; holeId: string | null }[];
   onToggleSwitch: (comp: SimComponentInstance) => void;
+  onSetButtonPressed?: (comp: SimComponentInstance, pressed: boolean) => void;
   onToggleStall: (comp: SimComponentInstance) => void;
-  onChangeCustomValue: (comp: SimComponentInstance, value: number) => void;
+  onChangeCustomValue: (comp: SimComponentInstance, value: number, recordUndo?: boolean) => void;
   onChangeElevation: (comp: SimComponentInstance, targetY: number) => void;
   onRotateSelected: (comp: SimComponentInstance) => void;
   onDeleteSelected: () => void;
@@ -209,11 +394,11 @@ export function renderInspectorPanel(
     const wHealth = wt?.health ?? 'ok';
     const wHealthLabel = wHealth === 'burned' ? '💥 已熔断' : wHealth === 'hot' ? '🔥 导线发烫' : '✓ 正常导通';
     const fmtEp = (ep: WireEndpoint) => {
-      if (ep.type === 'hole') return `面包板孔 ${ep.holeId}`;
+      if (ep.type === 'hole') return `面包板孔 ${escapeHtml(ep.holeId)}`;
       const c = components.find((x) => x.uid === ep.compUid);
       const spec = c ? getCatalogItem(c.modelId) : null;
       const p = spec?.pins.find((x) => x.id === ep.pinId);
-      return `${spec?.shortName ?? ep.compUid} · ${p?.name ?? ep.pinId}`;
+      return `${escapeHtml(spec?.shortName ?? ep.compUid)} · ${escapeHtml(p?.name ?? ep.pinId)}`;
     };
 
     const netStats = isReadOnlyView ? inspectTrace?.wireNetStats : undefined;
@@ -223,10 +408,10 @@ export function renderInspectorPanel(
             ${netStats.connectedPins
               .map(
                 (p) => `
-                  <button class="trace-row-btn" data-jump-comp="${p.compUid}" title="点击聚焦追踪此元器件">
+                  <button class="trace-row-btn" data-jump-comp="${escapeHtml(p.compUid)}" title="点击聚焦追踪此元器件">
                     <span class="trace-dot" style="background:${wireTraceMode === 'net' ? '#22d3ee' : '#38bdf8'}"></span>
-                    <span class="trace-main">${p.compName} · ${p.pinName}</span>
-                    ${p.holeId ? `<span class="trace-pill">${p.holeId}</span>` : '<span class="trace-pill muted">焊点</span>'}
+                    <span class="trace-main">${escapeHtml(p.compName)} · ${escapeHtml(p.pinName)}</span>
+                    ${p.holeId ? `<span class="trace-pill">${escapeHtml(p.holeId)}</span>` : '<span class="trace-pill muted">焊点</span>'}
                   </button>`
               )
               .join('')}
@@ -237,12 +422,12 @@ export function renderInspectorPanel(
       <div class="insp-header">
         <div>
           <div class="insp-title">连接导线</div>
-          <div class="insp-sub">${wire.uid} · 28AWG 杜邦线 (上限 2.8A)</div>
+          <div class="insp-sub">${escapeHtml(wire.uid)} · 28AWG 杜邦线 (上限 2.8A)</div>
         </div>
         <span id="m-wire-health" class="health-pill ${wHealth}">${wHealthLabel}</span>
       </div>
       <div id="m-wire-burn" class="burn-box" style="display:${wt?.burnReason ? 'block' : 'none'}">
-        💥 <b>故障尸检报告：</b>${wt?.burnReason ?? ''}
+        💥 <b>故障尸检报告：</b>${escapeHtml(wt?.burnReason ?? '')}
       </div>
       ${
         isReadOnlyView
@@ -335,6 +520,33 @@ export function renderInspectorPanel(
       <button id="btn-toggle-sw" class="tb-btn ${closed ? 'run-btn' : ''}" style="justify-content:center;width:100%">
         🔌 当前开关：${closed ? '闭合 ON（点击断开）' : '断开 OFF（点击闭合）'}
       </button>`;
+  } else if (spec.kind === 'button') {
+    const pressed = comp.switchClosed === true;
+    customControlHtml = `
+      <button id="btn-press-tact" class="tb-btn ${pressed ? 'run-btn' : ''}" style="justify-content:center;width:100%">
+        👆 ${pressed ? '已按下接通（松开弹起）' : '按住触发接通（点动）'}
+      </button>
+      <button id="btn-toggle-sw" class="tb-btn" style="justify-content:center;width:100%">
+        📌 ${pressed ? '解除锁定（恢复常开）' : '锁定按下（方便检查电位）'}
+      </button>`;
+  } else if (spec.kind === 'potentiometer') {
+    const pct =
+      comp.customValue !== undefined && Number.isFinite(comp.customValue)
+        ? Math.max(0, Math.min(100, Math.round(comp.customValue)))
+        : 50;
+    const rTot = spec.resistance ?? 10000;
+    const fmtK = (ohms: number) => (ohms >= 1000 ? `${(ohms / 1000).toFixed(2)}kΩ` : `${Math.round(ohms)}Ω`);
+    const r1 = (rTot * pct) / 100;
+    const r2 = rTot - r1;
+    customControlHtml = `
+      <div class="pot-slider-box">
+        <div class="pot-slider-head">
+          <span>旋钮位置</span>
+          <b id="pot-pct-val">${pct}%</b>
+        </div>
+        <input id="inp-pot-slider" class="pot-slider" type="range" min="0" max="100" step="1" value="${pct}" />
+        <div class="pot-slider-sub" id="pot-res-split">1↔2: ${fmtK(r1)} ｜ 2↔3: ${fmtK(r2)}</div>
+      </div>`;
   } else if (spec.kind === 'motor') {
     customControlHtml = `
       <button id="btn-toggle-stall" class="tb-btn ${comp.stalled ? 'active' : ''}" style="justify-content:center;width:100%">
@@ -393,18 +605,18 @@ export function renderInspectorPanel(
              .map((c) => {
                const clickable = Boolean(c.targetCompUid || c.wireUid);
                const dataAttr = c.targetCompUid
-                 ? `data-jump-comp="${c.targetCompUid}"`
+                 ? `data-jump-comp="${escapeHtml(c.targetCompUid)}"`
                  : c.wireUid
-                   ? `data-jump-wire="${c.wireUid}"`
+                   ? `data-jump-wire="${escapeHtml(c.wireUid)}"`
                    : '';
                const targetLabel = c.targetPinName
-                 ? `${c.targetCompName} · ${c.targetPinName}`
-                 : c.targetCompName;
+                 ? `${escapeHtml(c.targetCompName)} · ${escapeHtml(c.targetPinName)}`
+                 : escapeHtml(c.targetCompName);
                return `
                  <button class="trace-row-btn ${clickable ? '' : 'is-static'}" ${dataAttr} ${clickable ? 'title="点击跳转聚焦"' : 'disabled'}>
                    <span class="trace-dot" style="background:${c.pinColorHex}"></span>
                    <span class="trace-main">
-                     <b>${c.pinName}</b>
+                     <b>${escapeHtml(c.pinName)}</b>
                      <span class="trace-arrow">→</span>
                      ${targetLabel}
                    </span>
@@ -425,12 +637,12 @@ export function renderInspectorPanel(
     </div>
     <div class="insp-desc">${spec.description}</div>
     <div id="m-burn-box" class="burn-box" style="display:${tel?.burnReason ? 'block' : 'none'}">
-      💥 <b>故障尸检报告：</b>${tel?.burnReason ?? ''}
+      💥 <b>故障尸检报告：</b>${escapeHtml(tel?.burnReason ?? '')}
     </div>
     ${
       spec.pins.length > 0
         ? `<div class="meter-grid">
-            <div class="meter-card"><div class="meter-k">${spec.kind === 'regulator' ? '稳压输出' : '两端压差'}</div><div class="meter-v" id="m-v">${(tel?.voltage ?? 0).toFixed(2)} V</div></div>
+            <div class="meter-card"><div class="meter-k">${spec.kind === 'regulator' ? '稳压输出' : spec.kind === 'potentiometer' ? '滑动端压差' : '两端压差'}</div><div class="meter-v" id="m-v">${(tel?.voltage ?? 0).toFixed(2)} V</div></div>
             <div class="meter-card"><div class="meter-k">实时电流</div><div class="meter-v" id="m-i">${formatCurrent(tel?.current ?? 0)}</div></div>
             <div class="meter-card"><div class="meter-k">消耗功率</div><div class="meter-v" id="m-p">${(tel?.power ?? 0).toFixed(2)} W</div></div>
             <div class="meter-card"><div class="meter-k">实时温度</div><div class="meter-v" id="m-t">${(tel?.temperature ?? 25).toFixed(0)} °C</div></div>
@@ -469,6 +681,40 @@ export function renderInspectorPanel(
   `;
 
   document.getElementById('btn-toggle-sw')?.addEventListener('click', () => cb.onToggleSwitch(comp));
+  const btnTact = document.getElementById('btn-press-tact');
+  if (btnTact && cb.onSetButtonPressed) {
+    const release = () => cb.onSetButtonPressed?.(comp, false);
+    btnTact.addEventListener('pointerdown', (ev) => {
+      ev.preventDefault();
+      cb.onSetButtonPressed?.(comp, true);
+    });
+    btnTact.addEventListener('pointerup', release);
+    btnTact.addEventListener('pointercancel', release);
+    btnTact.addEventListener('pointerleave', (ev) => {
+      if ((ev.buttons & 1) !== 0) release();
+    });
+  }
+  const potSlider = document.getElementById('inp-pot-slider') as HTMLInputElement | null;
+  if (potSlider) {
+    let potUndoRecorded = false;
+    const rTot = spec.resistance ?? 10000;
+    const fmtK = (ohms: number) => (ohms >= 1000 ? `${(ohms / 1000).toFixed(2)}kΩ` : `${Math.round(ohms)}Ω`);
+    potSlider.addEventListener('input', () => {
+      const val = Math.max(0, Math.min(100, Math.round(Number(potSlider.value))));
+      const pctEl = document.getElementById('pot-pct-val');
+      const splitEl = document.getElementById('pot-res-split');
+      if (pctEl) pctEl.textContent = `${val}%`;
+      if (splitEl) {
+        const r1 = (rTot * val) / 100;
+        splitEl.textContent = `1↔2: ${fmtK(r1)} ｜ 2↔3: ${fmtK(rTot - r1)}`;
+      }
+      cb.onChangeCustomValue(comp, val, !potUndoRecorded);
+      potUndoRecorded = true;
+    });
+    potSlider.addEventListener('change', () => {
+      potUndoRecorded = false;
+    });
+  }
   document.getElementById('btn-toggle-stall')?.addEventListener('click', () => cb.onToggleStall(comp));
   document.getElementById('inp-custom-val')?.addEventListener('change', (ev) => {
     const inp = ev.target as HTMLInputElement;
@@ -528,7 +774,7 @@ export function updateInspectorLiveNumbers(
       if (elB) {
         if (wt.burnReason) {
           elB.style.display = 'block';
-          elB.innerHTML = `💥 <b>故障尸检报告：</b>${wt.burnReason}`;
+          elB.innerHTML = `💥 <b>故障尸检报告：</b>${escapeHtml(wt.burnReason)}`;
         } else {
           elB.style.display = 'none';
         }
@@ -558,7 +804,7 @@ export function updateInspectorLiveNumbers(
   if (bEl) {
     if (tel.burnReason) {
       bEl.style.display = 'block';
-      bEl.innerHTML = `💥 <b>故障尸检报告：</b>${tel.burnReason}`;
+      bEl.innerHTML = `💥 <b>故障尸检报告：</b>${escapeHtml(tel.burnReason)}`;
     } else {
       bEl.style.display = 'none';
     }
@@ -581,7 +827,7 @@ export function createAlertStackUpdater(alertStack: HTMLElement) {
     lastHash = hash;
     alertStack.innerHTML = msgs
       .slice(0, 4)
-      .map((m) => `<div class="sim-alert ${m.cls}">${m.text}</div>`)
+      .map((m) => `<div class="sim-alert ${m.cls}">${escapeHtml(m.text)}</div>`)
       .join('');
   };
 }
