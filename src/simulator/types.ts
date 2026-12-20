@@ -4,9 +4,11 @@ export type StudioTheme = 'dark' | 'light';
 export type SimCategory =
   | 'board'
   | 'power'
-  | 'passive'
-  | 'active'
-  | 'actuator'
+  | 'control'
+  | 'resistor_diode'
+  | 'capacitor'
+  | 'indicator'
+  | 'motor'
   | 'chassis'
   | 'drivetrain';
 
@@ -86,8 +88,10 @@ export interface SimComponentInstance {
   /** Interactive component state (e.g. switch closed/open, motor stall test) */
   switchClosed?: boolean;
   stalled?: boolean;
-  /** Custom user-tunable value override (e.g. resistance or voltage) */
+  /** Custom user-tunable scalar override (e.g. resistance, voltage, pot %, gear teeth, axle length mm) */
   customValue?: number;
+  /** Custom horizontal footprint in world units (for resizable chassis & upper-deck carriers) */
+  customSize?: { w: number; d: number };
 }
 
 /** Endpoint of a user-drawn wire: either a component pin or a specific breadboard hole */
@@ -149,6 +153,28 @@ export interface WirePaletteItem {
   badge: string;
   color: number;
   css: string;
+}
+
+export interface PlacementAlignGuide {
+  axis: 'x' | 'z';
+  coord: number;
+  from: number;
+  to: number;
+  y: number;
+  color?: number;
+}
+
+export interface PlacementAidState {
+  cx: number;
+  cz: number;
+  w: number;
+  d: number;
+  partY: number;
+  surfaceY: number;
+  onBoard: boolean;
+  axisLock?: 'x' | 'z' | null;
+  guides: PlacementAlignGuide[];
+  gearMeshPoint?: { x: number; y: number; z: number } | null;
 }
 
 /** Clean, explicit per-frame visual directives passed from Controller -> 3D Scene */

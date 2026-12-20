@@ -1,6 +1,27 @@
 import { CATEGORY_META, DOMAIN_META, getCatalogItem, LAYER_HEIGHT, PART_CATALOG, WIRE_PALETTE_ITEMS } from './catalog';
 import { InspectTraceResult } from './circuitTrace';
-import { getGearTeeth, MAX_GEAR_TEETH, MIN_GEAR_TEETH } from './drivetrain';
+import {
+  getAxleLengthMm,
+  getCarrierDimensions,
+  getGearTeeth,
+  getMotorPinionTeeth,
+  MAX_AXLE_MM,
+  MAX_CHASSIS_D_MM,
+  MAX_CHASSIS_W_MM,
+  MAX_DECK_D_MM,
+  MAX_DECK_W_MM,
+  MAX_GEAR_TEETH,
+  MAX_MOTOR_PINION_TEETH,
+  MECH_MM_TO_WORLD,
+  MIN_AXLE_MM,
+  MIN_CHASSIS_D_MM,
+  MIN_CHASSIS_W_MM,
+  MIN_DECK_D_MM,
+  MIN_DECK_W_MM,
+  MIN_GEAR_TEETH,
+  MIN_MOTOR_PINION_TEETH,
+  MOTOR_PINION_TEETH
+} from './drivetrain';
 import { escapeHtml } from './projectStorage';
 import {
   SimComponentInstance,
@@ -277,10 +298,11 @@ export function renderPalettePanel(
     }
 
     for (const cat of CATEGORY_META.filter((c) => c.domain === domain.id)) {
+      const catMatches = !q || cat.label.toLowerCase().includes(q);
       const items = PART_CATALOG.filter(
         (item) =>
           item.category === cat.id &&
-          (!q ||
+          (catMatches ||
             item.name.toLowerCase().includes(q) ||
             item.shortName.toLowerCase().includes(q) ||
             item.specBadge.toLowerCase().includes(q) ||
@@ -341,6 +363,7 @@ export interface InspectorCallbacks {
   onSetButtonPressed?: (comp: SimComponentInstance, pressed: boolean) => void;
   onToggleStall: (comp: SimComponentInstance) => void;
   onChangeCustomValue: (comp: SimComponentInstance, value: number, recordUndo?: boolean) => void;
+  onChangeCustomSize?: (comp: SimComponentInstance, w: number, d: number) => void;
   onChangeElevation: (comp: SimComponentInstance, targetY: number) => void;
   onRotateSelected: (comp: SimComponentInstance) => void;
   onDeleteSelected: () => void;
@@ -548,10 +571,27 @@ export function renderInspectorPanel(
         <div class="pot-slider-sub" id="pot-res-split">1↔2: ${fmtK(r1)} ｜ 2↔3: ${fmtK(r2)}</div>
       </div>`;
   } else if (spec.kind === 'motor') {
+    const pinionTeeth = getMotorPinionTeeth(comp);
+    const pinionControlHtml = !isReadOnlyView
+      ? pinionTeeth > 0
+        ? `
+          <div class="insp-input-row" style="margin-top:6px">
+            <span>主动齿数 (Z)</span>
+            <div style="display:flex;align-items:center;gap:6px">
+              <input id="inp-custom-val" type="number" min="${MIN_MOTOR_PINION_TEETH}" max="${MAX_MOTOR_PINION_TEETH}" step="1" value="${pinionTeeth}" style="width:66px" />
+              <button id="btn-toggle-pinion" class="tb-btn" style="padding:3px 7px;font-size:11px" title="拆下主动齿轮，切换为光轴直驱">拆下</button>
+            </div>
+          </div>`
+        : `
+          <div class="insp-input-row" style="margin-top:6px">
+            <span>输出轴模式</span>
+            <button id="btn-toggle-pinion" class="tb-btn" style="padding:3px 8px;font-size:11px" title="装回 ${MOTOR_PINION_TEETH} 齿黄铜主动齿轮">光轴 · 装回 ${MOTOR_PINION_TEETH}T</button>
+          </div>`
+      : `<div class="insp-pot-meta" style="margin-top:4px">${pinionTeeth > 0 ? `主动齿轮：${pinionTeeth} 齿（模数 0.5）` : '输出轴：无齿轮（Ø2mm 光轴直驱）'}</div>`;
     customControlHtml = `
       <button id="btn-toggle-stall" class="tb-btn ${comp.stalled ? 'active' : ''}" style="justify-content:center;width:100%">
         ${comp.stalled ? '🧱 正在模拟堵转（点击松开）' : '🧱 模拟车轮卡死堵转（测过流）'}
-      </button>`;
+      </button>${pinionControlHtml}`;
   } else if (spec.kind === 'resistor' && !isReadOnlyView) {
     const val = comp.customValue ?? spec.resistance ?? 220;
     customControlHtml = `
@@ -573,6 +613,32 @@ export function renderInspectorPanel(
         <span>齿轮齿数 (Z)</span>
         <input id="inp-custom-val" type="number" min="${MIN_GEAR_TEETH}" max="${MAX_GEAR_TEETH}" step="1" value="${teeth}" />
       </div>`;
+  } else if (spec.kind === 'axle' && !isReadOnlyView) {
+    const lenMm = getAxleLengthMm(comp);
+    customControlHtml = `
+      <div class="insp-input-row">
+        <span>车轴长度 (mm)</span>
+        <input id="inp-custom-val" type="number" min="${MIN_AXLE_MM}" max="${MAX_AXLE_MM}" step="5" value="${lenMm}" />
+      </div>`;
+  } else if ((spec.kind === 'chassis' || spec.kind === 'deck') && !isReadOnlyView) {
+    const dims = getCarrierDimensions(comp);
+    const wMm = Math.round(dims.w / MECH_MM_TO_WORLD);
+    const dMm = Math.round(dims.d / MECH_MM_TO_WORLD);
+    const isCh = spec.kind === 'chassis';
+    const minW = isCh ? MIN_CHASSIS_W_MM : MIN_DECK_W_MM;
+    const maxW = isCh ? MAX_CHASSIS_W_MM : MAX_DECK_W_MM;
+    const minD = isCh ? MIN_CHASSIS_D_MM : MIN_DECK_D_MM;
+    const maxD = isCh ? MAX_CHASSIS_D_MM : MAX_DECK_D_MM;
+    customControlHtml = `
+      <div class="insp-input-row">
+        <span>${isCh ? '底盘长度' : '载板长度'} (mm)</span>
+        <input id="inp-custom-w" type="number" min="${minW}" max="${maxW}" step="5" value="${wMm}" />
+      </div>
+      <div class="insp-input-row">
+        <span>${isCh ? '底盘宽度' : '载板宽度'} (mm)</span>
+        <input id="inp-custom-d" type="number" min="${minD}" max="${maxD}" step="5" value="${dMm}" />
+      </div>
+      ${isCh ? '<div class="insp-pot-meta" style="margin-top:2px">轮槽开口、传动窗与离地间隙自动适配 Ø65mm 轮胎</div>' : ''}`;
   }
 
   const pluggedMap = new Map(cb.getPluggedHoles(comp).map((x) => [x.pinId, x.holeId]));
@@ -716,18 +782,62 @@ export function renderInspectorPanel(
     });
   }
   document.getElementById('btn-toggle-stall')?.addEventListener('click', () => cb.onToggleStall(comp));
+  document.getElementById('btn-toggle-pinion')?.addEventListener('click', () => {
+    const cur = getMotorPinionTeeth(comp);
+    cb.onChangeCustomValue(comp, cur > 0 ? 0 : MOTOR_PINION_TEETH);
+  });
   document.getElementById('inp-custom-val')?.addEventListener('change', (ev) => {
     const inp = ev.target as HTMLInputElement;
     const raw = Number(inp.value);
     if (!Number.isFinite(raw) || raw <= 0) return;
-    const min = spec.kind === 'battery' ? 0.5 : spec.kind === 'gear' ? MIN_GEAR_TEETH : 1;
-    const max = spec.kind === 'battery' ? 24 : spec.kind === 'gear' ? MAX_GEAR_TEETH : 100000;
-    const clamped = spec.kind === 'gear'
-      ? Math.max(min, Math.min(max, Math.round(raw)))
-      : Math.max(min, Math.min(max, raw));
+    const min =
+      spec.kind === 'battery'
+        ? 0.5
+        : spec.kind === 'gear'
+          ? MIN_GEAR_TEETH
+          : spec.kind === 'axle'
+            ? MIN_AXLE_MM
+            : spec.kind === 'motor'
+              ? MIN_MOTOR_PINION_TEETH
+              : 1;
+    const max =
+      spec.kind === 'battery'
+        ? 24
+        : spec.kind === 'gear'
+          ? MAX_GEAR_TEETH
+          : spec.kind === 'axle'
+            ? MAX_AXLE_MM
+            : spec.kind === 'motor'
+              ? MAX_MOTOR_PINION_TEETH
+              : 100000;
+    const clamped =
+      spec.kind === 'gear' || spec.kind === 'axle' || spec.kind === 'motor'
+        ? Math.max(min, Math.min(max, Math.round(raw)))
+        : Math.max(min, Math.min(max, raw));
     if (clamped !== raw) inp.value = String(clamped);
     cb.onChangeCustomValue(comp, clamped);
   });
+  const inpCustomW = document.getElementById('inp-custom-w') as HTMLInputElement | null;
+  const inpCustomD = document.getElementById('inp-custom-d') as HTMLInputElement | null;
+  if (inpCustomW && inpCustomD && (spec.kind === 'chassis' || spec.kind === 'deck')) {
+    const isCh = spec.kind === 'chassis';
+    const minW = isCh ? MIN_CHASSIS_W_MM : MIN_DECK_W_MM;
+    const maxW = isCh ? MAX_CHASSIS_W_MM : MAX_DECK_W_MM;
+    const minD = isCh ? MIN_CHASSIS_D_MM : MIN_DECK_D_MM;
+    const maxD = isCh ? MAX_CHASSIS_D_MM : MAX_DECK_D_MM;
+    const commitSize = () => {
+      const rw = Number(inpCustomW.value);
+      const rd = Number(inpCustomD.value);
+      if (!Number.isFinite(rw) || !Number.isFinite(rd)) return;
+      const cw = Math.max(minW, Math.min(maxW, Math.round(rw)));
+      const cd = Math.max(minD, Math.min(maxD, Math.round(rd)));
+      if (cw !== rw) inpCustomW.value = String(cw);
+      if (cd !== rd) inpCustomD.value = String(cd);
+      cb.onChangeCustomSize?.(comp, cw * MECH_MM_TO_WORLD, cd * MECH_MM_TO_WORLD);
+    };
+    inpCustomW.addEventListener('change', commitSize);
+    inpCustomD.addEventListener('change', commitSize);
+  }
   document.getElementById('btn-rot-sel')?.addEventListener('click', () => cb.onRotateSelected(comp));
   document.getElementById('btn-del-sel')?.addEventListener('click', cb.onDeleteSelected);
   inspContent.querySelectorAll<HTMLButtonElement>('[data-set-layer]').forEach((btn) => {

@@ -27,11 +27,13 @@ export const WIRE_PALETTE_ITEMS: WirePaletteItem[] = [
 export const CATEGORY_META: { id: SimCategory; domain: SimDomain; label: string; icon: string }[] = [
   { id: 'board', domain: 'circuit', label: '实验载板', icon: '🧩' },
   { id: 'power', domain: 'circuit', label: '电源与稳压', icon: '🔋' },
-  { id: 'passive', domain: 'circuit', label: '阻容元件', icon: '⚡' },
-  { id: 'active', domain: 'circuit', label: '声光指示', icon: '💡' },
-  { id: 'actuator', domain: 'circuit', label: '动力电机', icon: '⚙️' },
-  { id: 'chassis', domain: 'mechanical', label: '车架与行走', icon: '🛞' },
-  { id: 'drivetrain', domain: 'mechanical', label: '传动轴与齿轮', icon: '🔩' }
+  { id: 'control', domain: 'circuit', label: '开关与控制', icon: '🎛️' },
+  { id: 'resistor_diode', domain: 'circuit', label: '电阻与二极管', icon: '🧱' },
+  { id: 'capacitor', domain: 'circuit', label: '电容元件', icon: '🧪' },
+  { id: 'indicator', domain: 'circuit', label: '声光指示', icon: '💡' },
+  { id: 'motor', domain: 'circuit', label: '动力电机', icon: '⚙️' },
+  { id: 'chassis', domain: 'mechanical', label: '车身载板', icon: '🏗️' },
+  { id: 'drivetrain', domain: 'mechanical', label: '传动与行走', icon: '🛞' }
 ];
 
 export const PART_CATALOG: SimPartCatalogItem[] = [
@@ -104,55 +106,6 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     size: { w: 1.92, h: 0.78, d: 1.14 }
   },
   {
-    modelId: 'sw-kcd1',
-    kind: 'switch',
-    category: 'power',
-    name: 'KCD1-101 船型开关',
-    shortName: 'KCD1 开关',
-    specBadge: '6A 大电流',
-    description: '耐 6A 大电流翘板开关，运行时可直接点击开关本体切换通断！',
-    maxCurrent: 6.0,
-    bodyColor: 0xdc2626,
-    pins: [
-      { id: 'p1', name: 'IN (进线)', gx: -1, gz: 0, pinY: 0.16 },
-      { id: 'p2', name: 'OUT (出线)', gx: 1, gz: 0, pinY: 0.16 }
-    ],
-    size: { w: 0.92, h: 0.52, d: 0.40 }
-  },
-  {
-    modelId: 'sw-mini',
-    kind: 'switch',
-    category: 'power',
-    name: 'SS-12D00 迷你拨动开关',
-    shortName: '迷你开关',
-    specBadge: '0.5A 限流',
-    description: '小型玩具拨动开关，仅耐 0.5A；若用来控制大电流马达会真实发热冒烟烧毁！',
-    maxCurrent: 0.5,
-    bodyColor: 0x64748b,
-    pins: [
-      { id: 'p1', name: 'IN', gx: 0, gz: 0, pinY: 0.14 },
-      { id: 'p2', name: 'COM', gx: 1, gz: 0, pinY: 0.14 }
-    ],
-    size: { w: 0.62, h: 0.44, d: 0.32 },
-    bodyCenter: { x: 0.5 * PITCH, z: 0 }
-  },
-  {
-    modelId: 'btn-tact',
-    kind: 'button',
-    category: 'power',
-    name: '6×6mm 轻触按键开关',
-    shortName: '轻触按键',
-    specBadge: '点动 · 0.5A',
-    description: '常开点动轻触微动开关：预览模式下按住接通、松开自动弹起断开！适合做门铃、蜂鸣器触发或单片机按键输入。',
-    maxCurrent: 0.5,
-    bodyColor: 0x263142,
-    pins: [
-      { id: 'p1', name: 'PIN1', gx: -1, gz: 0, pinY: 0.21 },
-      { id: 'p2', name: 'PIN2', gx: 1, gz: 0, pinY: 0.21 }
-    ],
-    size: { w: 0.62, h: 0.45, d: 0.44 }
-  },
-  {
     modelId: 'reg-7805',
     kind: 'regulator',
     category: 'power',
@@ -171,11 +124,80 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     size: { w: 0.78, h: 0.86, d: 0.30 }
   },
 
-  // ========= PASSIVE (RESISTORS & CAPACITORS) =========
+  // ========= SWITCHES & INTERACTIVE CONTROLS =========
+  {
+    modelId: 'sw-kcd1',
+    kind: 'switch',
+    category: 'control',
+    name: 'KCD1-101 船型开关',
+    shortName: 'KCD1 开关',
+    specBadge: '6A 大电流',
+    description: '耐 6A 大电流翘板开关，运行时可直接点击开关本体切换通断！',
+    maxCurrent: 6.0,
+    bodyColor: 0xdc2626,
+    pins: [
+      { id: 'p1', name: 'IN (进线)', gx: -1, gz: 0, pinY: 0.16 },
+      { id: 'p2', name: 'OUT (出线)', gx: 1, gz: 0, pinY: 0.16 }
+    ],
+    size: { w: 0.92, h: 0.52, d: 0.40 }
+  },
+  {
+    modelId: 'sw-mini',
+    kind: 'switch',
+    category: 'control',
+    name: 'SS-12D00 迷你拨动开关',
+    shortName: '迷你开关',
+    specBadge: '0.5A 限流',
+    description: '小型玩具拨动开关，仅耐 0.5A；若用来控制大电流马达会真实发热冒烟烧毁！',
+    maxCurrent: 0.5,
+    bodyColor: 0x64748b,
+    pins: [
+      { id: 'p1', name: 'IN', gx: 0, gz: 0, pinY: 0.14 },
+      { id: 'p2', name: 'COM', gx: 1, gz: 0, pinY: 0.14 }
+    ],
+    size: { w: 0.62, h: 0.44, d: 0.32 },
+    bodyCenter: { x: 0.5 * PITCH, z: 0 }
+  },
+  {
+    modelId: 'btn-tact',
+    kind: 'button',
+    category: 'control',
+    name: '6×6mm 轻触按键开关',
+    shortName: '轻触按键',
+    specBadge: '点动 · 0.5A',
+    description: '常开点动轻触微动开关：预览模式下按住接通、松开自动弹起断开！适合做门铃、蜂鸣器触发或单片机按键输入。',
+    maxCurrent: 0.5,
+    bodyColor: 0x263142,
+    pins: [
+      { id: 'p1', name: 'PIN1', gx: -1, gz: 0, pinY: 0.21 },
+      { id: 'p2', name: 'PIN2', gx: 1, gz: 0, pinY: 0.21 }
+    ],
+    size: { w: 0.62, h: 0.45, d: 0.44 }
+  },
+  {
+    modelId: 'pot-10k',
+    kind: 'potentiometer',
+    category: 'control',
+    name: '10kΩ 旋转可调电位器',
+    shortName: '10kΩ 电位器',
+    specBadge: '10kΩ · 0~100%',
+    description: '三脚滑动变阻器：三脚全接可作连续分压器，接 1+2 或 2+3 脚可作可调限流电阻。预览模式下可直接左右拖动旋钮调光/调压！',
+    resistance: 10000,
+    maxPower: 0.5,
+    bodyColor: 0x0369a1,
+    pins: [
+      { id: 'ccw', name: '1 左端 (CCW)', gx: -1, gz: 0, pinY: 0.16 },
+      { id: 'wiper', name: '2 滑动端 (W)', gx: 0, gz: 0, pinY: 0.16 },
+      { id: 'cw', name: '3 右端 (CW)', gx: 1, gz: 0, pinY: 0.16 }
+    ],
+    size: { w: 0.68, h: 0.54, d: 0.46 }
+  },
+
+  // ========= RESISTORS & DIODE =========
   {
     modelId: 'res-10',
     kind: 'resistor',
-    category: 'passive',
+    category: 'resistor_diode',
     name: '10Ω 1W 限流电阻',
     shortName: '10Ω 1W',
     specBadge: '10Ω · 1W',
@@ -192,7 +214,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
   {
     modelId: 'res-220',
     kind: 'resistor',
-    category: 'passive',
+    category: 'resistor_diode',
     name: '220Ω 1/4W 色环电阻',
     shortName: '220Ω',
     specBadge: '220Ω · 0.25W',
@@ -209,7 +231,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
   {
     modelId: 'res-1k',
     kind: 'resistor',
-    category: 'passive',
+    category: 'resistor_diode',
     name: '1kΩ 1/4W 色环电阻',
     shortName: '1kΩ',
     specBadge: '1kΩ · 0.25W',
@@ -224,27 +246,9 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     size: { w: 4 * PITCH + 0.06, h: 0.26, d: 0.20 }
   },
   {
-    modelId: 'pot-10k',
-    kind: 'potentiometer',
-    category: 'passive',
-    name: '10kΩ 旋转可调电位器',
-    shortName: '10kΩ 电位器',
-    specBadge: '10kΩ · 0~100%',
-    description: '三脚滑动变阻器：三脚全接可作连续分压器，接 1+2 或 2+3 脚可作可调限流电阻。预览模式下可直接左右拖动旋钮调光/调压！',
-    resistance: 10000,
-    maxPower: 0.5,
-    bodyColor: 0x0369a1,
-    pins: [
-      { id: 'ccw', name: '1 左端 (CCW)', gx: -1, gz: 0, pinY: 0.16 },
-      { id: 'wiper', name: '2 滑动端 (W)', gx: 0, gz: 0, pinY: 0.16 },
-      { id: 'cw', name: '3 右端 (CW)', gx: 1, gz: 0, pinY: 0.16 }
-    ],
-    size: { w: 0.68, h: 0.54, d: 0.46 }
-  },
-  {
     modelId: 'diode-1n4007',
     kind: 'diode',
-    category: 'passive',
+    category: 'resistor_diode',
     name: '1N4007 整流二极管',
     shortName: '1N4007 二极管',
     specBadge: '0.7V · 1A 单向',
@@ -258,10 +262,30 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     ],
     size: { w: 4 * PITCH + 0.06, h: 0.26, d: 0.18 }
   },
+
+  // ========= CAPACITORS (ascending capacitance: 0.1µF -> 100µF -> 1000µF) =========
+  {
+    modelId: 'cap-104',
+    kind: 'capacitor',
+    category: 'capacitor',
+    name: '0.1µF (104) 瓷片电容',
+    shortName: '104 瓷片',
+    specBadge: '0.1µF · 无极性',
+    description: '无极性高频抗干扰瓷片电容，跨接马达两脚吸收电刷火花，不怕正反转！',
+    capacitance: 0.1e-6,
+    polarized: false,
+    maxVoltage: 50,
+    pins: [
+      { id: 'a', name: 'LEG1', gx: 0, gz: 0, pinY: 0.19 },
+      { id: 'b', name: 'LEG2', gx: 1, gz: 0, pinY: 0.19 }
+    ],
+    size: { w: 0.40, h: 0.56, d: 0.14 },
+    bodyCenter: { x: 0.5 * PITCH, z: 0 }
+  },
   {
     modelId: 'cap-100u',
     kind: 'capacitor',
-    category: 'passive',
+    category: 'capacitor',
     name: '100µF 16V 电解电容',
     shortName: '100µF 电容',
     specBadge: '100µF · 有极性',
@@ -279,7 +303,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
   {
     modelId: 'cap-1000u',
     kind: 'capacitor',
-    category: 'passive',
+    category: 'capacitor',
     name: '1000µF 16V 大电解电容',
     shortName: '1000µF 电容',
     specBadge: '1000µF · 大水缸',
@@ -293,30 +317,12 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     ],
     size: { w: 0.66, h: 0.88, d: 0.66 }
   },
-  {
-    modelId: 'cap-104',
-    kind: 'capacitor',
-    category: 'passive',
-    name: '0.1µF (104) 瓷片电容',
-    shortName: '104 瓷片',
-    specBadge: '0.1µF · 无极性',
-    description: '无极性高频抗干扰瓷片电容，跨接马达两脚吸收电刷火花，不怕正反转！',
-    capacitance: 0.1e-6,
-    polarized: false,
-    maxVoltage: 50,
-    pins: [
-      { id: 'a', name: 'LEG1', gx: 0, gz: 0, pinY: 0.19 },
-      { id: 'b', name: 'LEG2', gx: 1, gz: 0, pinY: 0.19 }
-    ],
-    size: { w: 0.40, h: 0.56, d: 0.14 },
-    bodyCenter: { x: 0.5 * PITCH, z: 0 }
-  },
 
-  // ========= ACTIVE (LEDs) =========
+  // ========= INDICATORS (LEDs & BUZZER) =========
   {
     modelId: 'led-red',
     kind: 'led',
-    category: 'active',
+    category: 'indicator',
     name: '5mm 红色 LED 指示灯',
     shortName: '红 LED',
     specBadge: '2.0V · 20mA',
@@ -335,7 +341,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
   {
     modelId: 'led-green',
     kind: 'led',
-    category: 'active',
+    category: 'indicator',
     name: '5mm 绿色 LED 指示灯',
     shortName: '绿 LED',
     specBadge: '2.2V · 20mA',
@@ -354,7 +360,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
   {
     modelId: 'led-blue',
     kind: 'led',
-    category: 'active',
+    category: 'indicator',
     name: '5mm 蓝色 LED 指示灯',
     shortName: '蓝 LED',
     specBadge: '2.85V · 20mA',
@@ -370,12 +376,10 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     size: { w: 0.46, h: 0.56, d: 0.46 },
     bodyCenter: { x: 0.5 * PITCH, z: 0 }
   },
-
-  // ========= ACTUATORS (BUZZER & MOTORS) =========
   {
     modelId: 'buzzer-5v',
     kind: 'buzzer',
-    category: 'active',
+    category: 'indicator',
     name: '5V 有源蜂鸣器 (TMB12A05)',
     shortName: '5V 蜂鸣器',
     specBadge: '5V · 真实发声',
@@ -393,10 +397,12 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     ],
     size: { w: 0.67, h: 0.42, d: 0.67 }
   },
+
+  // ========= MOTORS =========
   {
     modelId: 'motor-130',
     kind: 'motor',
-    category: 'actuator',
+    category: 'motor',
     name: '130 玩具直流马达',
     shortName: '130 直流马达',
     specBadge: '3-9V · 4.5Ω',
@@ -414,7 +420,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
   {
     modelId: 'motor-280',
     kind: 'motor',
-    category: 'actuator',
+    category: 'motor',
     name: '280 强磁驱动直流马达',
     shortName: '280 驱动马达',
     specBadge: '6-9V · 3.2Ω',
@@ -430,18 +436,18 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     bodyCenter: { x: 0.18, z: 0 }
   },
 
-  // ========= MECHANICAL: CHASSIS & WHEELS =========
+  // ========= MECHANICAL: CHASSIS & DECKS =========
   {
     modelId: 'chassis-rc',
     kind: 'chassis',
     category: 'chassis',
     name: '2WD 亚克力小车底盘',
     shortName: '小车底盘',
-    specBadge: '底盘 · 可承载',
-    description: '透明蓝亚克力遥控车底盘，拖拽电池、马达、面包板或二层支架到其上方时会自动吸附叠放！',
+    specBadge: '210×130mm(可调)',
+    description: '架空离地的透明蓝亚克力小车底盘（支持自定义长宽，轮槽与传动窗自动适配 Ø65mm 轮胎）；拖拽电池、马达或二层支架到上方即可自动落盘叠放！',
     pins: [],
-    size: { w: 6.4, h: 0.16, d: 3.8 },
-    deckSurfaceY: 0.19
+    size: { w: 8.4, h: 0.16, d: 5.2 },
+    deckSurfaceY: 0.72
   },
   {
     modelId: 'deck-upper',
@@ -449,47 +455,14 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     category: 'chassis',
     name: '双层铜柱支架载板',
     shortName: '二层支架板',
-    specBadge: '二层 · 铜柱架',
-    description: '带 4 根黄铜隔离柱的透明二层安装板！摆在一层底盘或桌面上，再把面包板/开关/灯拖到顶面上即可自动搭建双层立体电路并跨层飞线！',
+    specBadge: '185×110mm(可调)',
+    description: '带 4 根黄铜隔离柱的透明二层安装板（支持自定义长宽）；摆在底盘或桌面上，再把面包板/开关/灯拖到顶面即可搭建双层立体电路并跨层飞线！',
     pins: [],
-    size: { w: 5.8, h: 1.56, d: 3.4 },
+    size: { w: 7.4, h: 1.56, d: 4.4 },
     deckSurfaceY: 1.56
   },
-  {
-    modelId: 'wheel-rubber',
-    kind: 'wheel',
-    category: 'chassis',
-    name: '65mm 橡胶驱动轮胎',
-    shortName: '橡胶轮胎',
-    specBadge: 'Ø65mm · 胎纹',
-    description: '高抓地力黑色橡胶胎 + 黄色轮毂，装配在马达输出轴或不锈钢车轴附近时，马达通电旋转会自动带动车轮同步转动！',
-    pins: [],
-    size: { w: 0.64, h: 1.78, d: 1.78 }
-  },
-  {
-    modelId: 'caster-wheel',
-    kind: 'caster',
-    category: 'chassis',
-    name: '万向支撑从动轮',
-    shortName: '万向从动轮',
-    specBadge: '360° 支撑轮',
-    description: '装在小车前端或后端的金属钢珠万向支撑轮，保证三轮/四轮小车转向顺滑不卡顿。',
-    pins: [],
-    size: { w: 0.86, h: 0.72, d: 0.86 }
-  },
 
-  // ========= MECHANICAL: DRIVETRAIN =========
-  {
-    modelId: 'axle-steel',
-    kind: 'axle',
-    category: 'drivetrain',
-    name: '不锈钢驱动车轴',
-    shortName: '不锈钢车轴',
-    specBadge: 'Ø3mm × 100mm',
-    description: '高强度金属传动光轴，拖近轮胎中心即可自动旋转并抬升穿入轮毂同轴装配（先放轴再拖轮胎同样会自动抬升对齐）；套上减速齿轮即可联动运转。',
-    pins: [],
-    size: { w: 0.28, h: 0.28, d: 3.8 }
-  },
+  // ========= MECHANICAL: DRIVETRAIN & WHEELS (gear -> axle -> drive wheel -> caster) =========
   {
     modelId: 'gear-spur',
     kind: 'gear',
@@ -500,6 +473,39 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     description: '支持 10~36 齿自定义的平行轴直齿轮。套在车轴上与横置马达主动小齿（10齿）外啮合时，按真实齿数比反向减速并放大扭矩。',
     pins: [],
     size: { w: 0.24, h: 0.94, d: 0.94 }
+  },
+  {
+    modelId: 'axle-steel',
+    kind: 'axle',
+    category: 'drivetrain',
+    name: '不锈钢驱动车轴',
+    shortName: '不锈钢车轴',
+    specBadge: 'Ø3mm · 125mm(可调)',
+    description: '支持 60~220mm 自定义长度的金属传动光轴，拖近轮胎或齿轮即可自动旋转并抬升同轴装配；搭配加长轴可轻松容纳 130/280 马达与减速齿轮。',
+    pins: [],
+    size: { w: 0.28, h: 0.28, d: 5.0 }
+  },
+  {
+    modelId: 'wheel-rubber',
+    kind: 'wheel',
+    category: 'drivetrain',
+    name: '65mm 橡胶驱动轮胎',
+    shortName: '橡胶轮胎',
+    specBadge: 'Ø65mm · 胎纹',
+    description: '高抓地力黑色橡胶胎 + 黄色轮毂，装配在马达输出轴或不锈钢车轴附近时，马达通电旋转会自动带动车轮同步转动！',
+    pins: [],
+    size: { w: 0.64, h: 1.78, d: 1.78 }
+  },
+  {
+    modelId: 'caster-wheel',
+    kind: 'caster',
+    category: 'drivetrain',
+    name: '万向支撑从动轮',
+    shortName: '万向从动轮',
+    specBadge: '360° 支撑轮',
+    description: '装在小车底盘前端下方的金属钢珠万向支撑轮，总高与底盘离地间隙精准匹配，稳稳撑起车头。',
+    pins: [],
+    size: { w: 0.86, h: 0.56, d: 0.86 }
   }
 ];
 

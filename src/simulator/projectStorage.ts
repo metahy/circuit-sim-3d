@@ -1,6 +1,14 @@
 import { BREADBOARD_HOLE_MAP } from './breadboard';
 import { CATALOG_MAP } from './catalog';
-import { MAX_GEAR_TEETH, MIN_GEAR_TEETH } from './drivetrain';
+import {
+  clampCarrierSizeWorld,
+  MAX_AXLE_MM,
+  MAX_GEAR_TEETH,
+  MAX_MOTOR_PINION_TEETH,
+  MIN_AXLE_MM,
+  MIN_GEAR_TEETH,
+  MIN_MOTOR_PINION_TEETH
+} from './drivetrain';
 import {
   SimComponentInstance,
   SimProjectSnapshot,
@@ -45,7 +53,10 @@ export function escapeHtml(raw: string): string {
 
 export function cloneSnapshot(snapshot: SimProjectSnapshot): SimProjectSnapshot {
   return {
-    components: snapshot.components.map((c) => ({ ...c })),
+    components: snapshot.components.map((c) => ({
+      ...c,
+      ...(c.customSize ? { customSize: { ...c.customSize } } : {})
+    })),
     wires: snapshot.wires.map((w) => ({
       ...w,
       from: { ...w.from },
@@ -72,6 +83,12 @@ export function serializeProject(snapshot: SimProjectSnapshot, name?: string): s
       if (c.switchClosed !== undefined) out.switchClosed = c.switchClosed;
       if (c.stalled !== undefined) out.stalled = c.stalled;
       if (c.customValue !== undefined && Number.isFinite(c.customValue)) out.customValue = c.customValue;
+      if (c.customSize && Number.isFinite(c.customSize.w) && Number.isFinite(c.customSize.d)) {
+        out.customSize = {
+          w: Number(c.customSize.w.toFixed(4)),
+          d: Number(c.customSize.d.toFixed(4))
+        };
+      }
       return out;
     }),
     wires: snapshot.wires.map((w) => ({
@@ -95,6 +112,12 @@ function sanitizeCustomValForKind(kind: string, raw: unknown): number | undefine
       return Math.max(0, Math.min(100, Math.round(raw)));
     case 'gear':
       return Math.max(MIN_GEAR_TEETH, Math.min(MAX_GEAR_TEETH, Math.round(raw)));
+    case 'axle':
+      return Math.max(MIN_AXLE_MM, Math.min(MAX_AXLE_MM, Math.round(raw)));
+    case 'motor':
+      return raw <= 0
+        ? 0
+        : Math.max(MIN_MOTOR_PINION_TEETH, Math.min(MAX_MOTOR_PINION_TEETH, Math.round(raw)));
     default:
       return undefined;
   }
@@ -195,6 +218,12 @@ export function parseAndValidateProject(rawJson: string): ParseProjectResult {
     if (typeof r.stalled === 'boolean') comp.stalled = r.stalled;
     const cv = sanitizeCustomValForKind(spec.kind, r.customValue);
     if (cv !== undefined) comp.customValue = cv;
+    if ((spec.kind === 'chassis' || spec.kind === 'deck') && r.customSize && typeof r.customSize === 'object') {
+      const cs = r.customSize as Record<string, unknown>;
+      if (typeof cs.w === 'number' && Number.isFinite(cs.w) && typeof cs.d === 'number' && Number.isFinite(cs.d)) {
+        comp.customSize = clampCarrierSizeWorld(spec.kind, cs.w, cs.d);
+      }
+    }
 
     components.push(comp);
   }

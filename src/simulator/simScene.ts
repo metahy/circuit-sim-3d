@@ -12,9 +12,15 @@ import {
 import { TraceBusHighlight } from './circuitTrace';
 import { getCatalogItem, getPinWorldXZ, PITCH, rotateGridOffset } from './catalog';
 import {
+  AXLE_HUB_LOCAL_Y,
+  CHASSIS_CLEARANCE_Y,
+  CHASSIS_PLATE_THICK,
+  getAxleWorldLength,
+  getCarrierDimensions,
   getGearHubLocalY,
   getGearOuterRadius,
   getGearTeeth,
+  resolveDeckPostPositions,
   solveDrivetrainRpm,
   VISUAL_OMEGA_SCALE
 } from './drivetrain';
@@ -33,6 +39,7 @@ import {
 } from './partMeshFactory';
 import { StudioEnvironment } from './studioEnv';
 import {
+  PlacementAidState,
   SceneRenderState,
   SimComponentInstance,
   SimFrameResult,
@@ -186,6 +193,19 @@ export class SimulatorScene3D {
   private scratchPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private frameSeenMats = new Set<THREE.Material>();
 
+  // Precision 3D placement aids (zero per-frame allocations; hidden whenever not dragging/nudging)
+  private aidGroup = new THREE.Group();
+  private aidLocalGrid!: THREE.LineSegments;
+  private aidFootprintLine!: THREE.LineLoop;
+  private aidFootprintLineMat!: THREE.LineBasicMaterial;
+  private aidFootprintFill!: THREE.Mesh;
+  private aidFootprintFillMat!: THREE.MeshBasicMaterial;
+  private aidCrossLine!: THREE.LineSegments;
+  private aidDropLine!: THREE.Line;
+  private aidDropRing!: THREE.Mesh;
+  private aidGuideLines: { line: THREE.Line; mat: THREE.LineBasicMaterial }[] = [];
+  private aidGearMeshMarker!: THREE.Group;
+
   // Smoke particle system for hot/burned components
   private smokePuffs: SmokePuff[] = [];
   private smokeGeo = new THREE.SphereGeometry(0.08, 8, 8);
@@ -224,6 +244,7 @@ export class SimulatorScene3D {
     this.studioEnv = new StudioEnvironment(this.scene, this.renderer);
     this.setupWorkplaneHelper();
     this.setupOverlayHelpers();
+    this.setupPlacementAidHelpers();
 
     this.scene.add(this.compRoot, this.wireRoot, this.fxRoot, this.busHighlightGroup, this.traceBusGroup);
 
@@ -272,6 +293,216 @@ export class SimulatorScene3D {
     this.workPlaneGroup.add(wpSheet, wpGrid);
     this.workPlaneGroup.visible = false;
     this.scene.add(this.workPlaneGroup);
+  }
+
+  private setupPlacementAidHelpers() {
+    // 1) Local fine 1-pitch (0.28) reference grid (12×12 cells) floating cleanly around the dragged part's footprint
+    const halfCells = 6;
+    const span = halfCells * PITCH;
+    const gridPts: number[] = [];
+    for (let i = -halfCells; i <= halfCells; i++) {
+      const c = i * PITCH;
+      gridPts.push(-span, 0, c, span, 0, c);
+      gridPts.push(c, 0, -span, c, 0, span);
+    }
+    const gridGeo = new THREE.BufferGeometry();
+    gridGeo.setAttribute('position', new THREE.Float32BufferAttribute(gridPts, 3));
+    this.aidLocalGrid = new THREE.LineSegments(
+      gridGeo,
+      new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.24, depthWrite: false })
+    );
+    this.aidLocalGrid.renderOrder = 20;
+
+    // 2) Unit footprint outline + soft translucent fill pad scaled to component's real world (w, d)
+    const fpGeo = new THREE.BufferGeometry();
+    fpGeo.setAttribute(
+      'position',
+      new THREE.Float32BufferAttribute([-0.5, 0, -0.5, 0.5, 0, -0.5, 0.5, 0, 0.5, -0.5, 0, 0.5], 3)
+    );
+    this.aidFootprintLineMat = new THREE.LineBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false
+    });
+    this.aidFootprintLine = new THREE.LineLoop(fpGeo, this.aidFootprintLineMat);
+    this.aidFootprintLine.renderOrder = 23;
+
+    const fillGeo = new THREE.PlaneGeometry(1, 1);
+    fillGeo.rotateX(-Math.PI / 2);
+    this.aidFootprintFillMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.09,
+      side: THREE.DoubleSide,
+      depthWrite: false
+    });
+    this.aidFootprintFill = new THREE.Mesh(fillGeo, this.aidFootprintFillMat);
+    this.aidFootprintFill.renderOrder = 21;
+
+    // 3) Center reticle crosshair
+    const crossGeo = new THREE.BufferGeometry();
+    crossGeo.setAttribute(
+      'position',
+      new THREE.Float32BufferAttribute([-0.22, 0, 0, 0.22, 0, 0, 0, 0, -0.22, 0, 0, 0.22], 3)
+    );
+    this.aidCrossLine = new THREE.LineSegments(
+      crossGeo,
+      new THREE.LineBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.95, depthWrite: false })
+    );
+    this.aidCrossLine.renderOrder = 24;
+
+    // 4) Vertical drop plumb-line & landing ring for elevated parts (eliminates 3D depth parallax!)
+    const dropGeo = new THREE.BufferGeometry();
+    dropGeo.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 0, 1, 0], 3));
+    this.aidDropLine = new THREE.Line(
+      dropGeo,
+      new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85, depthWrite: false })
+    );
+    this.aidDropLine.renderOrder = 24;
+    const dropRingGeo = new THREE.RingGeometry(0.06, 0.11, 20);
+    dropRingGeo.rotateX(-Math.PI / 2);
+    this.aidDropRing = new THREE.Mesh(
+      dropRingGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.9,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      })
+    );
+    this.aidDropRing.renderOrder = 24;
+
+    // 5) Pre-allocated Smart Guides pool (X & Z alignment lines)
+    for (let i = 0; i < 2; i++) {
+      const gGeo = new THREE.BufferGeometry();
+      gGeo.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 0, 0, 0], 3));
+      const gMat = new THREE.LineBasicMaterial({
+        color: 0x22d3ee,
+        transparent: true,
+        opacity: 0.92,
+        depthWrite: false
+      });
+      const gLine = new THREE.Line(gGeo, gMat);
+      gLine.renderOrder = 24;
+      gLine.visible = false;
+      this.aidGuideLines.push({ line: gLine, mat: gMat });
+      this.aidGroup.add(gLine);
+    }
+
+    // 6) 3D emerald gear-meshing contact beacon (visible from any orbit angle!)
+    this.aidGearMeshMarker = new THREE.Group();
+    const meshCore = new THREE.Mesh(
+      new THREE.SphereGeometry(0.055, 14, 12),
+      new THREE.MeshBasicMaterial({ color: 0x4ade80, transparent: true, opacity: 0.95, depthTest: false })
+    );
+    const meshHalo = new THREE.Mesh(
+      new THREE.RingGeometry(0.09, 0.145, 24),
+      new THREE.MeshBasicMaterial({
+        color: 0x4ade80,
+        transparent: true,
+        opacity: 0.88,
+        side: THREE.DoubleSide,
+        depthTest: false
+      })
+    );
+    meshHalo.rotation.x = -Math.PI / 2;
+    meshCore.renderOrder = 26;
+    meshHalo.renderOrder = 26;
+    this.aidGearMeshMarker.add(meshCore, meshHalo);
+    this.aidGearMeshMarker.visible = false;
+
+    this.aidGroup.add(
+      this.aidLocalGrid,
+      this.aidFootprintFill,
+      this.aidFootprintLine,
+      this.aidCrossLine,
+      this.aidDropLine,
+      this.aidDropRing,
+      this.aidGearMeshMarker
+    );
+    this.aidGroup.visible = false;
+    this.fxRoot.add(this.aidGroup);
+  }
+
+  /** Update or hide all 3D precision placement aids (zero allocations per call) */
+  setPlacementAid(aid: PlacementAidState | null) {
+    if (!aid) {
+      this.aidGroup.visible = false;
+      return;
+    }
+    this.aidGroup.visible = true;
+    const baseSurfaceY = aid.surfaceY + 0.012;
+    const accent = aid.axisLock ? 0xf59e0b : 0x38bdf8;
+
+    // Local 1-pitch reference grid (only in free space; hidden when snapped cleanly to breadboard holes)
+    this.aidLocalGrid.visible = !aid.onBoard;
+    if (!aid.onBoard) {
+      this.aidLocalGrid.position.set(
+        Math.round(aid.cx / PITCH) * PITCH,
+        aid.surfaceY + 0.006,
+        Math.round(aid.cz / PITCH) * PITCH
+      );
+    }
+
+    // Footprint projection outline + fill + center crosshair
+    this.aidFootprintLine.visible = !aid.onBoard;
+    this.aidFootprintFill.visible = !aid.onBoard;
+    this.aidCrossLine.visible = !aid.onBoard;
+    if (!aid.onBoard) {
+      const fw = Math.max(0.28, aid.w);
+      const fd = Math.max(0.28, aid.d);
+      this.aidFootprintLineMat.color.setHex(accent);
+      this.aidFootprintFillMat.color.setHex(accent);
+      this.aidFootprintLine.scale.set(fw, 1, fd);
+      this.aidFootprintLine.position.set(aid.cx, baseSurfaceY, aid.cz);
+      this.aidFootprintFill.scale.set(fw, 1, fd);
+      this.aidFootprintFill.position.set(aid.cx, baseSurfaceY - 0.002, aid.cz);
+      this.aidCrossLine.position.set(aid.cx, baseSurfaceY + 0.004, aid.cz);
+    }
+
+    // Vertical drop anchor line whenever component sits above the reference surface
+    const elevated = !aid.onBoard && aid.partY > aid.surfaceY + 0.04;
+    this.aidDropLine.visible = elevated;
+    this.aidDropRing.visible = elevated;
+    if (elevated) {
+      const attr = this.aidDropLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+      attr.setXYZ(0, aid.cx, baseSurfaceY, aid.cz);
+      attr.setXYZ(1, aid.cx, aid.partY, aid.cz);
+      attr.needsUpdate = true;
+      this.aidDropRing.position.set(aid.cx, baseSurfaceY + 0.003, aid.cz);
+    }
+
+    // Smart Guides alignment lines (up to 2: X and Z)
+    for (let i = 0; i < this.aidGuideLines.length; i++) {
+      const slot = this.aidGuideLines[i];
+      const g = aid.guides[i];
+      if (!g) {
+        slot.line.visible = false;
+        continue;
+      }
+      slot.line.visible = true;
+      slot.mat.color.setHex(g.color ?? 0x22d3ee);
+      const attr = slot.line.geometry.getAttribute('position') as THREE.BufferAttribute;
+      const gy = g.y + 0.016;
+      if (g.axis === 'x') {
+        attr.setXYZ(0, g.coord, gy, g.from);
+        attr.setXYZ(1, g.coord, gy, g.to);
+      } else {
+        attr.setXYZ(0, g.from, gy, g.coord);
+        attr.setXYZ(1, g.to, gy, g.coord);
+      }
+      attr.needsUpdate = true;
+    }
+
+    // Gear external meshing emerald beacon
+    if (aid.gearMeshPoint) {
+      this.aidGearMeshMarker.visible = true;
+      this.aidGearMeshMarker.position.set(aid.gearMeshPoint.x, aid.gearMeshPoint.y, aid.gearMeshPoint.z);
+    } else {
+      this.aidGearMeshMarker.visible = false;
+    }
   }
 
   /** Set active workplane elevation (updates BOTH the visible reference grid and default drag plane) */
@@ -583,11 +814,11 @@ export class SimulatorScene3D {
     return { x: node.group.position.x + rx, z: node.group.position.z + rz };
   }
 
-  /** Live visual dimensions (accounts for parametric spur-gear tooth resizing) */
+  /** Live visual dimensions (accounts for parametric gear teeth, axle length & resizable carriers) */
   private getCompVisualBox(node: Comp3DNode): { w: number; h: number; d: number; centerY: number } {
     const spec = getCatalogItem(node.modelId);
+    const comp = this.compDataMap.get(node.uid);
     if (spec.kind === 'gear') {
-      const comp = this.compDataMap.get(node.uid);
       const teeth = comp ? getGearTeeth(comp) : 24;
       const outerR = getGearOuterRadius(teeth);
       const outerD = outerR * 2;
@@ -597,6 +828,25 @@ export class SimulatorScene3D {
         d: outerD,
         centerY: node.baseY + getGearHubLocalY(teeth, node.baseY)
       };
+    }
+    if (spec.kind === 'axle') {
+      const rodLen = comp ? getAxleWorldLength(comp) : spec.size.d;
+      const h = Math.max(0.28, spec.size.h);
+      return { w: spec.size.w, h, d: rodLen, centerY: node.baseY + AXLE_HUB_LOCAL_Y };
+    }
+    if (spec.kind === 'chassis') {
+      const dims = comp ? getCarrierDimensions(comp) : { w: spec.size.w, d: spec.size.d };
+      return {
+        w: dims.w,
+        h: Math.max(0.28, CHASSIS_PLATE_THICK),
+        d: dims.d,
+        centerY: node.baseY + CHASSIS_CLEARANCE_Y + CHASSIS_PLATE_THICK * 0.5
+      };
+    }
+    if (spec.kind === 'deck') {
+      const dims = comp ? getCarrierDimensions(comp) : { w: spec.size.w, d: spec.size.d };
+      const h = Math.max(0.28, spec.size.h);
+      return { w: dims.w, h, d: dims.d, centerY: node.baseY + h * 0.5 };
     }
     const h = Math.max(0.28, spec.size.h);
     return { w: spec.size.w, h, d: spec.size.d, centerY: node.baseY + h * 0.5 };
@@ -682,7 +932,8 @@ export class SimulatorScene3D {
       const spec = getCatalogItem(comp.modelId);
       const baseY = resolveComponentBaseY(comp, boards);
       const isPluggedOnBoard = hasPinPluggedOnBoard(comp, boards);
-      const node = buildComponentNode(comp, spec, baseY, isPluggedOnBoard, this.assets, hitCollectors);
+      const deckPosts = spec.kind === 'deck' ? resolveDeckPostPositions(comp, components) : undefined;
+      const node = buildComponentNode(comp, spec, baseY, isPluggedOnBoard, this.assets, hitCollectors, deckPosts);
       const prev = prevCompState.get(comp.uid);
       if (prev) {
         if (prev.liftOffset && prev.liftOffset > 1e-4) {
@@ -724,10 +975,28 @@ export class SimulatorScene3D {
     const meshBox = new THREE.Box3();
     for (const comp of components) {
       const spec = getCatalogItem(comp.modelId);
-      if (spec.kind === 'breadboard' || spec.kind === 'chassis' || spec.kind === 'deck') continue;
+      if (spec.kind === 'breadboard' || spec.kind === 'chassis') continue;
       const node = this.compNodes.get(comp.uid);
       if (!node) continue;
       node.group.updateMatrixWorld(true);
+      if (spec.kind === 'deck') {
+        // Register each individual brass standoff as its own slender obstacle (leaving the bay underneath open for cross-layer routing!)
+        for (let i = 0; i < node.obstacleMeshes.length; i++) {
+          meshBox.setFromObject(node.obstacleMeshes[i]);
+          if (!meshBox.isEmpty()) {
+            this.wireObstacles.push({
+              uid: `${comp.uid}__post_${i}`,
+              minX: meshBox.min.x,
+              maxX: meshBox.max.x,
+              minY: meshBox.min.y,
+              maxY: meshBox.max.y,
+              minZ: meshBox.min.z,
+              maxZ: meshBox.max.z
+            });
+          }
+        }
+        continue;
+      }
       if (node.obstacleMeshes.length > 0) {
         compBox.makeEmpty();
         for (const m of node.obstacleMeshes) {
@@ -1993,7 +2262,7 @@ export class SimulatorScene3D {
         spec.kind === 'breadboard'
           ? camY < node.baseY - 0.04
           : spec.kind === 'chassis'
-            ? camY < node.baseY - 0.01
+            ? camY < node.baseY + CHASSIS_CLEARANCE_Y - 0.02
             : spec.kind === 'deck'
               ? camY < node.baseY + spec.size.h - 0.16
               : false;

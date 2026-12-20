@@ -4,11 +4,18 @@ import { BREADBOARD_400_HOLES, BREADBOARD_TOP_Y } from './breadboard';
 import { PITCH } from './catalog';
 import {
   AXLE_HUB_LOCAL_Y,
+  CHASSIS_CLEARANCE_Y,
+  CHASSIS_DECK_SURFACE_Y,
+  CHASSIS_PLATE_THICK,
   GEAR_MODULE,
+  getAxleWorldLength,
+  getCarrierDimensions,
+  getChassisLayout,
   getGearHubLocalY,
   getGearPitchRadius,
   getGearTeeth,
-  MOTOR_PINION_TEETH
+  getMotorPinionTeeth,
+  WHEEL_HUB_Y
 } from './drivetrain';
 import { SimComponentInstance, SimPartCatalogItem, SimWireInstance, WireEndpoint } from './types';
 import { buildOrthogonalWireCurve, WireObstacleBox } from './wireRouter';
@@ -1221,7 +1228,8 @@ export function buildComponentNode(
     boardHitMeshes: THREE.Object3D[];
     compHitMeshes: THREE.Object3D[];
     pinHitMeshes: THREE.Object3D[];
-  }
+  },
+  deckPosts?: { x: number; z: number }[]
 ): Comp3DNode {
   const group = new THREE.Group();
   group.position.set(comp.x, baseY, comp.z);
@@ -2222,60 +2230,82 @@ export function buildComponentNode(
     obstacleMeshes.push(shaft);
     motorShaft.add(shaft);
 
-    // Authentic 10-tooth brass drive pinion pressed onto motor shaft (meshes directly with gear-spur!)
-    const pinionThick = 0.2;
-    const pinionGeo = getCachedGeo(assets, `spur-gear:${MOTOR_PINION_TEETH}:${pinionThick.toFixed(3)}`, () =>
-      buildSpurGearGeometry(MOTOR_PINION_TEETH, pinionThick)
-    );
-    const pinion = new THREE.Mesh(
-      pinionGeo,
-      new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.28, metalness: 0.78 })
-    );
-    pinion.position.set(shaftLen * 0.22, 0, 0);
-    pinion.castShadow = true;
-    obstacleMeshes.push(pinion);
-    motorShaft.add(pinion);
+    // Customizable brass drive pinion (8..18T, default 10T) OR bare D-shaft (0 = direct drive!)
+    const pinionTeeth = getMotorPinionTeeth(comp);
+    if (pinionTeeth > 0) {
+      const pinionThick = 0.2;
+      const pinionGeo = getCachedGeo(assets, `spur-gear:${pinionTeeth}:${pinionThick.toFixed(3)}`, () =>
+        buildSpurGearGeometry(pinionTeeth, pinionThick)
+      );
+      const pinion = new THREE.Mesh(
+        pinionGeo,
+        new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.28, metalness: 0.78 })
+      );
+      pinion.position.set(shaftLen * 0.22, 0, 0);
+      pinion.castShadow = true;
+      obstacleMeshes.push(pinion);
+      motorShaft.add(pinion);
 
-    // Subtle dark rotation index dot on the pinion face so solo motor spinning stays unmistakably visible
-    const idxDot = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.032, 0.032, pinionThick + 0.02, 8),
-      new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.5 })
-    );
-    idxDot.rotation.z = Math.PI / 2;
-    idxDot.position.set(shaftLen * 0.22, 0.11, 0);
-    motorShaft.add(idxDot);
+      // Subtle dark rotation index dot on the pinion face so solo motor spinning stays unmistakably visible
+      const idxDot = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.032, 0.032, pinionThick + 0.02, 8),
+        new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.5 })
+      );
+      idxDot.rotation.z = Math.PI / 2;
+      idxDot.position.set(shaftLen * 0.22, Math.max(0.09, getGearPitchRadius(pinionTeeth) * 0.65), 0);
+      motorShaft.add(idxDot);
+    } else {
+      // Bare Ø2mm motor shaft: machined flat keyway stripe so rotation speed & direction remain clear at a glance
+      const keyStripe = new THREE.Mesh(
+        new THREE.BoxGeometry(shaftLen * 0.55, 0.024, 0.082),
+        new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.35 })
+      );
+      keyStripe.position.set(shaftLen * 0.14, 0.056, 0);
+      motorShaft.add(keyStripe);
+    }
     group.add(motorShaft);
   } else if (spec.kind === 'chassis') {
-    // True-scale 165mm × 105mm × 3mm 2WD Acrylic RC Car Chassis Deck
-    const hw = spec.size.w * 0.5;
-    const hd = spec.size.d * 0.5;
-    const cutX1 = -hw * 0.72;
-    const cutX2 = -hw * 0.20;
-    const cutInZ = hd * 0.72;
+    // Elevated parametric 2WD Acrylic RC Car Chassis Deck (bottom Y = 0.56 matching caster-wheel, top Y = 0.72)
+    // Wheel cutouts (2.32 × 0.80) always clear Ø65mm tires + treads; central slot clears rear-axle spur gears!
+    const { w, d } = getCarrierDimensions(comp);
+    const lay = getChassisLayout(w, d);
+    const { hw, hd, axleX, cutX1, cutX2, cutInZ, gearSlotX1, gearSlotX2, gearSlotHalfZ, bearingZ } = lay;
+    const noseChamferX = Math.min(0.76, hw * 0.28);
+    const noseChamferZ = Math.min(0.68, hd * 0.32);
 
-    const s = new THREE.Shape();
-    s.moveTo(-hw, -hd);
-    s.lineTo(cutX1, -hd);
-    s.lineTo(cutX1, -cutInZ);
-    s.lineTo(cutX2, -cutInZ);
-    s.lineTo(cutX2, -hd);
-    s.lineTo(hw * 0.72, -hd);
-    s.lineTo(hw, -hd * 0.62);
-    s.lineTo(hw, hd * 0.62);
-    s.lineTo(hw * 0.72, hd);
-    s.lineTo(cutX2, hd);
-    s.lineTo(cutX2, cutInZ);
-    s.lineTo(cutX1, cutInZ);
-    s.lineTo(cutX1, hd);
-    s.lineTo(-hw, hd);
-    s.closePath();
+    const deckGeo = getCachedGeo(assets, `chassis-deck2:${w.toFixed(2)}:${d.toFixed(2)}`, () => {
+      const s = new THREE.Shape();
+      s.moveTo(-hw, -hd);
+      s.lineTo(cutX1, -hd);
+      s.lineTo(cutX1, -cutInZ);
+      s.lineTo(cutX2, -cutInZ);
+      s.lineTo(cutX2, -hd);
+      s.lineTo(hw - noseChamferX, -hd);
+      s.lineTo(hw, -(hd - noseChamferZ));
+      s.lineTo(hw, hd - noseChamferZ);
+      s.lineTo(hw - noseChamferX, hd);
+      s.lineTo(cutX2, hd);
+      s.lineTo(cutX2, cutInZ);
+      s.lineTo(cutX1, cutInZ);
+      s.lineTo(cutX1, hd);
+      s.lineTo(-hw, hd);
+      s.closePath();
 
-    const deckGeo = getCachedGeo(assets, `chassis-deck:${spec.modelId}`, () => {
+      // Central drivetrain clearance window so rear-axle spur gears pass cleanly through the elevated plate
+      const hole = new THREE.Path();
+      hole.moveTo(gearSlotX1, -gearSlotHalfZ);
+      hole.lineTo(gearSlotX2, -gearSlotHalfZ);
+      hole.lineTo(gearSlotX2, gearSlotHalfZ);
+      hole.lineTo(gearSlotX1, gearSlotHalfZ);
+      hole.closePath();
+      s.holes.push(hole);
+
+      const bevel = 0.02;
       const g = new THREE.ExtrudeGeometry(s, {
-        depth: spec.size.h,
+        depth: CHASSIS_PLATE_THICK - bevel * 2,
         bevelEnabled: true,
-        bevelThickness: 0.03,
-        bevelSize: 0.03,
+        bevelThickness: bevel,
+        bevelSize: bevel,
         bevelSegments: 2
       });
       g.rotateX(-Math.PI / 2);
@@ -2293,21 +2323,61 @@ export function buildComponentNode(
         depthWrite: false
       })
     );
-    deck.position.set(0, 0.03, 0);
+    deck.position.set(0, CHASSIS_CLEARANCE_Y + 0.02, 0);
     deck.userData.isAcrylicPlate = true;
     trackBody(deck);
 
-    // Subtle mounting slot trim rails on deck
-    const railMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.35, metalness: 0.4 });
-    for (const rz of [-hd * 0.52, hd * 0.52]) {
-      const rail = new THREE.Mesh(new THREE.BoxGeometry(spec.size.w * 0.68, 0.03, 0.12), railMat);
-      rail.position.set(0.4, spec.size.h + 0.045, rz);
-      rail.userData.isCarrierTrim = true;
-      trackBody(rail, false);
+    // Subtle mounting slot trim rails along the solid forward bay (clear of wheel cutouts & drivetrain window)
+    const railStartX = cutX2 + 0.28;
+    const railEndX = hw - noseChamferX - 0.16;
+    const railLen = railEndX - railStartX;
+    if (railLen > 0.6) {
+      const railMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.35, metalness: 0.4 });
+      const railZ = Math.min(hd * 0.56, cutInZ - 0.24);
+      for (const rz of [-railZ, railZ]) {
+        const rail = new THREE.Mesh(new THREE.BoxGeometry(railLen, 0.026, 0.11), railMat);
+        rail.position.set((railStartX + railEndX) * 0.5, CHASSIS_DECK_SURFACE_Y + 0.013, rz);
+        rail.userData.isCarrierTrim = true;
+        trackBody(rail, false);
+      }
+    }
+
+    // Twin brushed-aluminum rear axle pillow-block bearing lugs aligned to WHEEL_HUB_Y (0.89)
+    const lugH = WHEEL_HUB_Y - CHASSIS_DECK_SURFACE_Y; // 0.17
+    const lugMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.28, metalness: 0.84 });
+    const lugGeo = getCachedGeo(assets, `chassis-bearing-lug:${lugH.toFixed(3)}`, () => {
+      const outerR = 0.145;
+      const boreR = 0.088;
+      const ls = new THREE.Shape();
+      ls.moveTo(-outerR, 0);
+      ls.lineTo(outerR, 0);
+      ls.lineTo(outerR, lugH);
+      ls.absarc(0, lugH, outerR, 0, Math.PI, false);
+      ls.closePath();
+      const bore = new THREE.Path();
+      bore.absarc(0, lugH, boreR, 0, Math.PI * 2, true);
+      ls.holes.push(bore);
+      const thick = 0.16;
+      const g = new THREE.ExtrudeGeometry(ls, {
+        depth: thick,
+        bevelEnabled: true,
+        bevelThickness: 0.01,
+        bevelSize: 0.01,
+        bevelSegments: 2
+      });
+      g.translate(0, 0, -thick * 0.5);
+      return toCreasedNormals(g, Math.PI / 3);
+    });
+    for (const sz of [-1, 1]) {
+      const lug = new THREE.Mesh(lugGeo, lugMat);
+      lug.position.set(axleX, CHASSIS_DECK_SURFACE_Y, sz * bearingZ);
+      lug.userData.isCarrierTrim = true;
+      trackBody(lug, false);
     }
   } else if (spec.kind === 'deck') {
-    // 2nd-tier Acrylic Standoff Deck supported by 4 gleaming brass hex standoffs!
-    const { w, h, d } = spec.size;
+    // 2nd-tier Acrylic Standoff Deck supported by 4 gleaming brass hex standoffs (supports custom W × D!)
+    const { w, d } = getCarrierDimensions(comp);
+    const h = spec.size.h;
     const plateT = 0.12;
     const legH = h - plateT;
     const plateY = legH + plateT * 0.5;
@@ -2326,7 +2396,7 @@ export function buildComponentNode(
     );
     plate.position.set(0, plateY, 0);
     plate.userData.isAcrylicPlate = true;
-    trackBody(plate);
+    trackBody(plate, true, false);
 
     // Subtle edge trim frame around the upper deck plate so its elevation reads unmistakably in 3D
     const trimMat = new THREE.MeshStandardMaterial({ color: 0x7dd3fc, roughness: 0.3, metalness: 0.35 });
@@ -2337,36 +2407,34 @@ export function buildComponentNode(
       trackBody(edge, false);
     }
 
-    // 4 Brass M3 hexagonal standoffs (kept separate so cross-layer wires pass cleanly underneath!)
-    // + 4 top stainless screw heads merged into 1 Draw Call
+    // 4 Brass M3 hexagonal standoffs (auto-tucked onto supporting chassis solid plate when mounted on a car!)
     const brassMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.86, roughness: 0.24 });
     const screwMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.92, roughness: 0.2 });
-    const pxOff = w * 0.5 - 0.36;
-    const pzOff = d * 0.5 - 0.32;
+    const defPx = Math.max(0.5, w * 0.5 - 0.38);
+    const defPz = Math.max(0.5, d * 0.5 - 0.38);
+    const posts =
+      deckPosts && deckPosts.length > 0
+        ? deckPosts
+        : [
+            { x: -defPx, z: -defPz },
+            { x: -defPx, z: defPz },
+            { x: defPx, z: -defPz },
+            { x: defPx, z: defPz }
+          ];
     const postGeo = getCachedGeo(assets, `deck-post:${legH.toFixed(3)}`, () =>
       new THREE.CylinderGeometry(0.11, 0.11, legH, 6)
     );
-    for (const sx of [-1, 1]) {
-      for (const sz of [-1, 1]) {
-        const post = new THREE.Mesh(postGeo, brassMat);
-        post.position.set(sx * pxOff, legH * 0.5, sz * pzOff);
-        trackBody(post);
-      }
+    const screwGeo = getCachedGeo(assets, 'deck-screw-cap', () =>
+      new THREE.CylinderGeometry(0.12, 0.12, 0.05, 12)
+    );
+    for (const pt of posts) {
+      const post = new THREE.Mesh(postGeo, brassMat);
+      post.position.set(pt.x, legH * 0.5, pt.z);
+      trackBody(post);
+      const screw = new THREE.Mesh(screwGeo, screwMat);
+      screw.position.set(pt.x, h + 0.02, pt.z);
+      group.add(screw);
     }
-    const screwsGeo = getCachedGeo(assets, `deck-screws:${pxOff.toFixed(3)}:${pzOff.toFixed(3)}:${h.toFixed(3)}`, () => {
-      const parts: THREE.BufferGeometry[] = [];
-      for (const sx of [-1, 1]) {
-        for (const sz of [-1, 1]) {
-          const g = new THREE.CylinderGeometry(0.12, 0.12, 0.05, 12);
-          g.translate(sx * pxOff, h + 0.02, sz * pzOff);
-          parts.push(g);
-        }
-      }
-      const merged = mergeGeometries(parts, false)!;
-      parts.forEach((g) => g.dispose());
-      return merged;
-    });
-    group.add(new THREE.Mesh(screwsGeo, screwMat));
   } else if (spec.kind === 'wheel') {
     // Refined Ø65mm × 26mm Rubber Drive Tire: curved rounded-shoulder LatheGeometry tire, recessed dish 5-spoke rim & hex hub nut!
     const rOuter = spec.size.h * 0.5;
@@ -2451,17 +2519,21 @@ export function buildComponentNode(
     rotorGroup.add(new THREE.Mesh(hubGeo, new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.92, roughness: 0.18 })));
     group.add(rotorGroup);
   } else if (spec.kind === 'axle') {
-    const rodLen = spec.size.d;
+    const rodLen = getAxleWorldLength(comp);
     const rodR = 0.075;
     rotorGroup = new THREE.Group();
     rotorGroup.position.set(0, AXLE_HUB_LOCAL_Y, 0);
     rotorAxis = 'z';
 
+    const rodGeo = getCachedGeo(assets, `axle-rod:${rodLen.toFixed(3)}`, () => {
+      const g = new THREE.CylinderGeometry(rodR, rodR, rodLen, 16);
+      g.rotateX(Math.PI / 2);
+      return g;
+    });
     const rod = new THREE.Mesh(
-      new THREE.CylinderGeometry(rodR, rodR, rodLen, 16),
+      rodGeo,
       new THREE.MeshStandardMaterial({ color: 0xdbeafe, metalness: 0.92, roughness: 0.18 })
     );
-    rod.rotation.x = Math.PI / 2;
     rod.castShadow = true;
     rod.userData = { hitKind: 'comp', compUid: comp.uid };
     hitCollectors.compHitMeshes.push(rod);
@@ -2472,7 +2544,7 @@ export function buildComponentNode(
 
     const collarsGeo = getCachedGeo(assets, `axle-collars:${rodLen.toFixed(3)}`, () => {
       const parts: THREE.BufferGeometry[] = [];
-      for (const cz of [-rodLen * 0.42, 0, rodLen * 0.42]) {
+      for (const cz of [-rodLen * 0.44, 0, rodLen * 0.44]) {
         const g = new THREE.CylinderGeometry(rodR * 1.6, rodR * 1.6, 0.11, 14);
         g.rotateX(Math.PI / 2);
         g.translate(0, 0, cz);

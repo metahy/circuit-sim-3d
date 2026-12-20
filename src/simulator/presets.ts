@@ -105,21 +105,22 @@ export const SIM_PRESETS: SimPreset[] = [
     summary: '一层底盘装电池、130 马达、齿轮车轴与轮胎；二层铜柱架装总开关与绿 LED 指示灯，立体跨层飞线供电！运行后点击二层开关可同时控制指示灯与一层车轮启停。',
     build: () => ({
       components: [
-        // Layer 1: Acrylic chassis + 2nd-tier brass standoff deck + battery + coaxial rear axle drivetrain
-        // Rear axle, 24T spur gear & left/right wheels are strictly coaxial along World Z at Y = 0.89!
-        // Transverse 130 motor (rotQuarter = 1, Z-axis shaft at Y = 0.61) meshes its 10T brass pinion cleanly into g1!
+        // Layer 1: Elevated 2WD Acrylic chassis (plate Y=0.56..0.72) + front ball caster + 2nd-tier brass deck + coaxial rear drivetrain
+        // Rear axle, 24T spur gear & left/right wheels sit strictly coaxial along World Z at X = -8*PITCH, Y = 0.89!
+        // Transverse 130 motor (rotQuarter = 1, Y = 0.72, shaft Y = 1.14) meshes its 10T brass pinion cleanly into g1 (dist = 0.613 vs ideal 0.612)!
         { uid: 'ch1', modelId: 'chassis-rc', x: 0, y: 0, z: 0, rotQuarter: 0 },
-        { uid: 'deck1', modelId: 'deck-upper', x: 0, y: 0.19, z: 0, rotQuarter: 0 },
-        { uid: 'bat1', modelId: 'bat-2s', x: 5 * PITCH, y: 0.19, z: 0, rotQuarter: 2 },
-        { uid: 'm1', modelId: 'motor-130', x: -3 * PITCH, y: 0.19, z: -1 * PITCH, rotQuarter: 1, stalled: false },
-        { uid: 'g1', modelId: 'gear-spur', x: -5 * PITCH, y: 0.43, z: 2 * PITCH, rotQuarter: 1, customValue: 24 },
-        { uid: 'ax1', modelId: 'axle-steel', x: -5 * PITCH, y: 0.75, z: 0, rotQuarter: 0 },
-        { uid: 'whL', modelId: 'wheel-rubber', x: -5 * PITCH, y: 0, z: -6 * PITCH, rotQuarter: 1 },
-        { uid: 'whR', modelId: 'wheel-rubber', x: -5 * PITCH, y: 0, z: 6 * PITCH, rotQuarter: 1 },
-        // Layer 2 (y = 1.75, sitting right on top of the upper acrylic deck!)
-        { uid: 'sw1', modelId: 'sw-kcd1', x: -5 * PITCH, y: 1.75, z: -2 * PITCH, rotQuarter: 0, switchClosed: true },
-        { uid: 'r1', modelId: 'res-220', x: 0, y: 1.75, z: -2 * PITCH, rotQuarter: 0 },
-        { uid: 'led1', modelId: 'led-green', x: 4 * PITCH, y: 1.75, z: -2 * PITCH, rotQuarter: 0 }
+        { uid: 'cast1', modelId: 'caster-wheel', x: 11 * PITCH, y: 0, z: 0, rotQuarter: 0 },
+        { uid: 'deck1', modelId: 'deck-upper', x: 0, y: 0.72, z: 0, rotQuarter: 0 },
+        { uid: 'bat1', modelId: 'bat-2s', x: 6 * PITCH, y: 0.72, z: 0, rotQuarter: 2 },
+        { uid: 'm1', modelId: 'motor-130', x: -6 * PITCH, y: 0.72, z: -2 * PITCH, rotQuarter: 1, stalled: false },
+        { uid: 'g1', modelId: 'gear-spur', x: -8 * PITCH, y: 0.43, z: 1 * PITCH, rotQuarter: 1, customValue: 24 },
+        { uid: 'ax1', modelId: 'axle-steel', x: -8 * PITCH, y: 0.75, z: 0, rotQuarter: 0, customValue: 125 },
+        { uid: 'whL', modelId: 'wheel-rubber', x: -8 * PITCH, y: 0, z: -8 * PITCH, rotQuarter: 1 },
+        { uid: 'whR', modelId: 'wheel-rubber', x: -8 * PITCH, y: 0, z: 8 * PITCH, rotQuarter: 1 },
+        // Layer 2 (y = 2.28, sitting right on top of the upper acrylic deck!)
+        { uid: 'sw1', modelId: 'sw-kcd1', x: -5 * PITCH, y: 2.28, z: -2 * PITCH, rotQuarter: 0, switchClosed: true },
+        { uid: 'r1', modelId: 'res-220', x: 0, y: 2.28, z: -2 * PITCH, rotQuarter: 0 },
+        { uid: 'led1', modelId: 'led-green', x: 5 * PITCH, y: 2.28, z: -2 * PITCH, rotQuarter: 0 }
       ],
       wires: [
         // Cross-layer: Layer 1 Battery+ -> Layer 2 Switch IN

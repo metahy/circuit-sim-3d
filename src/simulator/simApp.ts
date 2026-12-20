@@ -14,7 +14,21 @@ import {
   computeWireInspectTrace,
   InspectTraceResult
 } from './circuitTrace';
-import { AXLE_HUB_LOCAL_Y, GEAR_HUB_LOCAL_Y, getGearHubLocalY, getGearTeeth } from './drivetrain';
+import {
+  AXLE_HUB_LOCAL_Y,
+  CHASSIS_DECK_SURFACE_Y,
+  clampCarrierSizeWorld,
+  findAxleGearMeshPoint,
+  findExternalGearMeshSnap,
+  GEAR_HUB_LOCAL_Y,
+  getAxleWorldLength,
+  getCarrierDimensions,
+  getChassisLayout,
+  getGearHubLocalY,
+  getGearOuterRadius,
+  getGearTeeth,
+  WHEEL_HUB_Y
+} from './drivetrain';
 import { CircuitMNASolver } from './mnaSolver';
 import { SIM_PRESETS } from './presets';
 import {
@@ -28,6 +42,8 @@ import {
 import { SimulatorScene3D } from './simScene';
 import { ViewOrientationGizmo } from './viewGizmo';
 import {
+  PlacementAidState,
+  PlacementAlignGuide,
   SceneRenderState,
   SimComponentInstance,
   SimFrameResult,
@@ -75,6 +91,8 @@ type InteractionState =
       dragBaseY: number;
       localGrabY: number;
       grabOffset: { x: number; z: number };
+      shiftAxisLock: 'x' | 'z' | null;
+      shiftAnchor: { x: number; z: number } | null;
       downTime: number;
       holdRevealed: boolean;
       moved: boolean;
@@ -141,7 +159,61 @@ let palettePointerDrag: {
   moved: boolean;
   overCanvas: boolean;
   rotQuarter: number;
+  shiftAxisLock: 'x' | 'z' | null;
+  shiftAnchor: { x: number; z: number } | null;
 } | null = null;
+let nudgeAidTimer: number | null = null;
+
+function clearPlacementAid() {
+  if (nudgeAidTimer !== null) {
+    window.clearTimeout(nudgeAidTimer);
+    nudgeAidTimer = null;
+  }
+  simScene.setPlacementAid(null);
+}
+
+function showPlacementAid(aid: PlacementAidState | null, autoHideMs?: number) {
+  if (nudgeAidTimer !== null) {
+    window.clearTimeout(nudgeAidTimer);
+    nudgeAidTimer = null;
+  }
+  simScene.setPlacementAid(aid);
+  if (aid && autoHideMs && autoHideMs > 0) {
+    nudgeAidTimer = window.setTimeout(() => {
+      nudgeAidTimer = null;
+      simScene.setPlacementAid(null);
+    }, autoHideMs);
+  }
+}
+
+function applyShiftAxisLock(
+  rawX: number,
+  rawZ: number,
+  shiftKey: boolean,
+  holder: { shiftAxisLock: 'x' | 'z' | null; shiftAnchor: { x: number; z: number } | null },
+  fallbackAnchor?: { x: number; z: number }
+): { x: number; z: number; lock: 'x' | 'z' | null } {
+  if (!shiftKey) {
+    holder.shiftAxisLock = null;
+    holder.shiftAnchor = null;
+    return { x: rawX, z: rawZ, lock: null };
+  }
+  if (!holder.shiftAnchor) {
+    holder.shiftAnchor = fallbackAnchor ? { ...fallbackAnchor } : { x: rawX, z: rawZ };
+  }
+  const dx = rawX - holder.shiftAnchor.x;
+  const dz = rawZ - holder.shiftAnchor.z;
+  if (!holder.shiftAxisLock && Math.max(Math.abs(dx), Math.abs(dz)) >= 0.14) {
+    holder.shiftAxisLock = Math.abs(dx) >= Math.abs(dz) ? 'x' : 'z';
+  }
+  if (holder.shiftAxisLock === 'x') {
+    return { x: rawX, z: holder.shiftAnchor.z, lock: 'x' };
+  }
+  if (holder.shiftAxisLock === 'z') {
+    return { x: holder.shiftAnchor.x, z: rawZ, lock: 'z' };
+  }
+  return { x: rawX, z: rawZ, lock: null };
+}
 
 let uidCounter = 100;
 const nextUid = (prefix: string) => `${prefix}_${++uidCounter}`;
@@ -419,7 +491,9 @@ function syncPaletteUI() {
         lastY: e.clientY,
         moved: false,
         overCanvas: false,
-        rotQuarter: 0
+        rotQuarter: 0,
+        shiftAxisLock: null,
+        shiftAnchor: null
       };
     }
   });
@@ -504,13 +578,20 @@ function syncInspectorUI() {
         if (recordUndo && isEditFamily()) pushUndo();
         comp.customValue = value;
         const spec = getCatalogItem(comp.modelId);
-        if (spec.kind === 'battery' || spec.kind === 'gear') {
-          rebuildScene(); // Battery voltage label & parametric spur gear geometry update in 3D
+        if (spec.kind === 'battery' || spec.kind === 'gear' || spec.kind === 'axle' || spec.kind === 'motor') {
+          rebuildScene(); // Battery voltage label, parametric spur gear, steel axle length & motor pinion update in 3D
         } else {
           lastSimResult = solver.step(0.016, running, components, wires);
           scheduleAutosave();
           if (spec.kind !== 'potentiometer') syncInspectorUI();
         }
+      },
+      onChangeCustomSize: (comp, w, d) => {
+        const spec = getCatalogItem(comp.modelId);
+        if (spec.kind !== 'chassis' && spec.kind !== 'deck') return;
+        if (isEditFamily()) pushUndo();
+        comp.customSize = clampCarrierSizeWorld(spec.kind, w, d);
+        rebuildScene();
       },
       onChangeElevation: (comp, targetY) => tryChangeElevation(comp, targetY),
       onRotateSelected: (comp) => tryRotateComponent(comp),
@@ -579,6 +660,7 @@ function transitionTo(next: InteractionState) {
   }
   if (next.kind !== 'wiring' && next.kind !== 'replugging' && next.kind !== 'dragging-comp') {
     simScene.showBreadboardBusHighlights([]);
+    clearPlacementAid();
   }
 
   hoveredCompUid = null;
@@ -665,6 +747,7 @@ function liftAxleAndCoaxialGears(
   axle.y = targetAxleY;
 
   const [aAx, aAz] = rotateGridOffset(0, 1, axle.rotQuarter);
+  const axleHalfLen = getAxleWorldLength(axle) * 0.5;
   const oldAxleHubY = oldAxleY + AXLE_HUB_LOCAL_Y;
   for (const other of components) {
     if (other.uid === axle.uid) continue;
@@ -677,12 +760,164 @@ function liftAxleAndCoaxialGears(
     const axialProj = dx * aAx + dz * aAz;
     const perpDist = Math.hypot(dx - axialProj * aAx, dz - axialProj * aAz);
     const gHubY = (other.y ?? 0) + GEAR_HUB_LOCAL_Y;
-    if (perpDist <= 0.45 && Math.abs(axialProj) <= aSpec.size.d * 0.5 + 0.15 && Math.abs(gHubY - oldAxleHubY) <= 0.35) {
+    if (perpDist <= 0.45 && Math.abs(axialProj) <= axleHalfLen + 0.15 && Math.abs(gHubY - oldAxleHubY) <= 0.35) {
       if (recordOrigY && !recordOrigY.has(other.uid)) recordOrigY.set(other.uid, other.y ?? 0);
       other.y = targetHubY - GEAR_HUB_LOCAL_Y;
     }
   }
   return true;
+}
+
+function getCompFootprintXZ(
+  modelId: string,
+  comp: Pick<SimComponentInstance, 'modelId' | 'customValue' | 'customSize'> | undefined,
+  x: number,
+  z: number,
+  rotQuarter: number
+): { cx: number; cz: number; w: number; d: number } {
+  const spec = getCatalogItem(modelId);
+  let lw = spec.size.w;
+  let ld = spec.size.d;
+  if (spec.kind === 'axle') {
+    ld = getAxleWorldLength(comp ?? { customValue: undefined });
+  } else if (spec.kind === 'gear') {
+    ld = getGearOuterRadius(getGearTeeth({ uid: '', modelId, x, z, rotQuarter, customValue: comp?.customValue })) * 2;
+  } else if (spec.kind === 'chassis' || spec.kind === 'deck') {
+    const dims = comp ? getCarrierDimensions(comp) : { w: spec.size.w, d: spec.size.d };
+    lw = dims.w;
+    ld = dims.d;
+  }
+  const odd = ((rotQuarter % 2) + 2) % 2 === 1;
+  const [rbx, rbz] = spec.bodyCenter ? rotateGridOffset(spec.bodyCenter.x, spec.bodyCenter.z, rotQuarter) : [0, 0];
+  return {
+    cx: x + rbx,
+    cz: z + rbz,
+    w: odd ? ld : lw,
+    d: odd ? lw : ld
+  };
+}
+
+function isSeatedOnChassisDeck(comp: SimComponentInstance): boolean {
+  const kind = getCatalogItem(comp.modelId).kind;
+  const cy = comp.y ?? 0;
+  if (kind === 'chassis' || kind === 'wheel' || kind === 'caster') return false;
+  if (Math.abs(cy - CHASSIS_DECK_SURFACE_Y) > 0.08) return false;
+  return components.some((ch) => {
+    if (ch.uid === comp.uid || getCatalogItem(ch.modelId).kind !== 'chassis') return false;
+    const dims = getCarrierDimensions(ch);
+    const odd = ((ch.rotQuarter % 2) + 2) % 2 === 1;
+    const hw = (odd ? dims.d : dims.w) * 0.5 + 0.1;
+    const hd = (odd ? dims.w : dims.d) * 0.5 + 0.1;
+    return Math.abs(comp.x - ch.x) <= hw && Math.abs(comp.z - ch.z) <= hd;
+  });
+}
+
+function computeSmartAlignGuides(
+  modelId: string,
+  selfComp: Pick<SimComponentInstance, 'modelId' | 'customValue' | 'customSize'> | undefined,
+  x: number,
+  y: number,
+  z: number,
+  rotQuarter: number,
+  surfaceY: number,
+  carrierUid: string | null,
+  ignoreCompUid: string | undefined,
+  tol: number,
+  axisLock: 'x' | 'z' | null
+): { dx: number; dz: number; guides: PlacementAlignGuide[] } {
+  const fp = getCompFootprintXZ(modelId, selfComp, x, z, rotQuarter);
+  let bestDx = tol + 1;
+  let bestXGuide: PlacementAlignGuide | null = null;
+  let bestDz = tol + 1;
+  let bestZGuide: PlacementAlignGuide | null = null;
+
+  for (const other of components) {
+    if (other.uid === ignoreCompUid) continue;
+    const oSpec = getCatalogItem(other.modelId);
+    const isCarrierCenter =
+      (oSpec.kind === 'chassis' || oSpec.kind === 'deck') &&
+      (carrierUid === other.uid || carrierUid === null);
+    if (!isCarrierCenter) {
+      if (oSpec.kind === 'breadboard') continue;
+      if (Math.abs((other.y ?? 0) - y) > 0.85) continue;
+    }
+    const ofp = getCompFootprintXZ(other.modelId, other, other.x, other.z, other.rotQuarter);
+    const guideColor = isCarrierCenter ? 0xf59e0b : 0x22d3ee;
+
+    if (axisLock !== 'z') {
+      const diffX = ofp.cx - fp.cx;
+      if (Math.abs(diffX) <= tol && Math.abs(diffX) < Math.abs(bestDx)) {
+        bestDx = diffX;
+        bestXGuide = {
+          axis: 'x',
+          coord: ofp.cx,
+          from: Math.min(fp.cz - fp.d * 0.5, ofp.cz - ofp.d * 0.5) - 0.4,
+          to: Math.max(fp.cz + fp.d * 0.5, ofp.cz + ofp.d * 0.5) + 0.4,
+          y: surfaceY,
+          color: guideColor
+        };
+      }
+    }
+    if (axisLock !== 'x') {
+      const diffZ = ofp.cz - fp.cz;
+      if (Math.abs(diffZ) <= tol && Math.abs(diffZ) < Math.abs(bestDz)) {
+        bestDz = diffZ;
+        bestZGuide = {
+          axis: 'z',
+          coord: ofp.cz,
+          from: Math.min(fp.cx - fp.w * 0.5, ofp.cx - ofp.w * 0.5) - 0.4,
+          to: Math.max(fp.cx + fp.w * 0.5, ofp.cx + ofp.w * 0.5) + 0.4,
+          y: surfaceY,
+          color: guideColor
+        };
+      }
+    }
+  }
+
+  const guides: PlacementAlignGuide[] = [];
+  if (bestXGuide) guides.push(bestXGuide);
+  if (bestZGuide) guides.push(bestZGuide);
+  return {
+    dx: bestXGuide ? bestDx : 0,
+    dz: bestZGuide ? bestDz : 0,
+    guides
+  };
+}
+
+function findCarrierSurfaceAt(
+  x: number,
+  z: number,
+  preferredY: number,
+  specKind: string,
+  ignoreCompUid?: string
+): { carrier: SimComponentInstance; surfaceY: number } | null {
+  let best: { carrier: SimComponentInstance; surfaceY: number } | null = null;
+  let bestDist = Infinity;
+  for (const carrier of components) {
+    if (carrier.uid === ignoreCompUid) continue;
+    const cSpec = getCatalogItem(carrier.modelId);
+    if (cSpec.deckSurfaceY === undefined) continue;
+    if (specKind === 'deck' && cSpec.kind === 'deck') continue;
+    const dims = getCarrierDimensions(carrier);
+    const odd = ((carrier.rotQuarter % 2) + 2) % 2 === 1;
+    const hw = (odd ? dims.d : dims.w) * 0.5;
+    const hd = (odd ? dims.w : dims.d) * 0.5;
+    if (Math.abs(x - carrier.x) <= hw && Math.abs(z - carrier.z) <= hd) {
+      const surfaceY = (carrier.y ?? 0) + cSpec.deckSurfaceY;
+      const eligible =
+        cSpec.kind === 'chassis'
+          ? preferredY <= CHASSIS_DECK_SURFACE_Y + 0.35
+          : Math.abs(surfaceY - preferredY) <= 0.95;
+      if (eligible) {
+        const dist = Math.abs(surfaceY - preferredY);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = { carrier, surfaceY };
+        }
+      }
+    }
+  }
+  return best;
 }
 
 function computeSnappedPlacement(
@@ -691,14 +926,16 @@ function computeSnappedPlacement(
   worldZ: number,
   preferredY = activeWorkLayer * LAYER_HEIGHT,
   ignoreCompUid?: string,
-  rotQuarter = 0
+  rotQuarter = 0,
+  axisLock: 'x' | 'z' | null = null
 ) {
   const spec = getCatalogItem(modelId);
+  const selfComp = ignoreCompUid ? components.find((c) => c.uid === ignoreCompUid) : undefined;
   const boards = components.filter(
     (c) => getCatalogItem(c.modelId).kind === 'breadboard' && c.uid !== ignoreCompUid
   );
-  let x = snapCoord(worldX);
-  let z = snapCoord(worldZ);
+  let x = axisLock === 'z' ? worldX : snapCoord(worldX);
+  let z = axisLock === 'x' ? worldZ : snapCoord(worldZ);
   let y = preferredY;
   let ghostY = preferredY;
   let outRotQuarter = ((rotQuarter % 4) + 4) % 4;
@@ -707,11 +944,10 @@ function computeSnappedPlacement(
   let snapHint = '';
   let liftAxle: { uid: string; targetHubY: number } | null = null;
   let matedAxleUid: string | null = null;
+  let gearMeshPoint: { x: number; y: number; z: number } | null = null;
+  const guides: PlacementAlignGuide[] = [];
 
-  // 1) Breadboard placement on the SAME layer (matching Dupont plug feel!):
-  //    - Snap ONLY when every pin lands on an actual breadboard hole.
-  //    - Over holeless breadboard zones (center trough, rail gaps, plastic edge), do NOT snap to holeless grid
-  //      cells; instead float smoothly with the pointer (lifted above the board) with zero highlight clutter!
+  // 1) Breadboard placement on the SAME layer (matching Dupont plug feel!)
   if (spec.kind !== 'breadboard' && boards.length > 0) {
     const sameLayerBoards = boards.filter((b) => Math.abs(preferredY - (b.y ?? 0)) <= 0.45);
     if (sameLayerBoards.length > 0) {
@@ -742,7 +978,6 @@ function computeSnappedPlacement(
           }
         }
         if (!snappedValid) {
-          // Check whether any pin at the continuous cursor position still hovers over a breadboard's plastic body
           let hoveredBoardTopY: number | null = null;
           let hoveredBoardY = preferredY;
           for (const p of spec.pins) {
@@ -755,7 +990,6 @@ function computeSnappedPlacement(
             }
           }
           if (hoveredBoardTopY !== null) {
-            // Glide smoothly with pointer above the breadboard without snapping into holeless gaps!
             x = worldX;
             z = worldZ;
             y = hoveredBoardY;
@@ -764,7 +998,6 @@ function computeSnappedPlacement(
           }
         }
       } else {
-        // Pinless part dragged across a breadboard: keep it seated on the board top
         const over = findBreadboardAtXZ(sameLayerBoards, x, z, preferredY);
         if (over) {
           y = over.board.y ?? 0;
@@ -774,14 +1007,21 @@ function computeSnappedPlacement(
     }
   }
 
-  // 2) Coaxial drivetrain auto-alignment (auto-rotates & aligns axes bi-directionally across wheel <-> axle <-> gear!):
-  //    - Spur gears near a steel axle -> auto-rotate & lock coaxially (lifting a low grounded axle up into the gear hub!)
-  //    - Steel axles near a wheel or gear -> auto-rotate, align coaxially & lift to wheel/gear hub height
-  //    - Wheels near a steel axle -> auto-rotate, align coaxially & lift a grounded axle + coaxial gears up into wheel hub!
+  const canStackOnDeckBase =
+    !onBoard &&
+    !overHolelessBoard &&
+    spec.kind !== 'chassis' &&
+    spec.kind !== 'wheel' &&
+    spec.kind !== 'caster' &&
+    spec.kind !== 'axle';
+
+  // 2) Mechanical magnetic alignment (skipped when user explicitly holds Shift axis-lock for straight linear travel):
+  //    - Coaxial wheel <-> axle <-> gear
+  //    - Axle -> chassis rear bearing bore & Wheel -> chassis wheel cutout center
+  //    - Motor pinion <-> spur gear external radial meshing (exact pitch-circle separation!)
   let snappedToDrivetrain = false;
-  if (!onBoard && !overHolelessBoard && spec.kind === 'gear') {
-    const draggingGear = ignoreCompUid ? components.find((c) => c.uid === ignoreCompUid) : undefined;
-    const gearTeeth = getGearTeeth(draggingGear ?? { uid: '', modelId, x, z, rotQuarter: outRotQuarter });
+  if (!onBoard && !overHolelessBoard && axisLock === null && spec.kind === 'gear') {
+    const gearTeeth = getGearTeeth(selfComp ?? { uid: '', modelId, x, z, rotQuarter: outRotQuarter });
     const minGearHubY = getGearHubLocalY(gearTeeth, 0);
     for (const other of components) {
       if (other.uid === ignoreCompUid) continue;
@@ -792,7 +1032,7 @@ function computeSnappedPlacement(
       const dz = z - other.z;
       const axialProj = dx * aAx + dz * aAz;
       const perpDist = Math.hypot(dx - axialProj * aAx, dz - axialProj * aAz);
-      if (perpDist <= 0.65 && Math.abs(axialProj) <= oSpec.size.d * 0.5 + 0.15) {
+      if (perpDist <= 0.65 && Math.abs(axialProj) <= getAxleWorldLength(other) * 0.5 + 0.15) {
         const [gAx, gAz] = rotateGridOffset(1, 0, outRotQuarter);
         if (Math.abs(gAx * aAx + gAz * aAz) < 0.95) outRotQuarter = (outRotQuarter + 1) % 4;
         x = other.x + axialProj * aAx;
@@ -803,7 +1043,6 @@ function computeSnappedPlacement(
           ghostY = y;
           snapHint = '已自动同轴套入车轴';
         } else {
-          // Grounded axle sits lower than the gear's own hub -> keep gear cleanly on desk and lift the axle through its center!
           y = 0;
           ghostY = 0;
           matedAxleUid = other.uid;
@@ -811,11 +1050,53 @@ function computeSnappedPlacement(
           snapHint = '已同轴套入车轴（车轴将自动抬升穿入齿轮中心）';
         }
         snappedToDrivetrain = true;
+        // Also check if sliding along the axle aligns coaxially with a nearby motor pinion!
+        const axleMesh = findAxleGearMeshPoint(
+          modelId,
+          selfComp?.customValue,
+          x,
+          y,
+          z,
+          outRotQuarter,
+          components,
+          ignoreCompUid
+        );
+        if (axleMesh) {
+          x = axleMesh.x;
+          z = axleMesh.z;
+          gearMeshPoint = axleMesh.meshPoint;
+          snapHint = axleMesh.hint;
+        }
         break;
       }
     }
-  } else if (!onBoard && !overHolelessBoard && spec.kind === 'axle') {
-    // Check wheels first (highest hub priority), then fall back to spur gears
+    if (!snappedToDrivetrain) {
+      const preDeck = findCarrierSurfaceAt(x, z, preferredY, spec.kind, ignoreCompUid);
+      const gearTestY = preDeck ? preDeck.surfaceY : y;
+      const meshSnap = findExternalGearMeshSnap(
+        'gear',
+        modelId,
+        selfComp?.customValue,
+        x,
+        gearTestY,
+        z,
+        outRotQuarter,
+        components,
+        ignoreCompUid
+      );
+      if (meshSnap) {
+        x = meshSnap.x;
+        z = meshSnap.z;
+        y = gearTestY;
+        ghostY = gearTestY;
+        outRotQuarter = meshSnap.rotQuarter;
+        gearMeshPoint = meshSnap.meshPoint;
+        snapHint = meshSnap.hint;
+        snappedToDrivetrain = true;
+      }
+    }
+  } else if (!onBoard && !overHolelessBoard && axisLock === null && spec.kind === 'axle') {
+    const axleHalfLen = getAxleWorldLength(selfComp ?? { customValue: undefined }) * 0.5;
     for (const targetKind of ['wheel', 'gear'] as const) {
       if (snappedToDrivetrain) break;
       for (const other of components) {
@@ -828,7 +1109,7 @@ function computeSnappedPlacement(
         const axialProj = dx * tAx + dz * tAz;
         const perpDist = Math.hypot(dx - axialProj * tAx, dz - axialProj * tAz);
         const maxPerp = targetKind === 'wheel' ? 0.85 : 0.7;
-        const maxAxial = spec.size.d * 0.5 + (targetKind === 'wheel' ? 0.45 : 0.25);
+        const maxAxial = axleHalfLen + (targetKind === 'wheel' ? 0.45 : 0.25);
         if (perpDist <= maxPerp && Math.abs(axialProj) <= maxAxial) {
           const [aAx, aAz] = rotateGridOffset(0, 1, outRotQuarter);
           if (Math.abs(aAx * tAx + aAz * tAz) < 0.95) outRotQuarter = (outRotQuarter + 1) % 4;
@@ -849,7 +1130,30 @@ function computeSnappedPlacement(
         }
       }
     }
-  } else if (!onBoard && !overHolelessBoard && spec.kind === 'wheel') {
+    // Snap axle directly into a nearby RC chassis rear bearing bore!
+    if (!snappedToDrivetrain) {
+      for (const ch of components) {
+        if (ch.uid === ignoreCompUid) continue;
+        if (getCatalogItem(ch.modelId).kind !== 'chassis') continue;
+        const dims = getCarrierDimensions(ch);
+        const lay = getChassisLayout(dims.w, dims.d);
+        const invRot = (4 - ((ch.rotQuarter % 4) + 4) % 4) % 4;
+        const [lx, lz] = rotateGridOffset(x - ch.x, z - ch.z, invRot);
+        if (Math.abs(lx - lay.axleX) <= 0.72 && Math.abs(lz) <= lay.hd + 0.5) {
+          const snapLz = Math.abs(lz) <= 0.55 ? 0 : lz;
+          const [wx, wz] = rotateGridOffset(lay.axleX, snapLz, ch.rotQuarter);
+          x = ch.x + wx;
+          z = ch.z + wz;
+          outRotQuarter = ((ch.rotQuarter % 2) + 2) % 2; // Axle runs along chassis Z
+          y = Math.max(0, (ch.y ?? 0) + WHEEL_HUB_Y - AXLE_HUB_LOCAL_Y);
+          ghostY = y;
+          snappedToDrivetrain = true;
+          snapHint = '已自动穿入底盘后桥轴承孔';
+          break;
+        }
+      }
+    }
+  } else if (!onBoard && !overHolelessBoard && axisLock === null && spec.kind === 'wheel') {
     for (const other of components) {
       if (other.uid === ignoreCompUid) continue;
       const oSpec = getCatalogItem(other.modelId);
@@ -859,7 +1163,7 @@ function computeSnappedPlacement(
       const dz = z - other.z;
       const axialProj = dx * aAx + dz * aAz;
       const perpDist = Math.hypot(dx - axialProj * aAx, dz - axialProj * aAz);
-      if (perpDist <= 0.85 && Math.abs(axialProj) <= oSpec.size.d * 0.5 + 0.45) {
+      if (perpDist <= 0.85 && Math.abs(axialProj) <= getAxleWorldLength(other) * 0.5 + 0.45) {
         const [wAx, wAz] = rotateGridOffset(1, 0, outRotQuarter);
         if (Math.abs(wAx * aAx + wAz * aAz) < 0.95) outRotQuarter = (outRotQuarter + 1) % 4;
         x = other.x + axialProj * aAx;
@@ -879,41 +1183,117 @@ function computeSnappedPlacement(
         break;
       }
     }
-  }
-
-  // 3) Auto-stack onto carrier decks (acrylic chassis / 2nd-tier standoff deck) matching the current layer!
-  const canStackOnDeck =
-    !onBoard &&
-    !overHolelessBoard &&
-    !snappedToDrivetrain &&
-    spec.kind !== 'chassis' &&
-    spec.kind !== 'wheel' &&
-    spec.kind !== 'caster' &&
-    spec.kind !== 'axle';
-  if (canStackOnDeck) {
-    let bestSurfaceY: number | null = null;
-    for (const carrier of components) {
-      if (carrier.uid === ignoreCompUid) continue;
-      const cSpec = getCatalogItem(carrier.modelId);
-      if (cSpec.deckSurfaceY === undefined) continue;
-      if (spec.kind === 'deck' && cSpec.kind === 'deck') continue;
-      const odd = ((carrier.rotQuarter % 2) + 2) % 2 === 1;
-      const hw = (odd ? cSpec.size.d : cSpec.size.w) * 0.5;
-      const hd = (odd ? cSpec.size.w : cSpec.size.d) * 0.5;
-      if (Math.abs(x - carrier.x) <= hw && Math.abs(z - carrier.z) <= hd) {
-        const surfaceY = (carrier.y ?? 0) + cSpec.deckSurfaceY;
-        if (Math.abs(surfaceY - preferredY) <= 0.45) {
-          if (bestSurfaceY === null || surfaceY > bestSurfaceY) bestSurfaceY = surfaceY;
+    // Snap wheel cleanly into a nearby chassis left/right wheel cutout!
+    if (!snappedToDrivetrain) {
+      for (const ch of components) {
+        if (ch.uid === ignoreCompUid) continue;
+        if (getCatalogItem(ch.modelId).kind !== 'chassis') continue;
+        const dims = getCarrierDimensions(ch);
+        const lay = getChassisLayout(dims.w, dims.d);
+        const invRot = (4 - ((ch.rotQuarter % 4) + 4) % 4) % 4;
+        const [lx, lz] = rotateGridOffset(x - ch.x, z - ch.z, invRot);
+        const sideSign = lz >= 0 ? 1 : -1;
+        const idealZ = sideSign * (lay.cutInZ + 0.44);
+        if (Math.hypot(lx - lay.axleX, lz - idealZ) <= 0.82) {
+          const [wx, wz] = rotateGridOffset(lay.axleX, idealZ, ch.rotQuarter);
+          x = ch.x + wx;
+          z = ch.z + wz;
+          outRotQuarter = (ch.rotQuarter + 1) % 4; // Wheel axle parallel to chassis Z
+          y = 0;
+          ghostY = 0;
+          snappedToDrivetrain = true;
+          snapHint = '已自动对准底盘轮槽中心';
+          break;
         }
       }
     }
-    if (bestSurfaceY !== null) {
-      y = bestSurfaceY;
-      ghostY = bestSurfaceY;
+  } else if (!onBoard && !overHolelessBoard && axisLock === null && spec.kind === 'motor') {
+    const preDeck = findCarrierSurfaceAt(x, z, preferredY, spec.kind, ignoreCompUid);
+    const motorTestY = preDeck ? preDeck.surfaceY : y;
+    const meshSnap = findExternalGearMeshSnap(
+      'motor',
+      modelId,
+      selfComp?.customValue,
+      x,
+      motorTestY,
+      z,
+      outRotQuarter,
+      components,
+      ignoreCompUid
+    );
+    if (meshSnap) {
+      x = meshSnap.x;
+      z = meshSnap.z;
+      y = motorTestY;
+      ghostY = motorTestY;
+      outRotQuarter = meshSnap.rotQuarter;
+      gearMeshPoint = meshSnap.meshPoint;
+      snapHint = meshSnap.hint;
+      snappedToDrivetrain = true;
     }
   }
 
-  return { x, y, ghostY, z, rotQuarter: outRotQuarter, onBoard, overHolelessBoard, snapHint, liftAxle, matedAxleUid };
+  // 3) Auto-stack onto carrier decks (acrylic chassis / 2nd-tier standoff deck) matching the current layer!
+  let carrierMatch: { carrier: SimComponentInstance; surfaceY: number } | null = null;
+  if (canStackOnDeckBase && !snappedToDrivetrain) {
+    carrierMatch = findCarrierSurfaceAt(x, z, preferredY, spec.kind, ignoreCompUid);
+    if (carrierMatch) {
+      y = carrierMatch.surfaceY;
+      ghostY = carrierMatch.surfaceY;
+    }
+  } else if (canStackOnDeckBase) {
+    carrierMatch = findCarrierSurfaceAt(x, z, preferredY, spec.kind, ignoreCompUid);
+  }
+
+  // 4) Smart Guides alignment in free 3D space (mild magnetic alignment to peer component centers & carrier centerlines)
+  const surfaceY = onBoard || overHolelessBoard ? ghostY : carrierMatch ? carrierMatch.surfaceY : 0;
+  if (!onBoard && !overHolelessBoard && !snappedToDrivetrain) {
+    const aligned = computeSmartAlignGuides(
+      modelId,
+      selfComp,
+      x,
+      y,
+      z,
+      outRotQuarter,
+      surfaceY,
+      carrierMatch?.carrier.uid ?? '',
+      ignoreCompUid,
+      0.16,
+      axisLock
+    );
+    if (aligned.dx !== 0) x = Number((x + aligned.dx).toFixed(4));
+    if (aligned.dz !== 0) z = Number((z + aligned.dz).toFixed(4));
+    guides.push(...aligned.guides);
+  }
+
+  // 5) Build precision 3D placement aid snapshot (consumed zero-alloc by simScene.setPlacementAid)
+  const finalFp = getCompFootprintXZ(modelId, selfComp, x, z, outRotQuarter);
+  const aid: PlacementAidState = {
+    cx: finalFp.cx,
+    cz: finalFp.cz,
+    w: finalFp.w,
+    d: finalFp.d,
+    partY: y,
+    surfaceY,
+    onBoard: onBoard || overHolelessBoard,
+    axisLock,
+    guides,
+    gearMeshPoint
+  };
+
+  return {
+    x,
+    y,
+    ghostY,
+    z,
+    rotQuarter: outRotQuarter,
+    onBoard,
+    overHolelessBoard,
+    snapHint,
+    liftAxle,
+    matedAxleUid,
+    aid
+  };
 }
 
 function quickPlacePart(modelId: string) {
@@ -1356,10 +1736,11 @@ function cancelPalettePointerDrag() {
   updatePaletteDragPill(null);
   simScene.setPlacementGhost(null);
   simScene.showBreadboardBusHighlights([]);
+  clearPlacementAid();
   statusHoverEl.textContent = '';
 }
 
-function updatePalettePointerGhost(clientX: number, clientY: number) {
+function updatePalettePointerGhost(clientX: number, clientY: number, shiftKey = false) {
   const drag = palettePointerDrag;
   if (!drag) return;
   const rect = canvasWrap.getBoundingClientRect();
@@ -1374,6 +1755,7 @@ function updatePalettePointerGhost(clientX: number, clientY: number) {
     const spec = getCatalogItem(drag.modelId);
     simScene.setPlacementGhost(null);
     simScene.showBreadboardBusHighlights([]);
+    clearPlacementAid();
     updatePaletteDragPill(`🧲 ${spec.shortName}`, clientX, clientY);
     document.body.style.cursor = 'grabbing';
     statusHoverEl.textContent = `拖入中央 3D 工作台摆放【${spec.shortName}】（Esc / 右键取消）`;
@@ -1383,14 +1765,16 @@ function updatePalettePointerGhost(clientX: number, clientY: number) {
   // Inside 3D canvas: hide sidebar pill immediately so only the pure 3D model + pins follow the cursor!
   updatePaletteDragPill(null);
   updateNDCFromClient(clientX, clientY);
-  const targetXZ = getPaletteDragTargetXZ(pointerNDC, drag.modelId, drag.rotQuarter);
+  const rawXZ = getPaletteDragTargetXZ(pointerNDC, drag.modelId, drag.rotQuarter);
+  const locked = applyShiftAxisLock(rawXZ.x, rawXZ.z, shiftKey, drag);
   const pos = computeSnappedPlacement(
     drag.modelId,
-    targetXZ.x,
-    targetXZ.z,
+    locked.x,
+    locked.z,
     activeWorkLayer * LAYER_HEIGHT,
     undefined,
-    drag.rotQuarter
+    drag.rotQuarter,
+    locked.lock
   );
   const boards = components.filter((c) => getCatalogItem(c.modelId).kind === 'breadboard');
   const check = checkCompPinOccupancy(drag.modelId, pos.x, pos.y, pos.z, pos.rotQuarter);
@@ -1410,17 +1794,19 @@ function updatePalettePointerGhost(clientX: number, clientY: number) {
     ghostState,
     pos.onBoard || pos.overHolelessBoard
   );
+  showPlacementAid(pos.aid);
   document.body.style.cursor = check.hasOccupiedConflict ? 'not-allowed' : 'grabbing';
+  const lockSuffix = locked.lock ? ` · 🔒锁定${locked.lock.toUpperCase()}轴` : '';
   if (pos.overHolelessBoard) {
     statusHoverEl.textContent = '';
   } else if (check.hasOccupiedConflict) {
     statusHoverEl.textContent = `⛔ 无法放置：${check.conflictMessage}，请对准绿圈空孔或移至桌面`;
   } else if (pos.snapHint) {
-    statusHoverEl.textContent = `🧲 ${pos.snapHint}（按 R 旋转）`;
+    statusHoverEl.textContent = `🧲 ${pos.snapHint}（按 R 旋转${lockSuffix}）`;
   } else if (check.busTargets.length > 0) {
     statusHoverEl.textContent = `松手插入面包板: ${check.busTargets.map((b) => b.holeId).join(' / ')}（按 R 旋转）`;
   } else {
-    statusHoverEl.textContent = `松手放置【${getCatalogItem(drag.modelId).shortName}】（按 R 旋转 / Esc 取消）`;
+    statusHoverEl.textContent = `松手放置【${getCatalogItem(drag.modelId).shortName}】（R 旋转 · Shift 锁轴${lockSuffix}）`;
   }
 }
 
@@ -1436,7 +1822,7 @@ window.addEventListener('pointermove', (e) => {
     paletteAside.classList.add('is-dragging');
     setPaletteTooltipSuppressed(true);
   }
-  updatePalettePointerGhost(e.clientX, e.clientY);
+  updatePalettePointerGhost(e.clientX, e.clientY, e.shiftKey);
 });
 
 window.addEventListener('pointerdown', (e) => {
@@ -1456,6 +1842,7 @@ window.addEventListener('pointerup', (e) => {
   updatePaletteDragPill(null);
   simScene.setPlacementGhost(null);
   simScene.showBreadboardBusHighlights([]);
+  clearPlacementAid();
   statusHoverEl.textContent = '';
 
   if (!isEditFamily()) return;
@@ -1466,14 +1853,16 @@ window.addEventListener('pointerup', (e) => {
   if (e.button !== 0 || !drag.overCanvas) return;
 
   updateNDCFromClient(e.clientX, e.clientY);
-  const targetXZ = getPaletteDragTargetXZ(pointerNDC, drag.modelId, drag.rotQuarter);
+  const rawXZ = getPaletteDragTargetXZ(pointerNDC, drag.modelId, drag.rotQuarter);
+  const locked = applyShiftAxisLock(rawXZ.x, rawXZ.z, e.shiftKey, drag);
   const pos = computeSnappedPlacement(
     drag.modelId,
-    targetXZ.x,
-    targetXZ.z,
+    locked.x,
+    locked.z,
     activeWorkLayer * LAYER_HEIGHT,
     undefined,
-    drag.rotQuarter
+    drag.rotQuarter,
+    locked.lock
   );
   const spec = getCatalogItem(drag.modelId);
   const check = checkCompPinOccupancy(drag.modelId, pos.x, pos.y, pos.z, pos.rotQuarter);
@@ -1629,9 +2018,9 @@ domEl.addEventListener('pointerdown', (e) => {
         if (comp) {
           const cy = comp.y ?? 0;
           const compKind = getCatalogItem(comp.modelId).kind;
-          // For ground-tier axles/gears, use 0 as base drag plane so dragging away from wheels/axles lowers them back cleanly
+          // Ground-tier axles/gears & parts seated on an elevated chassis deck fall cleanly back to desk (Y = 0) when dragged off
           const dragBaseY =
-            (compKind === 'axle' || compKind === 'gear') && cy < 0.9 ? 0 : cy;
+            ((compKind === 'axle' || compKind === 'gear') && cy < 0.9) || isSeatedOnChassisDeck(comp) ? 0 : cy;
           // Lock the drag plane to the exact 3D height of the clicked spot so there is ZERO parallax jump!
           const startOnBoard = getComponentPluggedHoles(comp).some((p) => p.holeId !== null);
           const startSurfaceY = cy + (startOnBoard ? BREADBOARD_TOP_Y : 0);
@@ -1651,6 +2040,8 @@ domEl.addEventListener('pointerdown', (e) => {
             dragBaseY,
             localGrabY,
             grabOffset: { x: comp.x - grabPt.x, z: comp.z - grabPt.z },
+            shiftAxisLock: null,
+            shiftAnchor: null,
             downTime: performance.now(),
             holdRevealed: false,
             moved: false,
@@ -1769,13 +2160,21 @@ domEl.addEventListener('pointermove', (e) => {
           }
           const dragPt =
             simScene.raycastPlaneAtY(pointerNDC, targetSurfaceY + state.localGrabY) ?? hit.groundPt;
-          const pos = computeSnappedPlacement(
-            comp.modelId,
+          const locked = applyShiftAxisLock(
             dragPt.x + state.grabOffset.x,
             dragPt.z + state.grabOffset.z,
+            e.shiftKey,
+            state,
+            { x: comp.x, z: comp.z }
+          );
+          const pos = computeSnappedPlacement(
+            comp.modelId,
+            locked.x,
+            locked.z,
             state.dragBaseY,
             comp.uid,
-            state.origRotQuarter
+            state.origRotQuarter,
+            locked.lock
           );
           const moveThreshold = pos.overHolelessBoard ? 0.025 : 1e-4;
           let liftedAny = false;
@@ -1805,6 +2204,8 @@ domEl.addEventListener('pointermove', (e) => {
             comp.rotQuarter = pos.rotQuarter;
             rebuildScene();
           }
+          showPlacementAid(pos.aid);
+          const lockSuffix = locked.lock ? ` · 🔒锁定${locked.lock.toUpperCase()}轴` : '';
           if (pos.overHolelessBoard) {
             state.isOverHoleless = true;
             state.hasConflict = false;
@@ -1818,11 +2219,11 @@ domEl.addEventListener('pointermove', (e) => {
             if (check.hasOccupiedConflict) {
               statusHoverEl.textContent = `⛔ 无法落脚：${check.conflictMessage}（松手将回弹原位）`;
             } else if (pos.snapHint) {
-              statusHoverEl.textContent = `🧲 ${pos.snapHint}`;
+              statusHoverEl.textContent = `🧲 ${pos.snapHint}${lockSuffix}`;
             } else if (check.busTargets.length > 0) {
               statusHoverEl.textContent = `落孔预览: ${check.busTargets.map((p) => p.holeId).join(' / ')}（橙圈落脚，绿圈空闲，红圈已占）`;
             } else {
-              statusHoverEl.textContent = '';
+              statusHoverEl.textContent = locked.lock ? `🔒 已锁定 ${locked.lock.toUpperCase()} 轴平移（松开 Shift 恢复自由移动）` : '';
             }
           }
         }
@@ -2184,6 +2585,7 @@ domEl.addEventListener('pointerup', (e) => {
     state = { kind: 'edit-idle' };
     simScene.setDragPlaneY(null);
     simScene.showBreadboardBusHighlights([]);
+    clearPlacementAid();
     domEl.style.cursor = 'grab';
     if (wasMoved) {
       const comp = components.find((c) => c.uid === draggedUid);
@@ -2446,6 +2848,124 @@ window.addEventListener('keyup', (e) => {
   if (e.key === 'Alt') endAltPeek();
 });
 
+const _nudgeCamDir = new THREE.Vector3();
+
+function nudgeSelectedComponent(code: string, fineStep = false) {
+  if (!selectedCompUid || state.kind !== 'edit-idle') return;
+  const comp = components.find((c) => c.uid === selectedCompUid);
+  if (!comp) return;
+
+  // Quantize camera horizontal forward vector to the nearest world cardinal axis so Arrow keys ALWAYS match screen view!
+  simScene.camera.getWorldDirection(_nudgeCamDir);
+  let fwdX = 0;
+  let fwdZ = -1;
+  if (Math.abs(_nudgeCamDir.x) >= Math.abs(_nudgeCamDir.z)) {
+    fwdX = _nudgeCamDir.x >= 0 ? 1 : -1;
+    fwdZ = 0;
+  } else {
+    fwdX = 0;
+    fwdZ = _nudgeCamDir.z >= 0 ? 1 : -1;
+  }
+  const rightX = -fwdZ;
+  const rightZ = fwdX;
+
+  let dirX = 0;
+  let dirZ = 0;
+  if (code === 'ArrowUp') {
+    dirX = fwdX;
+    dirZ = fwdZ;
+  } else if (code === 'ArrowDown') {
+    dirX = -fwdX;
+    dirZ = -fwdZ;
+  } else if (code === 'ArrowRight') {
+    dirX = rightX;
+    dirZ = rightZ;
+  } else if (code === 'ArrowLeft') {
+    dirX = -rightX;
+    dirZ = -rightZ;
+  } else {
+    return;
+  }
+
+  const spec = getCatalogItem(comp.modelId);
+  const wasOnBoard = getComponentPluggedHoles(comp).some((p) => p.holeId !== null);
+  const step = wasOnBoard ? PITCH : fineStep ? PITCH * 0.5 : PITCH;
+  const nextX = Number((comp.x + dirX * step).toFixed(4));
+  const nextZ = Number((comp.z + dirZ * step).toFixed(4));
+
+  // Keep breadboard components strictly on valid unoccupied holes
+  const cy = comp.y ?? 0;
+  const onChassisDeck = isSeatedOnChassisDeck(comp);
+  const basePrefY = onChassisDeck ? 0 : cy;
+
+  const boards = components.filter((c) => getCatalogItem(c.modelId).kind === 'breadboard' && c.uid !== comp.uid);
+  if (spec.pins.length > 0 && boards.length > 0) {
+    const overBoard = spec.pins.some((p) => {
+      const wp = getPinWorldXZ(nextX, nextZ, comp.rotQuarter, p.gx, p.gz);
+      return findBreadboardAtXZ(boards, wp.x, wp.z, basePrefY) !== null;
+    });
+    if (overBoard) {
+      const check = checkCompPinOccupancy(comp.modelId, nextX, basePrefY, nextZ, comp.rotQuarter, comp.uid);
+      if (check.hasConflict) {
+        statusModeEl.textContent = check.hasOccupiedConflict
+          ? `⛔ 微调受阻：${check.conflictMessage}`
+          : '⛔ 目标位置位于面包板无孔槽区，已停止微调';
+        return;
+      }
+    }
+  }
+
+  // Resolve deck stacking elevation + brief 3D visual placement aid feedback
+  let nextY = cy;
+  let surfaceY = 0;
+  let carrierUid: string | null = null;
+  const canStack =
+    spec.kind !== 'chassis' &&
+    spec.kind !== 'wheel' &&
+    spec.kind !== 'caster' &&
+    spec.kind !== 'axle' &&
+    spec.kind !== 'breadboard';
+  if (canStack) {
+    const carrier = findCarrierSurfaceAt(nextX, nextZ, basePrefY, spec.kind, comp.uid);
+    if (carrier) {
+      nextY = carrier.surfaceY;
+      surfaceY = carrier.surfaceY;
+      carrierUid = carrier.carrier.uid;
+    } else if (onChassisDeck) {
+      nextY = 0;
+      surfaceY = 0;
+    }
+  }
+
+  pushUndo();
+  comp.x = nextX;
+  comp.y = nextY;
+  comp.z = nextZ;
+  rebuildScene();
+
+  const nowOnBoard = getComponentPluggedHoles(comp).some((p) => p.holeId !== null);
+  const fp = getCompFootprintXZ(comp.modelId, comp, nextX, nextZ, comp.rotQuarter);
+  const aligned = nowOnBoard
+    ? { dx: 0, dz: 0, guides: [] as PlacementAlignGuide[] }
+    : computeSmartAlignGuides(comp.modelId, comp, nextX, nextY, nextZ, comp.rotQuarter, surfaceY, carrierUid, comp.uid, 0.03, null);
+  showPlacementAid(
+    {
+      cx: fp.cx,
+      cz: fp.cz,
+      w: fp.w,
+      d: fp.d,
+      partY: nextY,
+      surfaceY,
+      onBoard: nowOnBoard,
+      axisLock: null,
+      guides: aligned.guides,
+      gearMeshPoint: null
+    },
+    750
+  );
+  statusHoverEl.textContent = `⌨️ 微调【${spec.shortName}】→ (${(nextX / PITCH).toFixed(1)}, ${(nextZ / PITCH).toFixed(1)}) 格${fineStep ? ' · 半格精调' : '（Shift+方向键半格精调）'}`;
+}
+
 window.addEventListener('keydown', (e) => {
   const tag = (e.target as HTMLElement)?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
@@ -2524,7 +3044,16 @@ window.addEventListener('keydown', (e) => {
 
   if (e.code === 'KeyR' && palettePointerDrag?.moved) {
     palettePointerDrag.rotQuarter = (palettePointerDrag.rotQuarter + 1) % 4;
-    updatePalettePointerGhost(palettePointerDrag.lastX, palettePointerDrag.lastY);
+    updatePalettePointerGhost(palettePointerDrag.lastX, palettePointerDrag.lastY, e.shiftKey);
+    return;
+  }
+  if (
+    (e.code === 'ArrowUp' || e.code === 'ArrowDown' || e.code === 'ArrowLeft' || e.code === 'ArrowRight') &&
+    selectedCompUid &&
+    state.kind === 'edit-idle'
+  ) {
+    e.preventDefault();
+    nudgeSelectedComponent(e.code, e.shiftKey);
     return;
   }
   if (e.code === 'KeyR' && selectedCompUid && state.kind === 'edit-idle') {
