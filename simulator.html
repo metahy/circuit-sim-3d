@@ -15,9 +15,10 @@
       </div>
 
       <div class="tb-center">
-        <div class="mode-switch" title="切换 编辑(E) / 观察(V) 模式，也可按 Tab 切换">
+        <div class="mode-switch" title="切换 编辑(E) / 检查(I) / 执行(P) 模式，按 Tab 顺次切换">
           <button id="btn-mode-edit" class="mode-seg active">✏️ 编辑 <kbd>E</kbd></button>
-          <button id="btn-mode-view" class="mode-seg">👀 观察 <kbd>V</kbd></button>
+          <button id="btn-mode-inspect" class="mode-seg mode-inspect">🔬 检查 <kbd>I</kbd></button>
+          <button id="btn-mode-play" class="mode-seg mode-play">🎮 执行 <kbd>P</kbd></button>
         </div>
         <div class="tb-divider"></div>
         <button id="btn-run" class="tb-btn run-btn">▶ 运行仿真</button>
@@ -86,14 +87,14 @@
           <h3>点击任意元器件或导线</h3>
           <p>查看实时电压、电流、功耗、温度（°C）与故障诊断；可调电阻值、拨动开关或模拟马达堵转。</p>
           <div class="insp-shortcuts">
-            <div><kbd>E / V</kbd> 切换 编辑 / 观察（Tab 快速切换）</div>
+            <div><kbd>E / I / P</kbd> 切换 编辑 / 检查 / 执行（Tab 循环切换）</div>
+            <div><kbd>检查模式 I</kbd> 点击元件看电学 1 跳连接，点击导线追踪等电位网络</div>
+            <div><kbd>执行模式 P</kbd> 纯净实景自动通电，点击开关/马达直接触发操作</div>
             <div><kbd>点击左侧导线</kbd> 自动透视，连续点两点连线（Esc/右键/点空白结束）</div>
             <div><kbd>拖动杜邦插头</kbd> 直接拔起改插（同孔防重插）</div>
-            <div><kbd>R</kbd> 旋转选中元件 90°</div>
-            <div><kbd>[ / ]</kbd> 升降选中元件所在层（支持跨层飞线）</div>
+            <div><kbd>R</kbd> 旋转选中元件 90° ｜ <kbd>[ / ]</kbd> 升降元件所在层</div>
             <div><kbd>按住 Alt</kbd> 瞬时透视并高亮鼠标下元件的导通孔</div>
-            <div><kbd>Delete</kbd> 删除选中元件或导线</div>
-            <div><kbd>Ctrl + Z</kbd> 撤销</div>
+            <div><kbd>Delete</kbd> 删除选中 ｜ <kbd>Ctrl + Z</kbd> 撤销</div>
           </div>
         </div>
         <div id="insp-content" class="insp-content hidden"></div>

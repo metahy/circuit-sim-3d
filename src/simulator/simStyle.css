@@ -168,6 +168,16 @@ body,
   box-shadow: 0 2px 8px rgba(2, 132, 199, 0.45);
 }
 
+.mode-seg.mode-inspect.active {
+  background: #0891b2;
+  box-shadow: 0 2px 8px rgba(8, 145, 178, 0.45);
+}
+
+.mode-seg.mode-play.active {
+  background: #16a34a;
+  box-shadow: 0 2px 8px rgba(22, 163, 74, 0.45);
+}
+
 .mode-seg.wire-active {
   background: #d97706;
   color: #ffffff;

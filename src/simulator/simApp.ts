@@ -46,7 +46,8 @@ type ResolvedTarget = {
 };
 
 type InteractionState =
-  | { kind: 'view' }
+  | { kind: 'inspect' }
+  | { kind: 'play' }
   | { kind: 'edit-idle' }
   | { kind: 'wire-focus'; wireUid: string }
   | {
@@ -138,7 +139,8 @@ const solver = new CircuitMNASolver();
 let lastSimResult: SimFrameResult = solver.step(0.016, false, [], []);
 
 const btnModeEdit = document.getElementById('btn-mode-edit') as HTMLButtonElement;
-const btnModeView = document.getElementById('btn-mode-view') as HTMLButtonElement;
+const btnModeInspect = document.getElementById('btn-mode-inspect') as HTMLButtonElement;
+const btnModePlay = document.getElementById('btn-mode-play') as HTMLButtonElement;
 const paletteAside = document.querySelector('.sim-palette') as HTMLElement;
 const btnRun = document.getElementById('btn-run') as HTMLButtonElement;
 const btnRepair = document.getElementById('btn-repair') as HTMLButtonElement;
@@ -168,7 +170,11 @@ const updateAlertBanner = createAlertStackUpdater(alertStack);
 // 3. State Transition Helpers & UI Sync
 // ============================================================================
 function isEditFamily(): boolean {
-  return state.kind !== 'view';
+  return state.kind !== 'inspect' && state.kind !== 'play';
+}
+
+function isOperableKind(kind: string): boolean {
+  return kind === 'switch' || kind === 'motor';
 }
 
 function setWorkLayer(layerIdx: number) {
@@ -310,7 +316,7 @@ function syncPaletteUI() {
 }
 
 function refreshInspectTrace() {
-  if (state.kind !== 'view') {
+  if (state.kind !== 'inspect') {
     activeInspectTrace = null;
     simScene.setTraceBusHighlights([], components);
     return;
@@ -341,10 +347,10 @@ function refreshInspectTrace() {
   } else if (activeInspectTrace?.mode === 'component') {
     const comp = components.find((c) => c.uid === selectedCompUid);
     const name = comp ? getCatalogItem(comp.modelId).shortName : '元器件';
-    statusModeEl.textContent = `🔎 正在追踪【${name}】的电学 1 跳向外连接（铜条与通路实色，相邻元件轻微淡化）｜ 点空白/Esc 恢复全景`;
+    statusModeEl.textContent = `🔎 正在检查【${name}】的电学 1 跳向外连接（铜条与通路实色，相邻元件轻微淡化）｜ 点空白/Esc 恢复全景`;
   } else {
     statusModeEl.textContent =
-      '👀 观察模式 (V)：点击元件看上下游直连 ｜ 点击导线高亮整条等电位网络（再点一次仅看单线）｜ 点开关直接通断';
+      '🔬 检查模式 (I)：点击元件看上下游连接与探针 ｜ 点击导线高亮等电位网络（再点一次仅看单线）';
   }
 }
 
@@ -354,9 +360,9 @@ function syncInspectorUI() {
     inspEmpty,
     inspContent,
     {
-      isReadOnlyView: state.kind === 'view',
-      selectedCompUid,
-      selectedWireUid,
+      isReadOnlyView: state.kind === 'inspect' || state.kind === 'play',
+      selectedCompUid: state.kind === 'play' ? null : selectedCompUid,
+      selectedWireUid: state.kind === 'play' ? null : selectedWireUid,
       wireTraceMode,
       inspectTrace: activeInspectTrace,
       components,
@@ -423,11 +429,12 @@ function transitionTo(next: InteractionState) {
   hoveredPlug = null;
 
   // Sync topbar mode pills, layer switcher & palette dim state
-  const isView = next.kind === 'view';
-  btnModeEdit.classList.toggle('active', !isView);
-  btnModeView.classList.toggle('active', isView);
-  paletteAside.classList.toggle('view-muted', isView);
-  layerSwitchEl?.classList.toggle('view-muted', isView);
+  const isReadOnly = next.kind === 'inspect' || next.kind === 'play';
+  btnModeEdit.classList.toggle('active', !isReadOnly);
+  btnModeInspect.classList.toggle('active', next.kind === 'inspect');
+  btnModePlay.classList.toggle('active', next.kind === 'play');
+  paletteAside.classList.toggle('view-muted', isReadOnly);
+  layerSwitchEl?.classList.toggle('view-muted', isReadOnly);
 
   if (next.kind === 'wire-focus') {
     selectedWireUid = next.wireUid;
@@ -439,10 +446,17 @@ function transitionTo(next: InteractionState) {
     wireTraceMode = 'net';
     statusModeEl.textContent =
       '✏️ 编辑模式 (E)：拖拽摆放元件 ｜ 点左侧「杜邦导线」连续连线 ｜ 直接拖动杜邦插头改接';
-  } else if (next.kind === 'view') {
+  } else if (next.kind === 'inspect') {
     wireTraceMode = 'net';
     statusModeEl.textContent =
-      '👀 观察模式 (V)：点击元件看上下游直连 ｜ 点击导线高亮整条等电位网络（再点一次仅看单线）｜ 点开关直接通断';
+      '🔬 检查模式 (I)：点击元件看上下游连接与探针 ｜ 点击导线高亮等电位网络（再点一次仅看单线）';
+  } else if (next.kind === 'play') {
+    selectedCompUid = null;
+    selectedWireUid = null;
+    wireTraceMode = 'net';
+    if (!running) setRunning(true);
+    statusModeEl.textContent =
+      '🎮 执行模式 (P)：纯净实景运行中（点击开关/马达直接触发操作，点击其他区域不淡化，自由旋转观察）';
   }
 
   if (prevKind === 'wiring' || next.kind === 'wiring') {
@@ -698,7 +712,8 @@ function deleteSelected() {
 }
 
 btnModeEdit.addEventListener('click', () => transitionTo({ kind: 'edit-idle' }));
-btnModeView.addEventListener('click', () => transitionTo({ kind: 'view' }));
+btnModeInspect.addEventListener('click', () => transitionTo({ kind: 'inspect' }));
+btnModePlay.addEventListener('click', () => transitionTo({ kind: 'play' }));
 btnRun.addEventListener('click', () => setRunning(!running));
 btnRepair.addEventListener('click', () => {
   solver.repairBurnedComponents();
@@ -1056,7 +1071,8 @@ domEl.addEventListener('pointerdown', (e) => {
       return;
     }
 
-    case 'view':
+    case 'inspect':
+    case 'play':
       domEl.style.cursor = 'grabbing';
       return;
 
@@ -1126,7 +1142,7 @@ domEl.addEventListener('pointermove', (e) => {
       return;
     }
 
-    case 'view': {
+    case 'inspect': {
       hoveredCompUid = null;
       hoveredWireUid = null;
       hoveredPlug = null;
@@ -1157,14 +1173,46 @@ domEl.addEventListener('pointermove', (e) => {
         const uid = hit.compHits[0].object.userData.compUid as string;
         const comp = components.find((c) => c.uid === uid);
         const spec = comp ? getCatalogItem(comp.modelId) : null;
+        const isSelectedSwitch = spec?.kind === 'switch' && selectedCompUid === uid;
         statusHoverEl.textContent = spec
-          ? `${spec.shortName}${spec.kind === 'switch' ? ' · 点击切换通断并追踪支路' : ' · 点击查看参数与向外连接'}`
+          ? isSelectedSwitch
+            ? `${spec.shortName}（当前 ${comp?.switchClosed !== false ? 'ON' : 'OFF'}）· 再点一次切换通断`
+            : `${spec.shortName} · 点击检查参数与上下游连接`
           : '';
         domEl.style.cursor = 'pointer';
       } else {
         statusHoverEl.textContent = '';
         domEl.style.cursor = 'grab';
       }
+      return;
+    }
+
+    case 'play': {
+      hoveredCompUid = null;
+      hoveredWireUid = null;
+      hoveredPlug = null;
+      simScene.showBreadboardBusHighlights([]);
+      setWireTargetUI(null);
+      if ((e.buttons & 1) !== 0) {
+        domEl.style.cursor = 'grabbing';
+        return;
+      }
+      if (hit.compHits.length > 0) {
+        const uid = hit.compHits[0].object.userData.compUid as string;
+        const comp = components.find((c) => c.uid === uid);
+        const spec = comp ? getCatalogItem(comp.modelId) : null;
+        if (comp && spec && isOperableKind(spec.kind)) {
+          if (spec.kind === 'switch') {
+            statusHoverEl.textContent = `${spec.shortName}（当前 ${comp.switchClosed !== false ? 'ON' : 'OFF'}）· 点击切换通断`;
+          } else if (spec.kind === 'motor') {
+            statusHoverEl.textContent = `${spec.shortName}（${comp.stalled ? '堵转中' : '自由转动'}）· 点击${comp.stalled ? '松开恢复' : '模拟堵转'}`;
+          }
+          domEl.style.cursor = 'pointer';
+          return;
+        }
+      }
+      statusHoverEl.textContent = '';
+      domEl.style.cursor = 'grab';
       return;
     }
 
@@ -1396,11 +1444,11 @@ domEl.addEventListener('pointerup', (e) => {
       }
       return;
     }
-    // Short click (< 260ms) selects / toggles switch; long-press hold (>= 260ms) was just peeking at pins!
+    // Short click (< 260ms): 1st click selects only; clicking an already-selected switch toggles ON/OFF!
     const comp = components.find((c) => c.uid === draggedUid);
     if (comp) {
       const spec = getCatalogItem(comp.modelId);
-      if (holdDurationMs < 260 && spec.kind === 'switch' && (selectedCompUid === draggedUid || running)) {
+      if (holdDurationMs < 260 && spec.kind === 'switch' && selectedCompUid === draggedUid) {
         comp.switchClosed = !(comp.switchClosed !== false);
       }
       selectedCompUid = draggedUid;
@@ -1442,13 +1490,18 @@ domEl.addEventListener('pointerup', (e) => {
   }
 
   // Restore open cursor after releasing orbit drag
-  domEl.style.cursor = state.kind === 'wiring' ? 'crosshair' : state.kind === 'view' ? 'grab' : 'default';
+  domEl.style.cursor =
+    state.kind === 'wiring'
+      ? 'crosshair'
+      : state.kind === 'inspect' || state.kind === 'play'
+        ? 'grab'
+        : 'default';
 
   const moveDist = Math.hypot(e.clientX - pointerDownScreen.x, e.clientY - pointerDownScreen.y);
   if (moveDist > 6) return; // Camera orbit drag
 
   switch (state.kind) {
-    case 'view': {
+    case 'inspect': {
       if (hit.wireHits.length > 0 && (hit.compHits.length === 0 || hit.wireHits[0].distance <= hit.compHits[0].distance + 0.1)) {
         const clickedWireUid = hit.wireHits[0].object.userData.wireUid as string;
         if (selectedWireUid === clickedWireUid) {
@@ -1465,7 +1518,8 @@ domEl.addEventListener('pointerup', (e) => {
         const uid = hit.compHits[0].object.userData.compUid as string;
         const comp = components.find((c) => c.uid === uid);
         if (comp) {
-          if (getCatalogItem(comp.modelId).kind === 'switch') {
+          // Unified with Edit mode: 1st click selects to inspect; clicking an already-selected switch toggles ON/OFF!
+          if (getCatalogItem(comp.modelId).kind === 'switch' && selectedCompUid === uid) {
             comp.switchClosed = !(comp.switchClosed !== false);
           }
           selectedCompUid = uid;
@@ -1478,6 +1532,26 @@ domEl.addEventListener('pointerup', (e) => {
         wireTraceMode = 'net';
       }
       syncInspectorUI();
+      return;
+    }
+
+    case 'play': {
+      // Pure distraction-free physical interaction: zero dimming, zero highlights, zero selection!
+      // Clicking an operable component (switch / motor stall) triggers its physical action directly.
+      if (hit.compHits.length > 0) {
+        const uid = hit.compHits[0].object.userData.compUid as string;
+        const comp = components.find((c) => c.uid === uid);
+        if (comp) {
+          const spec = getCatalogItem(comp.modelId);
+          if (spec.kind === 'switch') {
+            comp.switchClosed = !(comp.switchClosed !== false);
+            statusHoverEl.textContent = `${spec.shortName} 已切换为 ${comp.switchClosed !== false ? '闭合 ON' : '断开 OFF'}`;
+          } else if (spec.kind === 'motor') {
+            comp.stalled = !comp.stalled;
+            statusHoverEl.textContent = `${spec.shortName}：${comp.stalled ? '🧱 已模拟堵转' : '⚙️ 已恢复自由转动'}`;
+          }
+        }
+      }
       return;
     }
 
@@ -1597,7 +1671,9 @@ window.addEventListener('keydown', (e) => {
 
   if (e.code === 'Tab') {
     e.preventDefault();
-    transitionTo(state.kind === 'view' ? { kind: 'edit-idle' } : { kind: 'view' });
+    if (state.kind === 'inspect') transitionTo({ kind: 'play' });
+    else if (state.kind === 'play') transitionTo({ kind: 'edit-idle' });
+    else transitionTo({ kind: 'inspect' });
     return;
   }
   if (!e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -1605,8 +1681,12 @@ window.addEventListener('keydown', (e) => {
       transitionTo({ kind: 'edit-idle' });
       return;
     }
-    if (e.code === 'KeyV') {
-      transitionTo({ kind: 'view' });
+    if (e.code === 'KeyI') {
+      transitionTo({ kind: 'inspect' });
+      return;
+    }
+    if (e.code === 'KeyP') {
+      transitionTo({ kind: 'play' });
       return;
     }
   }
@@ -1624,7 +1704,7 @@ window.addEventListener('keydown', (e) => {
     }
     return;
   }
-  if (state.kind === 'view') return;
+  if (state.kind === 'inspect' || state.kind === 'play') return;
 
   if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') {
     e.preventDefault();
@@ -1683,15 +1763,15 @@ function buildSceneRenderState(): SceneRenderState {
     isSoftTranslucent: state.kind === 'wire-focus',
     draggingCompUid,
     draggingCompBlocked,
-    selectedCompUid,
-    selectedWireUid,
+    selectedCompUid: state.kind === 'play' ? null : selectedCompUid,
+    selectedWireUid: state.kind === 'play' ? null : selectedWireUid,
     hoveredCompUid,
     hoveredWireUid,
     hoveredPlug,
     replugging,
     allowPlugGrab: state.kind === 'edit-idle' || state.kind === 'wire-focus',
     inspectTrace:
-      state.kind === 'view' && activeInspectTrace
+      state.kind === 'inspect' && activeInspectTrace
         ? {
             primaryCompUids: activeInspectTrace.primaryCompUids,
             neighborCompUids: activeInspectTrace.neighborCompUids,
@@ -1702,8 +1782,8 @@ function buildSceneRenderState(): SceneRenderState {
 }
 
 function syncOverlays() {
-  // Observation mode single top probe badge
-  if (state.kind === 'view' && selectedCompUid) {
+  // Inspect mode single top probe badge (never shown in distraction-free Play mode!)
+  if (state.kind === 'inspect' && selectedCompUid) {
     const comp = components.find((c) => c.uid === selectedCompUid);
     const anchor = simScene.getComponentTopAnchor(selectedCompUid);
     if (comp && anchor) {

@@ -534,20 +534,241 @@ export function computeWireRoutePlan(
   );
 }
 
-/** True if wire A's horizontal path passes directly over one of wire B's vertical plug risers (non-shared endpoint) */
+/** True if wire A's horizontal path passes directly over one of wire B's actual vertical risers */
 function wirePassesOverOtherRiser(
   segsA: Seg2D[],
-  endsA: [Pt2D, Pt2D],
-  endsB: [Pt2D, Pt2D]
+  risersA: Pt2D[],
+  risersB: Pt2D[],
+  sharedEndpoints: Pt2D[]
 ): boolean {
-  const riserThreshSq = 0.08 * 0.08;
-  for (const epB of endsB) {
-    // Ignore if both wires genuinely share this exact endpoint (e.g. same free desk pin)
-    if (ptEq(epB, endsA[0]) || ptEq(epB, endsA[1])) continue;
+  const riserThreshSq = 0.085 * 0.085;
+  for (const rb of risersB) {
+    // Ignore if both wires legitimately share this exact riser column or wire endpoint
+    if (sharedEndpoints.some((sp) => ptEq(rb, sp))) continue;
+    if (risersA.some((ra) => ptEq(rb, ra))) continue;
     for (const [ax1, az1, ax2, az2] of segsA) {
-      if (pointSegDistSq2D(epB[0], epB[1], ax1, az1, ax2, az2) < riserThreshSq) {
+      if (pointSegDistSq2D(rb[0], rb[1], ax1, az1, ax2, az2) < riserThreshSq) {
         return true;
       }
+    }
+  }
+  return false;
+}
+
+/** Exact minimum distance between two 3D line segments (A1-A2 and B1-B2) + closest points */
+function segmentSegmentDist3D(
+  a1: THREE.Vector3,
+  a2: THREE.Vector3,
+  b1: THREE.Vector3,
+  b2: THREE.Vector3
+): { dist: number; pA: THREE.Vector3; pB: THREE.Vector3 } {
+  const u = new THREE.Vector3().subVectors(a2, a1);
+  const v = new THREE.Vector3().subVectors(b2, b1);
+  const w = new THREE.Vector3().subVectors(a1, b1);
+  const a = u.dot(u);
+  const b = u.dot(v);
+  const c = v.dot(v);
+  const d = u.dot(w);
+  const e = v.dot(w);
+  const D = a * c - b * b;
+  const EPS = 1e-8;
+
+  let sN: number;
+  let sD = D;
+  let tN: number;
+  let tD = D;
+
+  if (D < EPS) {
+    sN = 0;
+    sD = 1;
+    tN = e;
+    tD = c;
+  } else {
+    sN = b * e - c * d;
+    tN = a * e - b * d;
+    if (sN < 0) {
+      sN = 0;
+      tN = e;
+      tD = c;
+    } else if (sN > sD) {
+      sN = sD;
+      tN = e + b;
+      tD = c;
+    }
+  }
+
+  if (tN < 0) {
+    tN = 0;
+    if (-d < 0) sN = 0;
+    else if (-d > a) sN = sD;
+    else {
+      sN = -d;
+      sD = a;
+    }
+  } else if (tN > tD) {
+    tN = tD;
+    if (-d + b < 0) sN = 0;
+    else if (-d + b > a) sN = sD;
+    else {
+      sN = -d + b;
+      sD = a;
+    }
+  }
+
+  const sc = Math.abs(sN) < EPS ? 0 : sN / sD;
+  const tc = Math.abs(tN) < EPS ? 0 : tN / tD;
+  const pA = a1.clone().addScaledVector(u, sc);
+  const pB = b1.clone().addScaledVector(v, tc);
+  return { dist: pA.distanceTo(pB), pA, pB };
+}
+
+/**
+ * Check if two full 3D wire polylines collide anywhere in 3D space (including vertical risers piercing
+ * horizontal runs, overlapping parallel spans, or lifted wires hitting higher-elevation wires),
+ * while allowing legitimate fan-out / shared vertical take-off columns at truly shared solder endpoints.
+ */
+function wirePlansCollide3D(
+  cornersA: THREE.Vector3[],
+  endsA: [THREE.Vector3, THREE.Vector3],
+  travelYA: number,
+  cornersB: THREE.Vector3[],
+  endsB: [THREE.Vector3, THREE.Vector3],
+  travelYB: number
+): boolean {
+  const shared3D: THREE.Vector3[] = [];
+  for (const ea of endsA) {
+    for (const eb of endsB) {
+      if (ea.distanceTo(eb) < 0.03) shared3D.push(ea);
+    }
+  }
+  const distinctTravelY = Math.abs(travelYA - travelYB) >= 0.055;
+  const isVertical = (p1: THREE.Vector3, p2: THREE.Vector3) =>
+    Math.hypot(p2.x - p1.x, p2.z - p1.z) < 1e-3 && Math.abs(p2.y - p1.y) > 1e-3;
+
+  // Identify each wire's takeoff column (the XZ of the pin or its immediate eave-escape point) for shared pins
+  const getSharedTakeoffCols = (corners: THREE.Vector3[]): THREE.Vector3[] => {
+    const cols: THREE.Vector3[] = [];
+    if (corners.length < 2) return cols;
+    const first = corners[0];
+    const last = corners[corners.length - 1];
+    if (shared3D.some((s) => first.distanceTo(s) < 0.03)) {
+      cols.push(first);
+      if (corners.length > 2 && Math.abs(corners[1].y - first.y) < 0.01 && corners[1].distanceTo(first) < 0.45) {
+        cols.push(corners[1]);
+      }
+    }
+    if (shared3D.some((s) => last.distanceTo(s) < 0.03)) {
+      cols.push(last);
+      const prev = corners[corners.length - 2];
+      if (corners.length > 2 && Math.abs(prev.y - last.y) < 0.01 && prev.distanceTo(last) < 0.45) {
+        cols.push(prev);
+      }
+    }
+    return cols;
+  };
+  const sharedColsA = getSharedTakeoffCols(cornersA);
+  const sharedColsB = getSharedTakeoffCols(cornersB);
+
+  const clearance = 0.056;
+  for (let i = 0; i < cornersA.length - 1; i++) {
+    const a1 = cornersA[i];
+    const a2 = cornersA[i + 1];
+    if (a1.distanceTo(a2) < 1e-4) continue;
+    const vertA = isVertical(a1, a2);
+    const touchesSharedPinA =
+      (i === 0 && shared3D.some((s) => a1.distanceTo(s) < 0.03)) ||
+      (i === cornersA.length - 2 && shared3D.some((s) => a2.distanceTo(s) < 0.03));
+
+    for (let j = 0; j < cornersB.length - 1; j++) {
+      const b1 = cornersB[j];
+      const b2 = cornersB[j + 1];
+      if (b1.distanceTo(b2) < 1e-4) continue;
+
+      // Fast 3D AABB reject
+      if (
+        Math.max(a1.x, a2.x) + clearance < Math.min(b1.x, b2.x) ||
+        Math.max(b1.x, b2.x) + clearance < Math.min(a1.x, a2.x) ||
+        Math.max(a1.y, a2.y) + clearance < Math.min(b1.y, b2.y) ||
+        Math.max(b1.y, b2.y) + clearance < Math.min(a1.y, a2.y) ||
+        Math.max(a1.z, a2.z) + clearance < Math.min(b1.z, b2.z) ||
+        Math.max(b1.z, b2.z) + clearance < Math.min(a1.z, a2.z)
+      ) {
+        continue;
+      }
+
+      const { dist, pA, pB } = segmentSegmentDist3D(a1, a2, b1, b2);
+      if (dist >= clearance) continue;
+
+      const vertB = isVertical(b1, b2);
+      const touchesSharedPinB =
+        (j === 0 && shared3D.some((s) => b1.distanceTo(s) < 0.03)) ||
+        (j === cornersB.length - 2 && shared3D.some((s) => b2.distanceTo(s) < 0.03));
+
+      // Allow vertical stacking on the shared pin / shared eave-escape takeoff column:
+      // 1) Two wires sharing a vertical takeoff column (merged into one metallic busbar post!) never collide on the post itself.
+      // 2) A wire's riser passing through another wire's takeoff elbow on that same column is valid when travel heights differ
+      //    (or when both wires fan out cleanly in non-collinear directions from the same busbar junction).
+      if ((vertA || vertB) && shared3D.length > 0) {
+        const v1 = vertA ? a1 : b1;
+        const h1 = vertA ? b1 : a1;
+        const h2 = vertA ? b2 : a2;
+        const onSharedCol =
+          sharedColsA.some((c) => Math.hypot(v1.x - c.x, v1.z - c.z) < 0.035) &&
+          sharedColsB.some((c) => Math.hypot(v1.x - c.x, v1.z - c.z) < 0.035);
+        if (onSharedCol) {
+          if (vertA && vertB) continue;
+          const hEndsAtCol =
+            Math.hypot(h1.x - v1.x, h1.z - v1.z) < 0.035 || Math.hypot(h2.x - v1.x, h2.z - v1.z) < 0.035;
+          if (hEndsAtCol) continue;
+        }
+        // Also allow a higher wire's riser emerging from a shared pin's eave-escape point right above
+        // a lower wire's immediate horizontal exit segment from that exact same shared pin
+        if (distinctTravelY && (!vertA || !vertB)) {
+          const hIsSharedPinExit = vertA ? touchesSharedPinB : touchesSharedPinA;
+          const vOnOwnSharedEave = (vertA ? sharedColsA : sharedColsB).some(
+            (c) => Math.hypot(v1.x - c.x, v1.z - c.z) < 0.035
+          );
+          if (hIsSharedPinExit && vOnOwnSharedEave) continue;
+        }
+      }
+
+      // Allow two wires sharing a low overhanging pin S to share the short eave-escape stub out of S
+      // as long as their main travel corridors are on strictly distinct layers!
+      if (touchesSharedPinA && touchesSharedPinB && !vertA && !vertB && distinctTravelY) {
+        const lenA = a1.distanceTo(a2);
+        const lenB = b1.distanceTo(b2);
+        if (Math.min(lenA, lenB) < 0.45) continue;
+      }
+
+      // Allow natural non-collinear fan-out when BOTH segments terminate at the SAME point on a shared pin
+      // or at the same elevation on a shared busbar takeoff column (e.g. orthogonal branches from a busbar post!)
+      const bothTerminateAtSameSharedJunction =
+        !vertA &&
+        !vertB &&
+        sharedColsA.length > 0 &&
+        sharedColsB.length > 0 &&
+        [a1, a2].some((pa) =>
+          [b1, b2].some(
+            (pb) =>
+              pa.distanceTo(pb) < 0.03 &&
+              sharedColsA.some((c) => Math.hypot(pa.x - c.x, pa.z - c.z) < 0.035) &&
+              sharedColsB.some((c) => Math.hypot(pa.x - c.x, pa.z - c.z) < 0.035)
+          )
+        );
+      const bothTerminateAtShared =
+        bothTerminateAtSameSharedJunction ||
+        shared3D.some(
+          (s) =>
+            (a1.distanceTo(s) < 0.03 || a2.distanceTo(s) < 0.03) &&
+            (b1.distanceTo(s) < 0.03 || b2.distanceTo(s) < 0.03)
+        );
+      if (bothTerminateAtShared && pA.distanceTo(pB) < clearance) {
+        const dirA = new THREE.Vector3().subVectors(a2, a1).normalize();
+        const dirB = new THREE.Vector3().subVectors(b2, b1).normalize();
+        if (Math.abs(dirA.dot(dirB)) < 0.96) continue;
+      }
+
+      return true;
     }
   }
   return false;
@@ -640,20 +861,33 @@ export function assignWireLayers<
       Boolean(item.directSolder),
       obstacles
     );
+    // True vertical riser XZ positions are the start/end of the horizontal travel corridor (waypoints2D),
+    // which accounts for overhead eave-escape offsets (e.g. LED domes / switches)!
+    const wp = plan0.waypoints2D;
+    const risers: Pt2D[] = [];
+    if (wp.length > 0 && plan0.travelY > item.pA.y + 0.025) {
+      risers.push(wp[0]);
+    }
+    if (wp.length > 0 && plan0.travelY > item.pB.y + 0.025) {
+      const lastPt = wp[wp.length - 1];
+      if (!risers.some((r) => ptEq(r, lastPt))) risers.push(lastPt);
+    }
     return {
       idx,
       item,
+      plan0,
       baseTopY: plan0.travelY,
       span: Math.hypot(item.pA.x - item.pB.x, item.pA.z - item.pB.z),
       ends: [
         [item.pA.x, item.pA.z],
         [item.pB.x, item.pB.z]
       ] as [Pt2D, Pt2D],
-      segs: buildSegmentsFromPts2D(plan0.waypoints2D)
+      risers,
+      segs: buildSegmentsFromPts2D(wp)
     };
   });
 
-  // Build conflict graph & directed "mustBeAbove" constraints
+  // Build conflict graph & directed "mustBeAbove" constraints using actual vertical riser positions!
   const conflicts: Set<number>[] = Array.from({ length: n }, () => new Set<number>());
   const mustBeAbove: Set<number>[] = Array.from({ length: n }, () => new Set<number>());
   const dependents: number[][] = Array.from({ length: n }, () => []);
@@ -661,12 +895,22 @@ export function assignWireLayers<
 
   for (let i = 0; i < n; i++) {
     for (let j = i + 1; j < n; j++) {
-      // Wires sitting on well-separated vertical planes never collide horizontally!
-      if (Math.abs(entries[i].baseTopY - entries[j].baseTopY) > 0.35) continue;
+      // Wires sitting on well-separated vertical planes rarely collide at layer 0,
+      // but still allow riser checks whenever a lower wire's vertical riser reaches near a higher wire!
+      const sharedEnds: Pt2D[] = [];
+      for (const ea of entries[i].ends) {
+        for (const eb of entries[j].ends) {
+          if (ptEq(ea, eb)) sharedEnds.push(ea);
+        }
+      }
 
-      const aOverB = wirePassesOverOtherRiser(entries[i].segs, entries[i].ends, entries[j].ends);
-      const bOverA = wirePassesOverOtherRiser(entries[j].segs, entries[j].ends, entries[i].ends);
-      const cross = aOverB || bOverA || wiresConflict2D(entries[i].segs, entries[i].ends, entries[j].segs, entries[j].ends);
+      const aOverB = wirePassesOverOtherRiser(entries[i].segs, entries[i].risers, entries[j].risers, sharedEnds);
+      const bOverA = wirePassesOverOtherRiser(entries[j].segs, entries[j].risers, entries[i].risers, sharedEnds);
+      const closeY = Math.abs(entries[i].baseTopY - entries[j].baseTopY) <= 0.35;
+      const cross =
+        aOverB ||
+        bOverA ||
+        (closeY && wiresConflict2D(entries[i].segs, entries[i].ends, entries[j].segs, entries[j].ends));
       if (!cross) continue;
 
       conflicts[i].add(j);
@@ -712,6 +956,9 @@ export function assignWireLayers<
   }
 
   const assignedLayer = new Int32Array(n).fill(-1);
+  const committedPlans: (WireRoutePlan | null)[] = Array(n).fill(null);
+  const MAX_SAFE_LAYER = 48;
+
   for (const i of order) {
     let minLayer = 0;
     for (const lower of mustBeAbove[i]) {
@@ -723,9 +970,64 @@ export function assignWireLayers<
     for (const c of conflicts[i]) {
       if (assignedLayer[c] >= 0) used.add(assignedLayer[c]);
     }
-    let layer = minLayer;
-    while (used.has(layer) && layer < 12) layer++;
-    assignedLayer[i] = layer;
+
+    const it = entries[i].item;
+    let chosenLayer = minLayer;
+    let chosenPlan: WireRoutePlan | null = null;
+
+    for (let cand = minLayer; cand <= MAX_SAFE_LAYER; cand++) {
+      if (used.has(cand)) continue;
+      const candPlan =
+        cand === 0
+          ? entries[i].plan0
+          : computeWireRoutePlan(
+              it.pA,
+              it.pB,
+              cand,
+              Boolean(it.underEntryHigh),
+              Boolean(it.directSolder),
+              obstacles
+            );
+
+      // Exact 3D verification against every already-committed wire (catches vertical-riser piercing,
+      // elevated-layer collisions with higher planes, and repeated parallel wire overlaps!)
+      let collides3D = false;
+      for (let other = 0; other < n; other++) {
+        const otherPlan = committedPlans[other];
+        if (!otherPlan) continue;
+        const oIt = entries[other].item;
+        if (
+          wirePlansCollide3D(
+            candPlan.corners,
+            [it.pA, it.pB],
+            candPlan.travelY,
+            otherPlan.corners,
+            [oIt.pA, oIt.pB],
+            otherPlan.travelY
+          )
+        ) {
+          collides3D = true;
+          break;
+        }
+      }
+      if (!collides3D) {
+        chosenLayer = cand;
+        chosenPlan = candPlan;
+        break;
+      }
+    }
+
+    assignedLayer[i] = chosenLayer;
+    committedPlans[i] =
+      chosenPlan ??
+      computeWireRoutePlan(
+        it.pA,
+        it.pB,
+        chosenLayer,
+        Boolean(it.underEntryHigh),
+        Boolean(it.directSolder),
+        obstacles
+      );
   }
 
   const result = new Map<T, number>();

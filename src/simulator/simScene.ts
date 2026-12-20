@@ -30,13 +30,26 @@ import {
   SimWireInstance,
   WireEndpoint
 } from './types';
-import { assignWireLayers, buildOrthogonalWireCurve, WireObstacleBox } from './wireRouter';
+import {
+  assignWireLayers,
+  buildFilletedPath,
+  buildOrthogonalWireCurve,
+  computeWireRoutePlan,
+  WireObstacleBox
+} from './wireRouter';
 
 interface SmokePuff {
   mesh: THREE.Mesh;
   velY: number;
   life: number;
   maxLife: number;
+}
+
+interface BusPost3D {
+  group: THREE.Group;
+  mat: THREE.MeshStandardMaterial;
+  compUid: string;
+  wireUids: Set<string>;
 }
 
 export class SimulatorScene3D {
@@ -53,6 +66,7 @@ export class SimulatorScene3D {
 
   private compNodes = new Map<string, Comp3DNode>();
   private wireNodes = new Map<string, Wire3DNode>();
+  private busPosts: BusPost3D[] = [];
   private resolvedWires: {
     uid: string;
     pA: THREE.Vector3;
@@ -175,7 +189,8 @@ export class SimulatorScene3D {
           transparent: true,
           opacity: 0.96,
           side: THREE.DoubleSide,
-          depthTest: false
+          depthTest: false,
+          depthWrite: false
         })
       );
       pm.renderOrder = 25;
@@ -368,7 +383,8 @@ export class SimulatorScene3D {
         transparent: true,
         opacity: 0.96,
         side: THREE.DoubleSide,
-        depthTest: false
+        depthTest: false,
+        depthWrite: false
       })
     );
     this.wireTargetReticle.renderOrder = 30;
@@ -514,6 +530,7 @@ export class SimulatorScene3D {
     disposeGroupChildren(this.wireRoot, this.assets.sharedSet);
     this.compNodes.clear();
     this.wireNodes.clear();
+    this.busPosts = [];
     this.pinHitMeshes = [];
     this.compHitMeshes = [];
     this.boardHitMeshes = [];
@@ -553,7 +570,7 @@ export class SimulatorScene3D {
               const isLedDome = rawMat === node.ledDomeMat;
               rawMat.opacity = op;
               rawMat.transparent = op < 0.99 || isLedDome || isChassis;
-              rawMat.depthWrite = isLedDome ? op >= 0.82 : isChassis ? op >= 0.5 : op >= 0.99;
+              rawMat.depthWrite = isLedDome ? op >= 0.6 : isChassis ? op >= 0.5 : op >= 0.55;
             }
           }
         }
@@ -711,55 +728,239 @@ export class SimulatorScene3D {
     }));
     const layerMap = assignWireLayers(wireItems, this.wireObstacles);
 
-    for (const it of wireItems) {
+    // Precompute exact 3D route corners for every wire, then detect shared vertical take-off columns
+    // on ANY non-breadboard component pin (battery +/-, resistor, switch, LED, cap, motor, etc.).
+    // Whenever >= 2 wires share the same vertical column, replace the Z-fighting overlapping colored
+    // risers with ONE solid tinned-silver metallic busbar post and clean per-layer solder joints!
+    type PinRiserInfo = {
+      colKey: string;
+      compUid: string;
+      pinPos: THREE.Vector3;
+      basePos: THREE.Vector3;
+      branchPos: THREE.Vector3;
+      trimCount: number;
+    };
+    const detectPinRiser = (
+      ep: WireEndpoint,
+      corners: THREE.Vector3[],
+      isFrom: boolean
+    ): PinRiserInfo | null => {
+      if (ep.type !== 'pin' || corners.length < 3) return null;
+      const c0 = isFrom ? corners[0] : corners[corners.length - 1];
+      const c1 = isFrom ? corners[1] : corners[corners.length - 2];
+      const c2 = corners.length >= 4 ? (isFrom ? corners[2] : corners[corners.length - 3]) : null;
+
+      // Case 1: direct vertical riser starting right on the pin solder joint
+      if (Math.hypot(c1.x - c0.x, c1.z - c0.z) < 1e-3 && Math.abs(c1.y - c0.y) > 0.025) {
+        return {
+          colKey: `${ep.compUid}:${ep.pinId}@${Math.round(c0.x * 50)},${Math.round(c0.z * 50)}`,
+          compUid: ep.compUid,
+          pinPos: c0.clone(),
+          basePos: c0.clone(),
+          branchPos: c1.clone(),
+          trimCount: 1
+        };
+      }
+      // Case 2: horizontal eave-escape stub under an overhanging body (e.g. LED dome) followed by vertical riser
+      if (
+        c2 &&
+        Math.abs(c1.y - c0.y) < 0.015 &&
+        Math.hypot(c2.x - c1.x, c2.z - c1.z) < 1e-3 &&
+        Math.abs(c2.y - c1.y) > 0.025
+      ) {
+        return {
+          colKey: `${ep.compUid}:${ep.pinId}@${Math.round(c1.x * 50)},${Math.round(c1.z * 50)}`,
+          compUid: ep.compUid,
+          pinPos: c0.clone(),
+          basePos: c1.clone(),
+          branchPos: c2.clone(),
+          trimCount: 2
+        };
+      }
+      return null;
+    };
+
+    const plannedItems = wireItems.map((it) => {
       const layer = layerMap.get(it) ?? 0;
-      const wireCurve = buildOrthogonalWireCurve(
+      const plan = computeWireRoutePlan(
         it.pA,
         it.pB,
         layer,
-        0.09,
         it.underEntryHigh,
         it.directSolder,
         this.wireObstacles
       );
+      return {
+        it,
+        layer,
+        corners: plan.corners,
+        fromRiser: detectPinRiser(it.w.from, plan.corners, true),
+        toRiser: detectPinRiser(it.w.to, plan.corners, false)
+      };
+    });
+
+    const colGroups = new Map<
+      string,
+      {
+        compUid: string;
+        pinPos: THREE.Vector3;
+        basePos: THREE.Vector3;
+        minY: number;
+        maxY: number;
+        wireUids: Set<string>;
+        count: number;
+      }
+    >();
+    const addRiserToGroup = (info: PinRiserInfo | null, wireUid: string) => {
+      if (!info) return;
+      let grp = colGroups.get(info.colKey);
+      if (!grp) {
+        grp = {
+          compUid: info.compUid,
+          pinPos: info.pinPos.clone(),
+          basePos: info.basePos.clone(),
+          minY: Math.min(info.basePos.y, info.branchPos.y),
+          maxY: Math.max(info.basePos.y, info.branchPos.y),
+          wireUids: new Set<string>(),
+          count: 0
+        };
+        colGroups.set(info.colKey, grp);
+      }
+      grp.minY = Math.min(grp.minY, info.basePos.y, info.branchPos.y);
+      grp.maxY = Math.max(grp.maxY, info.basePos.y, info.branchPos.y);
+      grp.wireUids.add(wireUid);
+      grp.count++;
+    };
+    for (const p of plannedItems) {
+      addRiserToGroup(p.fromRiser, p.it.w.uid);
+      addRiserToGroup(p.toRiser, p.it.w.uid);
+    }
+
+    // Build shared metallic busbar posts for every pin column with >= 2 stacked vertical wires
+    const activeBusColKeys = new Set<string>();
+    colGroups.forEach((grp, key) => {
+      if (grp.count < 2) return;
+      activeBusColKeys.add(key);
+
+      const postGroup = new THREE.Group();
+      const postMat = new THREE.MeshStandardMaterial({
+        color: 0xdbeafe,
+        roughness: 0.22,
+        metalness: 0.9
+      });
+      const colH = Math.max(0.04, grp.maxY - grp.minY);
+      const colR = 0.03;
+
+      // Vertical tinned-copper busbar post
+      const shaft = new THREE.Mesh(new THREE.CylinderGeometry(colR, colR, colH, 12), postMat);
+      shaft.position.set(grp.basePos.x, (grp.minY + grp.maxY) * 0.5, grp.basePos.z);
+      shaft.castShadow = true;
+      postGroup.add(shaft);
+
+      // Clean rounded top cap + bottom pin solder base bead
+      const topCap = new THREE.Mesh(new THREE.SphereGeometry(colR, 10, 8), postMat);
+      topCap.position.set(grp.basePos.x, grp.maxY, grp.basePos.z);
+      postGroup.add(topCap);
+
+      const baseBead = new THREE.Mesh(this.assets.solderBeadGeo, postMat);
+      baseBead.position.copy(grp.pinPos);
+      postGroup.add(baseBead);
+
+      // If this column stepped out from an overhanging body (eave escape), bridge pinPos -> basePos cleanly
+      const eaveDist = grp.pinPos.distanceTo(grp.basePos);
+      if (eaveDist > 0.02) {
+        const bridge = new THREE.Mesh(new THREE.CylinderGeometry(colR * 0.92, colR * 0.92, eaveDist, 10), postMat);
+        const dir = new THREE.Vector3().subVectors(grp.basePos, grp.pinPos).normalize();
+        bridge.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+        bridge.position.copy(grp.pinPos).add(grp.basePos).multiplyScalar(0.5);
+        postGroup.add(bridge);
+
+        const elbowCap = new THREE.Mesh(new THREE.SphereGeometry(colR, 10, 8), postMat);
+        elbowCap.position.copy(grp.basePos);
+        postGroup.add(elbowCap);
+      }
+
+      this.wireRoot.add(postGroup);
+      // Inherit previous opacity across drag/rebuild so metallic busbar posts NEVER flash opaque!
+      let inheritedOp: number | undefined;
+      grp.wireUids.forEach((wUid) => {
+        if (inheritedOp === undefined) {
+          const pw = prevWireState.get(wUid);
+          if (pw) inheritedOp = pw.wireOp;
+        }
+      });
+      if (inheritedOp !== undefined && inheritedOp < 0.99) {
+        postMat.opacity = inheritedOp;
+        postMat.transparent = true;
+        postMat.depthWrite = inheritedOp >= 0.55;
+      }
+      this.busPosts.push({ group: postGroup, mat: postMat, compUid: grp.compUid, wireUids: grp.wireUids });
+    });
+
+    for (const p of plannedItems) {
+      const { it, layer, fromRiser, toRiser } = p;
+      let corners = p.corners;
+      let fromPlugPos = it.pA;
+      let toPlugPos = it.pB;
+      let fromStack = it.fromStack;
+      let toStack = it.toStack;
+
+      const useFromBus = Boolean(fromRiser && activeBusColKeys.has(fromRiser.colKey));
+      const useToBus = Boolean(toRiser && activeBusColKeys.has(toRiser.colKey));
+      const startSlice = useFromBus ? fromRiser!.trimCount : 0;
+      const endSlice = useToBus ? corners.length - toRiser!.trimCount : corners.length;
+
+      if (endSlice - startSlice >= 2) {
+        corners = corners.slice(startSlice, endSlice);
+        if (useFromBus) {
+          fromPlugPos = fromRiser!.branchPos;
+          fromStack = 0; // Each branch sits at its own distinct Y height on the bus post!
+        }
+        if (useToBus) {
+          toPlugPos = toRiser!.branchPos;
+          toStack = 0;
+        }
+      }
+
+      const wireCurve = buildFilletedPath(corners, 0.09);
       const curveLen = wireCurve.getLength();
       const sampleT = curveLen > 1e-4 ? Math.min(0.45, 0.065 / curveLen) : 0;
       const fromDir =
         curveLen > 1e-4
-          ? wireCurve.getPointAt(sampleT).sub(it.pA).normalize()
+          ? wireCurve.getPointAt(sampleT).sub(fromPlugPos).normalize()
           : new THREE.Vector3(0, 1, 0);
       const toDir =
         curveLen > 1e-4
-          ? wireCurve.getPointAt(1 - sampleT).sub(it.pB).normalize()
+          ? wireCurve.getPointAt(1 - sampleT).sub(toPlugPos).normalize()
           : new THREE.Vector3(0, 1, 0);
       const fromPlug = buildWirePlugNode(
         it.w.uid,
         'from',
         it.w.from,
-        it.pA,
+        fromPlugPos,
         it.w.color,
         this.assets,
         this.wireRoot,
         this.wirePlugHitMeshes,
-        it.fromStack,
+        fromStack,
         fromDir
       );
       const toPlug = buildWirePlugNode(
         it.w.uid,
         'to',
         it.w.to,
-        it.pB,
+        toPlugPos,
         it.w.color,
         this.assets,
         this.wireRoot,
         this.wirePlugHitMeshes,
-        it.toStack,
+        toStack,
         toDir
       );
       const node = buildWireNode(
         it.w,
-        it.pA,
-        it.pB,
+        fromPlugPos,
+        toPlugPos,
         layer,
         fromPlug,
         toPlug,
@@ -775,7 +976,7 @@ export class SimulatorScene3D {
         node.phase = prevW.phase;
         node.normalMat.opacity = prevW.wireOp;
         node.normalMat.transparent = prevW.wireOp < 0.99;
-        node.normalMat.depthWrite = prevW.wireOp >= 0.99;
+        node.normalMat.depthWrite = prevW.wireOp >= 0.55;
         for (const [plug, op] of [
           [fromPlug, prevW.fromOp],
           [toPlug, prevW.toOp]
@@ -783,7 +984,7 @@ export class SimulatorScene3D {
           for (const m of [plug.housingMat, plug.bootMat]) {
             m.opacity = op;
             m.transparent = op < 0.99;
-            m.depthWrite = op >= 0.99;
+            m.depthWrite = op >= 0.55;
           }
         }
       }
@@ -1546,9 +1747,9 @@ export class SimulatorScene3D {
           // so internal sub-parts (e.g. switch rocker underside, battery cells inside black tray)
           // never bleed in front of outer black housings during translucent-to-opaque transitions!
           rawMat.depthWrite = isLedDome
-            ? nextOp >= 0.82
+            ? targetOp >= 0.6 || nextOp >= 0.6
             : isChassis
-              ? nextOp >= 0.5
+              ? targetOp >= 0.5 || nextOp >= 0.5
               : targetOp >= 0.55 || nextOp >= 0.55;
 
           if (tel.health === 'burned') {
@@ -1653,7 +1854,7 @@ export class SimulatorScene3D {
           m.needsUpdate = true;
         }
         m.opacity = nextOp;
-        m.depthWrite = !wantTrans;
+        m.depthWrite = targetPlugOpacity >= 0.55 || nextOp >= 0.55;
       }
 
       if (wireHealth === 'burned') {
@@ -1781,7 +1982,9 @@ export class SimulatorScene3D {
         wn.normalMat.needsUpdate = true;
       }
       wn.normalMat.opacity = nextWireOp;
-      wn.normalMat.depthWrite = !wantTransparent;
+      // Enable depthWrite during opaque fade-in and >=0.55 translucency so overlapping 3D wire tubes
+      // never invert front/back occlusion order while transitioning back to opaque!
+      wn.normalMat.depthWrite = targetOpacity >= 0.55 || nextWireOp >= 0.55;
 
       // Wire thermal coloring, hot glow & burned charred appearance
       if (wireHealth === 'burned') {
@@ -1851,5 +2054,65 @@ export class SimulatorScene3D {
         pm.quaternion.setFromUnitVectors(up, tanTmp.normalize());
       }
     });
+
+    // Keep shared metallic busbar posts visually synced with Observation trace, wire focus, X-Ray & thermal modes!
+    for (const bp of this.busPosts) {
+      let hasHighlightedWire = false;
+      let maxTemp = 25;
+      let anyHot = false;
+      bp.wireUids.forEach((wUid) => {
+        if (trace !== null ? trace.highlightedWireUids.has(wUid) : focusWire === wUid) {
+          hasHighlightedWire = true;
+        }
+        const wt = sim.wires[wUid];
+        if (wt) {
+          if (wt.temperature > maxTemp) maxTemp = wt.temperature;
+          if (wt.health === 'hot') anyHot = true;
+        }
+      });
+
+      const targetOp =
+        trace !== null
+          ? hasHighlightedWire || trace.primaryCompUids.has(bp.compUid)
+            ? 1.0
+            : 0.18
+          : focusWire
+            ? hasHighlightedWire
+              ? 1.0
+              : 0.24
+            : isDraggingAnyPart
+              ? 0.35
+              : rs.isWireFocus || this.xrayMode
+                ? 0.42
+                : 1.0;
+
+      const nextOp =
+        Math.abs(targetOp - bp.mat.opacity) < 0.012
+          ? targetOp
+          : bp.mat.opacity + (targetOp - bp.mat.opacity) * fadeLerp;
+      const wantTrans = nextOp < 0.99;
+      if (bp.mat.transparent !== wantTrans) {
+        bp.mat.transparent = wantTrans;
+        bp.mat.needsUpdate = true;
+      }
+      bp.mat.opacity = nextOp;
+      bp.mat.depthWrite = targetOp >= 0.55 || nextOp >= 0.55;
+
+      if (this.thermalMode) {
+        const tc = tempToThermalColor(maxTemp);
+        bp.mat.color.copy(tc);
+        bp.mat.emissive.copy(tc);
+        bp.mat.emissiveIntensity = 0.25;
+      } else {
+        bp.mat.color.setHex(0xdbeafe);
+        if (anyHot) {
+          bp.mat.emissive.setHex(0x991b1b);
+          bp.mat.emissiveIntensity = Math.min(0.65, (maxTemp - 70) / 90);
+        } else {
+          bp.mat.emissive.setHex(0x000000);
+          bp.mat.emissiveIntensity = 0;
+        }
+      }
+    }
   }
 }

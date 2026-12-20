@@ -1203,7 +1203,8 @@ export function buildComponentNode(
         roughness: 0.22,
         metalness: 0.12,
         transparent: true,
-        opacity: 0.44
+        opacity: 0.44,
+        depthWrite: false
       })
     );
     plate.position.set(0, plateY, 0);
@@ -1533,7 +1534,8 @@ export function buildComponentNode(
         color: frameColor,
         transparent: true,
         opacity: isPluggedOnBoard ? 0.55 : 0.0,
-        side: THREE.DoubleSide
+        side: THREE.DoubleSide,
+        depthWrite: false
       })
     );
     padFrame.position.set(px, 0.008, pz);
