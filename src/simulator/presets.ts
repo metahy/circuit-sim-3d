@@ -1,0 +1,137 @@
+import { PITCH } from './catalog';
+import { SimProjectSnapshot } from './types';
+
+export interface SimPreset {
+  id: string;
+  name: string;
+  summary: string;
+  build: () => SimProjectSnapshot;
+}
+
+/**
+ * Helper to compute exact world (x, z) matching breadboard centered at (0, 0) column/row grid:
+ * col 1..30 -> gx = -15 + col
+ * row A..E -> gz = -5..-1; row F..J -> gz = +1..+5
+ */
+const colX = (col: number) => (-15 + col) * PITCH;
+const rowZ = (gz: number) => gz * PITCH;
+
+export const SIM_PRESETS: SimPreset[] = [
+  {
+    id: 'breadboard-led',
+    name: '实验 1：面包板 LED 限流电路（推荐入门）',
+    summary: '7.4V 电池经 KCD1 开关接入面包板电源轨，220Ω 限流电阻与红 LED 直接插在面包板上自动导通！点击运行后可点击开关本体控制亮灭。',
+    build: () => ({
+      components: [
+        { uid: 'bb1', modelId: 'breadboard-400', x: 0, z: 0, rotQuarter: 0 },
+        { uid: 'bat1', modelId: 'bat-2s', x: -24 * PITCH, z: -3 * PITCH, rotQuarter: 0 },
+        // KCD1 switch plugged on breadboard cols 5 & 7, row B (gz=-4)
+        { uid: 'sw1', modelId: 'sw-kcd1', x: colX(6), z: rowZ(-4), rotQuarter: 0, switchClosed: true },
+        // 220Ω resistor spanning cols 7 -> 11, row C (gz=-3) — shares col 7 strip with switch OUT!
+        { uid: 'r1', modelId: 'res-220', x: colX(9), z: rowZ(-3), rotQuarter: 0 },
+        // 5mm Red LED (1-pitch 2.54mm!) spanning cols 11 -> 12, row D (gz=-2) — shares col 11 strip with resistor!
+        { uid: 'led1', modelId: 'led-red', x: colX(11), z: rowZ(-2), rotQuarter: 0 }
+      ],
+      wires: [
+        { uid: 'w1', from: { type: 'pin', compUid: 'bat1', pinId: 'pos' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TP1' }, color: 0xef4444 },
+        { uid: 'w2', from: { type: 'pin', compUid: 'bat1', pinId: 'neg' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN1' }, color: 0x475569 },
+        { uid: 'w3', from: { type: 'hole', boardUid: 'bb1', holeId: 'TP5' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A5' }, color: 0xef4444 },
+        { uid: 'w4', from: { type: 'hole', boardUid: 'bb1', holeId: 'A12' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN11' }, color: 0x475569 }
+      ]
+    })
+  },
+  {
+    id: 'led-burnout',
+    name: '实验 2：不加电阻烧毁 LED 演示',
+    summary: '9V 电池直接接在红 LED 两脚（无任何限流电阻），点击“运行仿真”观察真实过流发热、冒烟与焦黑烧毁诊断！',
+    build: () => ({
+      components: [
+        { uid: 'bb1', modelId: 'breadboard-400', x: 0, z: 0, rotQuarter: 0 },
+        { uid: 'bat1', modelId: 'bat-9v', x: -22 * PITCH, z: -2 * PITCH, rotQuarter: 0 },
+        { uid: 'led1', modelId: 'led-red', x: colX(11), z: rowZ(-3), rotQuarter: 0 }
+      ],
+      wires: [
+        { uid: 'w1', from: { type: 'pin', compUid: 'bat1', pinId: 'pos' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A11' }, color: 0xef4444 },
+        { uid: 'w2', from: { type: 'hole', boardUid: 'bb1', holeId: 'A12' }, to: { type: 'pin', compUid: 'bat1', pinId: 'neg' }, color: 0x475569 }
+      ]
+    })
+  },
+  {
+    id: 'cap-reservoir',
+    name: '实验 3：1000µF 电容蓄水池断电续航实验',
+    summary: '运行后先给 1000µF 大电容充满电，再点击开关断开电源，观察大电容像蓄水池一样继续给蓝 LED 供电并缓缓变暗！',
+    build: () => ({
+      components: [
+        { uid: 'bb1', modelId: 'breadboard-400', x: 0, z: 0, rotQuarter: 0 },
+        { uid: 'bat1', modelId: 'bat-2s', x: -24 * PITCH, z: -3 * PITCH, rotQuarter: 0 },
+        { uid: 'sw1', modelId: 'sw-kcd1', x: colX(6), z: rowZ(-4), rotQuarter: 0, switchClosed: true },
+        // 1000µF cap spanning center DIP channel on col 10: E10(+) & F10(-)
+        { uid: 'c1', modelId: 'cap-1000u', x: colX(10), z: rowZ(0), rotQuarter: 0 },
+        // 220Ω resistor from col 10 -> col 14 on row C (gz=-3)
+        { uid: 'r1', modelId: 'res-220', x: colX(12), z: rowZ(-3), rotQuarter: 0 },
+        // 5mm Blue LED (1-pitch) spanning col 14 -> col 15 on row D (gz=-2)
+        { uid: 'led1', modelId: 'led-blue', x: colX(14), z: rowZ(-2), rotQuarter: 0 }
+      ],
+      wires: [
+        { uid: 'w1', from: { type: 'pin', compUid: 'bat1', pinId: 'pos' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A5' }, color: 0xef4444 },
+        { uid: 'w2', from: { type: 'hole', boardUid: 'bb1', holeId: 'A7' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A10' }, color: 0xf59e0b },
+        { uid: 'w3', from: { type: 'hole', boardUid: 'bb1', holeId: 'J10' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BN8' }, color: 0x475569 },
+        { uid: 'w4', from: { type: 'hole', boardUid: 'bb1', holeId: 'A15' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'J15' }, color: 0x475569 },
+        { uid: 'w5', from: { type: 'hole', boardUid: 'bb1', holeId: 'I15' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BN14' }, color: 0x475569 },
+        { uid: 'w6', from: { type: 'hole', boardUid: 'bb1', holeId: 'BN1' }, to: { type: 'pin', compUid: 'bat1', pinId: 'neg' }, color: 0x475569 }
+      ]
+    })
+  },
+  {
+    id: 'motor-stall',
+    name: '实验 4：130 马达旋转与堵转过流实验',
+    summary: '7.4V 电池经 KCD1 开关驱动 130 直流马达。运行后点击选中马达，在右侧勾选“模拟堵转”，打开热成像观察电流暴涨与发烫！',
+    build: () => ({
+      components: [
+        { uid: 'bat1', modelId: 'bat-2s', x: -13 * PITCH, z: 0, rotQuarter: 0 },
+        { uid: 'sw1', modelId: 'sw-kcd1', x: -2 * PITCH, z: -3 * PITCH, rotQuarter: 0, switchClosed: true },
+        { uid: 'm1', modelId: 'motor-130', x: 9 * PITCH, z: 0, rotQuarter: 0, stalled: false }
+      ],
+      wires: [
+        { uid: 'w1', from: { type: 'pin', compUid: 'bat1', pinId: 'pos' }, to: { type: 'pin', compUid: 'sw1', pinId: 'p1' }, color: 0xef4444 },
+        { uid: 'w2', from: { type: 'pin', compUid: 'sw1', pinId: 'p2' }, to: { type: 'pin', compUid: 'm1', pinId: 'pos' }, color: 0xfacc15 },
+        { uid: 'w3', from: { type: 'pin', compUid: 'm1', pinId: 'neg' }, to: { type: 'pin', compUid: 'bat1', pinId: 'neg' }, color: 0x475569 }
+      ]
+    })
+  },
+  {
+    id: 'dual-deck-rc',
+    name: '实验 5：双层小车立体跨层飞线演示',
+    summary: '一层底盘装电池、130 马达、齿轮车轴与轮胎；二层铜柱架装总开关与绿 LED 指示灯，立体跨层飞线供电！运行后点击二层开关可同时控制指示灯与一层车轮启停。',
+    build: () => ({
+      components: [
+        // Layer 1: Acrylic chassis + 2nd-tier brass standoff deck + battery + motor + drivetrain
+        { uid: 'ch1', modelId: 'chassis-rc', x: 0, y: 0, z: 0, rotQuarter: 0 },
+        { uid: 'deck1', modelId: 'deck-upper', x: -1 * PITCH, y: 0.19, z: 0, rotQuarter: 0 },
+        { uid: 'bat1', modelId: 'bat-2s', x: -6 * PITCH, y: 0.19, z: 0, rotQuarter: 0 },
+        { uid: 'm1', modelId: 'motor-130', x: 6 * PITCH, y: 0.19, z: 0, rotQuarter: 0, stalled: false },
+        { uid: 'g1', modelId: 'gear-spur', x: 10 * PITCH, y: 0, z: 0, rotQuarter: 0 },
+        { uid: 'ax1', modelId: 'axle-steel', x: 10 * PITCH, y: 0, z: 0, rotQuarter: 0 },
+        { uid: 'whL', modelId: 'wheel-rubber', x: 10 * PITCH, y: 0, z: -7 * PITCH, rotQuarter: 1 },
+        { uid: 'whR', modelId: 'wheel-rubber', x: 10 * PITCH, y: 0, z: 7 * PITCH, rotQuarter: 1 },
+        // Layer 2 (y = 1.75, sitting right on top of the upper acrylic deck!)
+        { uid: 'sw1', modelId: 'sw-kcd1', x: -5 * PITCH, y: 1.75, z: -2 * PITCH, rotQuarter: 0, switchClosed: true },
+        { uid: 'r1', modelId: 'res-220', x: 0, y: 1.75, z: -2 * PITCH, rotQuarter: 0 },
+        { uid: 'led1', modelId: 'led-green', x: 4 * PITCH, y: 1.75, z: -2 * PITCH, rotQuarter: 0 }
+      ],
+      wires: [
+        // Cross-layer: Layer 1 Battery+ -> Layer 2 Switch IN
+        { uid: 'w1', from: { type: 'pin', compUid: 'bat1', pinId: 'pos' }, to: { type: 'pin', compUid: 'sw1', pinId: 'p1' }, color: 0xef4444 },
+        // Layer 2 Switch OUT -> Layer 2 220Ω Resistor -> Layer 2 Green LED
+        { uid: 'w2', from: { type: 'pin', compUid: 'sw1', pinId: 'p2' }, to: { type: 'pin', compUid: 'r1', pinId: 'a' }, color: 0xf59e0b },
+        { uid: 'w3', from: { type: 'pin', compUid: 'r1', pinId: 'b' }, to: { type: 'pin', compUid: 'led1', pinId: 'anode' }, color: 0x22c55e },
+        // Cross-layer: Layer 2 LED Cathode -> Layer 1 Battery-
+        { uid: 'w4', from: { type: 'pin', compUid: 'led1', pinId: 'cathode' }, to: { type: 'pin', compUid: 'bat1', pinId: 'neg' }, color: 0x475569 },
+        // Cross-layer parallel branch: Layer 2 Switch OUT -> Layer 1 130 Motor+
+        { uid: 'w5', from: { type: 'pin', compUid: 'sw1', pinId: 'p2' }, to: { type: 'pin', compUid: 'm1', pinId: 'pos' }, color: 0xfacc15 },
+        // Layer 1 Motor- -> Layer 1 Battery-
+        { uid: 'w6', from: { type: 'pin', compUid: 'm1', pinId: 'neg' }, to: { type: 'pin', compUid: 'bat1', pinId: 'neg' }, color: 0x475569 }
+      ]
+    })
+  }
+];

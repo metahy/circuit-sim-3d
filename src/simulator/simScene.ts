@@ -1,0 +1,1630 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import {
+  BREADBOARD_TOP_Y,
+  findNearestBoardHole,
+  getBusHolesForHole,
+  getHoleWorldPos,
+  hasPinPluggedOnBoard,
+  HOLE_SNAP_RADIUS,
+  resolveComponentBaseY
+} from './breadboard';
+import { getCatalogItem, getPinWorldXZ, PITCH, rotateGridOffset } from './catalog';
+import {
+  buildComponentNode,
+  buildWireNode,
+  buildWirePlugNode,
+  Comp3DNode,
+  createSharedSceneAssets,
+  disposeGroupChildren,
+  SharedSceneAssets,
+  tempToThermalColor,
+  Wire3DNode,
+  WirePlug3D
+} from './partMeshFactory';
+import {
+  SceneRenderState,
+  SimComponentInstance,
+  SimFrameResult,
+  SimWireInstance,
+  WireEndpoint
+} from './types';
+import { assignWireLayers, buildOrthogonalWireCurve, WireObstacleBox } from './wireRouter';
+
+interface SmokePuff {
+  mesh: THREE.Mesh;
+  velY: number;
+  life: number;
+  maxLife: number;
+}
+
+export class SimulatorScene3D {
+  readonly scene: THREE.Scene;
+  readonly camera: THREE.PerspectiveCamera;
+  readonly renderer: THREE.WebGLRenderer;
+  readonly controls: OrbitControls;
+
+  private assets: SharedSceneAssets;
+
+  private compRoot = new THREE.Group();
+  private wireRoot = new THREE.Group();
+  private fxRoot = new THREE.Group();
+
+  private compNodes = new Map<string, Comp3DNode>();
+  private wireNodes = new Map<string, Wire3DNode>();
+  private resolvedWires: {
+    uid: string;
+    pA: THREE.Vector3;
+    pB: THREE.Vector3;
+    underEntryHigh?: boolean;
+    directSolder?: boolean;
+  }[] = [];
+  private wireObstacles: WireObstacleBox[] = [];
+
+  private pinHitMeshes: THREE.Object3D[] = [];
+  private compHitMeshes: THREE.Object3D[] = [];
+  private boardHitMeshes: THREE.Object3D[] = [];
+  private wireHitMeshes: THREE.Object3D[] = [];
+  private wirePlugHitMeshes: THREE.Mesh[] = [];
+
+  private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  private workPlaneGroup = new THREE.Group();
+  private activeWorkY = 0;
+
+  // Bus highlight markers: GREEN = free strip hole, ORANGE = valid aiming hole, RED = occupied / blocked hole
+  private busHighlightGroup = new THREE.Group();
+  private busHighlightPool: THREE.Mesh[] = [];
+  private pinHoleHighlightPool: THREE.Mesh[] = [];
+  private blockedHoleHighlightPool: THREE.Mesh[] = [];
+  private busHighlightMat!: THREE.MeshBasicMaterial;
+  private pinHoleHighlightMat!: THREE.MeshBasicMaterial;
+  private blockedHoleHighlightMat!: THREE.MeshBasicMaterial;
+  /** Quantized (x, z) keys of breadboard holes currently showing an active highlight circle */
+  private activeHighlightKeySet = new Set<string>();
+
+  // Target snap reticle during wire drawing / re-plugging
+  private wireTargetReticle!: THREE.Mesh;
+
+  // CAD-style 3D corner-bracket selection frame (Edit mode)
+  private selectionGroup = new THREE.Group();
+  private selectionBars: { mesh: THREE.Mesh; sx: number; sy: number; sz: number; axis: 'x' | 'y' | 'z' }[] = [];
+  private selectionBasePad!: THREE.Mesh;
+
+  // Soft floor spotlight halo (Observation mode read-only probing)
+  private probeHaloMesh!: THREE.Mesh;
+  private probePulsePhase = 0;
+
+  // Live rubber-band preview wire & moving Dupont plugs (male for breadboard holes, female for desk pins!)
+  private previewWireMesh: THREE.Mesh | null = null;
+  private previewWireMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.88 });
+  private previewPlugGroup = new THREE.Group();
+  private previewPlugHousingMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.52, metalness: 0.15 });
+  private previewPlugBootMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.38 });
+  private previewFemalePlugGroup = new THREE.Group();
+  private previewFemaleBootMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.38 });
+  private previewStartPlugGroup = new THREE.Group();
+  private previewStartPlugBootMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.38 });
+  private previewStartFemaleGroup = new THREE.Group();
+  private previewStartFemaleBootMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.38 });
+
+  // Placement ghost preview while dragging a part from the palette
+  private ghostGroup = new THREE.Group();
+  private ghostMesh: THREE.Mesh;
+  private ghostPinDots: THREE.Mesh[] = [];
+
+  // Smoke particle system for hot/burned components
+  private smokePuffs: SmokePuff[] = [];
+  private smokeGeo = new THREE.SphereGeometry(0.08, 8, 8);
+  private smokeSpawnAccum = 0;
+
+  private thermalMode = false;
+  private xrayMode = false;
+
+  constructor(container: HTMLElement) {
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x0b1120);
+
+    this.camera = new THREE.PerspectiveCamera(42, container.clientWidth / container.clientHeight, 0.1, 140);
+    this.camera.position.set(-0.6, 9.4, 8.2);
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setSize(container.clientWidth, container.clientHeight);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.15;
+    container.appendChild(this.renderer.domElement);
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.08;
+    this.controls.target.set(-0.6, 0.2, 0);
+    this.controls.minDistance = 2.0;
+    this.controls.maxDistance = 36;
+    this.controls.maxPolarAngle = Math.PI * 0.48;
+
+    this.assets = createSharedSceneAssets();
+    this.setupLightingAndDesk();
+    this.setupOverlayHelpers();
+
+    this.scene.add(this.compRoot, this.wireRoot, this.fxRoot, this.busHighlightGroup);
+
+    // Placement ghost
+    this.ghostMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(1, 0.4, 0.6),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.25, depthWrite: false })
+    );
+    this.ghostGroup.add(this.ghostMesh);
+    for (let i = 0; i < 16; i++) {
+      const pm = new THREE.Mesh(
+        this.assets.socketFrameGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0xfacc15,
+          transparent: true,
+          opacity: 0.96,
+          side: THREE.DoubleSide,
+          depthTest: false
+        })
+      );
+      pm.renderOrder = 25;
+      pm.visible = false;
+      this.ghostGroup.add(pm);
+      this.ghostPinDots.push(pm);
+    }
+    this.ghostGroup.visible = false;
+    this.fxRoot.add(this.ghostGroup);
+  }
+
+  private setupLightingAndDesk() {
+    this.scene.add(new THREE.HemisphereLight(0xe2e8f0, 0x1e293b, 0.9));
+    const key = new THREE.DirectionalLight(0xffffff, 1.45);
+    key.position.set(10, 22, 14);
+    key.castShadow = true;
+    key.shadow.mapSize.set(2048, 2048);
+    key.shadow.camera.left = -24;
+    key.shadow.camera.right = 24;
+    key.shadow.camera.top = 24;
+    key.shadow.camera.bottom = -24;
+    key.shadow.bias = -0.0005;
+    this.scene.add(key);
+
+    const fill = new THREE.DirectionalLight(0x7dd3fc, 0.65);
+    fill.position.set(-12, 11, -10);
+    this.scene.add(fill);
+
+    const matDesk = new THREE.Mesh(
+      new THREE.PlaneGeometry(72, 54),
+      new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.88, metalness: 0.06 })
+    );
+    matDesk.rotation.x = -Math.PI / 2;
+    matDesk.receiveShadow = true;
+    this.scene.add(matDesk);
+
+    const grid = new THREE.GridHelper(64, 80, 0x1e3a5f, 0x162236);
+    grid.position.y = 0.003;
+    this.scene.add(grid);
+
+    // Subtle elevated translucent reference workplane shown when editing on Layer 2 / Layer 3
+    const wpGrid = new THREE.GridHelper(18, 32, 0x38bdf8, 0x0ea5e9);
+    const wpMats = Array.isArray(wpGrid.material) ? wpGrid.material : [wpGrid.material];
+    wpMats.forEach((m) => {
+      m.transparent = true;
+      m.opacity = 0.28;
+      m.depthWrite = false;
+    });
+    const wpSheet = new THREE.Mesh(
+      new THREE.PlaneGeometry(18, 18),
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.055,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      })
+    );
+    wpSheet.rotation.x = -Math.PI / 2;
+    this.workPlaneGroup.add(wpSheet, wpGrid);
+    this.workPlaneGroup.visible = false;
+    this.scene.add(this.workPlaneGroup);
+  }
+
+  /** Set active workplane elevation (updates BOTH the visible reference grid and default drag plane) */
+  setWorkPlaneY(y: number) {
+    this.activeWorkY = y;
+    this.groundPlane.constant = -y;
+    this.workPlaneGroup.position.y = y;
+    this.workPlaneGroup.visible = y > 0.05;
+  }
+
+  /** Temporarily override ONLY the invisible math raycast plane during drag (never flickers the visible grid!) */
+  setDragPlaneY(y: number | null) {
+    this.groundPlane.constant = -(y ?? this.activeWorkY);
+  }
+
+  getWorkPlaneY(): number {
+    return this.activeWorkY;
+  }
+
+  private setupOverlayHelpers() {
+    // 64 green bus rings + 16 orange exact pin landing rings
+    const dotGeo = new THREE.RingGeometry(0.055, 0.105, 16);
+    dotGeo.rotateX(-Math.PI / 2);
+    this.busHighlightMat = new THREE.MeshBasicMaterial({
+      color: 0x4ade80,
+      transparent: true,
+      opacity: 0.94,
+      side: THREE.DoubleSide,
+      depthTest: true,
+      depthWrite: false
+    });
+    for (let i = 0; i < 64; i++) {
+      const m = new THREE.Mesh(dotGeo, this.busHighlightMat);
+      m.renderOrder = 22;
+      m.visible = false;
+      this.busHighlightGroup.add(m);
+      this.busHighlightPool.push(m);
+    }
+
+    this.pinHoleHighlightMat = new THREE.MeshBasicMaterial({
+      color: 0xf97316,
+      transparent: true,
+      opacity: 0.98,
+      side: THREE.DoubleSide,
+      depthTest: true,
+      depthWrite: false
+    });
+    for (let i = 0; i < 16; i++) {
+      const m = new THREE.Mesh(dotGeo, this.pinHoleHighlightMat);
+      m.scale.setScalar(1.14);
+      m.renderOrder = 23;
+      m.visible = false;
+      this.busHighlightGroup.add(m);
+      this.pinHoleHighlightPool.push(m);
+    }
+
+    this.blockedHoleHighlightMat = new THREE.MeshBasicMaterial({
+      color: 0xf43f5e,
+      transparent: true,
+      opacity: 0.96,
+      side: THREE.DoubleSide,
+      depthTest: true,
+      depthWrite: false
+    });
+    for (let i = 0; i < 64; i++) {
+      const m = new THREE.Mesh(dotGeo, this.blockedHoleHighlightMat);
+      m.renderOrder = 24;
+      m.visible = false;
+      this.busHighlightGroup.add(m);
+      this.blockedHoleHighlightPool.push(m);
+    }
+
+    // 3D CAD corner-bracket selection frame (Edit mode)
+    const barGeo = new THREE.BoxGeometry(1, 1, 1);
+    const barMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+    for (const sx of [-1, 1]) {
+      for (const sy of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          for (const axis of ['x', 'y', 'z'] as const) {
+            const m = new THREE.Mesh(barGeo, barMat);
+            this.selectionGroup.add(m);
+            this.selectionBars.push({ mesh: m, sx, sy, sz, axis });
+          }
+        }
+      }
+    }
+    const padGeo = new THREE.PlaneGeometry(1, 1);
+    padGeo.rotateX(-Math.PI / 2);
+    this.selectionBasePad = new THREE.Mesh(
+      padGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.1,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      })
+    );
+    this.selectionGroup.add(this.selectionBasePad);
+    this.selectionGroup.visible = false;
+    this.fxRoot.add(this.selectionGroup);
+
+    // Soft glowing base spotlight pad (Observation mode)
+    const haloGeo = new THREE.PlaneGeometry(1, 1);
+    haloGeo.rotateX(-Math.PI / 2);
+    this.probeHaloMesh = new THREE.Mesh(
+      haloGeo,
+      new THREE.MeshBasicMaterial({
+        map: this.assets.probeHaloTex,
+        color: 0x2dd4bf,
+        transparent: true,
+        opacity: 0.88,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      })
+    );
+    this.probeHaloMesh.renderOrder = 12;
+    this.probeHaloMesh.visible = false;
+    this.fxRoot.add(this.probeHaloMesh);
+
+    // Compact circular snap ring for free desk pins (breadboard holes use flush bus rings directly — no big square!)
+    const reticleGeo = new THREE.RingGeometry(0.056, 0.104, 24);
+    reticleGeo.rotateX(-Math.PI / 2);
+    this.wireTargetReticle = new THREE.Mesh(
+      reticleGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0x22c55e,
+        transparent: true,
+        opacity: 0.96,
+        side: THREE.DoubleSide,
+        depthTest: false
+      })
+    );
+    this.wireTargetReticle.renderOrder = 30;
+    this.wireTargetReticle.visible = false;
+    this.fxRoot.add(this.wireTargetReticle);
+
+    // Live Dupont plugs for previewing new wires & re-plugging existing wires (male & female)
+    const buildMalePreviewPlug = (
+      housingMat: THREE.MeshStandardMaterial,
+      bootMat: THREE.MeshStandardMaterial,
+      targetGrp: THREE.Group
+    ) => {
+      const pinStub = new THREE.Mesh(this.assets.dupontPinGeo, this.assets.dupontPinMat);
+      pinStub.position.set(0, 0.03, 0);
+      const housing = new THREE.Mesh(this.assets.dupontPlugGeo, housingMat);
+      housing.position.set(0, 0.16, 0);
+      const boot = new THREE.Mesh(this.assets.dupontBootGeo, bootMat);
+      boot.position.set(0, 0.295, 0);
+      targetGrp.add(pinStub, housing, boot);
+      targetGrp.visible = false;
+      this.fxRoot.add(targetGrp);
+    };
+    const buildSolderPreviewJoint = (bootMat: THREE.MeshStandardMaterial, targetGrp: THREE.Group) => {
+      const bead = new THREE.Mesh(
+        this.assets.solderBeadGeo,
+        new THREE.MeshStandardMaterial({ color: 0xdbeafe, roughness: 0.2, metalness: 0.92 })
+      );
+      const sleeve = new THREE.Mesh(this.assets.solderSleeveGeo, bootMat);
+      sleeve.position.set(0, 0.048, 0);
+      targetGrp.add(bead, sleeve);
+      targetGrp.visible = false;
+      this.fxRoot.add(targetGrp);
+    };
+    buildMalePreviewPlug(this.previewPlugHousingMat, this.previewPlugBootMat, this.previewPlugGroup);
+    buildMalePreviewPlug(
+      new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.52, metalness: 0.15 }),
+      this.previewStartPlugBootMat,
+      this.previewStartPlugGroup
+    );
+    buildSolderPreviewJoint(this.previewFemaleBootMat, this.previewFemalePlugGroup);
+    buildSolderPreviewJoint(this.previewStartFemaleBootMat, this.previewStartFemaleGroup);
+  }
+
+  resize(w: number, h: number) {
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h);
+  }
+
+  setCameraPreset(preset: 'iso' | 'top') {
+    if (preset === 'top') {
+      this.camera.position.set(-0.6, 13.0, 0.8);
+      this.controls.target.set(-0.6, 0.1, 0);
+    } else {
+      this.camera.position.set(-0.6, 9.4, 8.2);
+      this.controls.target.set(-0.6, 0.2, 0);
+    }
+    this.controls.update();
+  }
+
+  setThermalMode(enabled: boolean) {
+    this.thermalMode = enabled;
+  }
+
+  setXrayMode(enabled: boolean) {
+    this.xrayMode = enabled;
+  }
+
+  projectToCanvas(worldPos: THREE.Vector3): { x: number; y: number; visible: boolean } {
+    const v = worldPos.clone().project(this.camera);
+    const w = this.renderer.domElement.clientWidth;
+    const h = this.renderer.domElement.clientHeight;
+    return {
+      x: (v.x * 0.5 + 0.5) * w,
+      y: (-v.y * 0.5 + 0.5) * h,
+      visible: v.z > -1 && v.z < 1
+    };
+  }
+
+  getComponentPinAnchors(compUid: string): { pinId: string; worldPos: THREE.Vector3 }[] {
+    const node = this.compNodes.get(compUid);
+    if (!node) return [];
+    const list: { pinId: string; worldPos: THREE.Vector3 }[] = [];
+    node.pinAnchors.forEach((a, pinId) => list.push({ pinId, worldPos: a.worldPos }));
+    return list;
+  }
+
+  private getBodyWorldCenterXZ(node: Comp3DNode): { x: number; z: number } {
+    const spec = getCatalogItem(node.modelId);
+    const bc = spec.bodyCenter;
+    if (!bc) return { x: node.group.position.x, z: node.group.position.z };
+    const rotQ = Math.round((-node.group.rotation.y / (Math.PI / 2)) % 4);
+    const [rx, rz] = rotateGridOffset(bc.x, bc.z, rotQ);
+    return { x: node.group.position.x + rx, z: node.group.position.z + rz };
+  }
+
+  getComponentTopAnchor(compUid: string): THREE.Vector3 | null {
+    const node = this.compNodes.get(compUid);
+    if (!node) return null;
+    const spec = getCatalogItem(node.modelId);
+    const ctr = this.getBodyWorldCenterXZ(node);
+    const topY = node.baseY + Math.max(0.42, spec.size.h) + 0.28;
+    return new THREE.Vector3(ctr.x, topY, ctr.z);
+  }
+
+  /** Rebuild 3D meshes whenever circuit topology changes, safely disposing old GPU resources! */
+  syncCircuitGeometry(components: SimComponentInstance[], wires: SimWireInstance[]) {
+    // Preserve live animation angles, current opacities & wire flow phases across geometry rebuilds
+    // so dragging across grid steps NEVER flashes back to opacity=1 or twitches!
+    const prevCompState = new Map<
+      string,
+      { shaftX?: number; rotor?: number; switchZ?: number; bodyOpacity?: number; liftOffset?: number }
+    >();
+    this.compNodes.forEach((n, uid) => {
+      let bodyOpacity: number | undefined;
+      for (const m of n.bodyMeshes) {
+        const rawMat = Array.isArray(m.material) ? m.material[0] : m.material;
+        if (rawMat instanceof THREE.MeshStandardMaterial && rawMat !== n.ledDomeMat) {
+          bodyOpacity = rawMat.opacity;
+          break;
+        }
+      }
+      if (bodyOpacity === undefined && n.ledDomeMat) bodyOpacity = n.ledDomeMat.opacity;
+      prevCompState.set(uid, {
+        shaftX: n.motorShaft?.rotation.x,
+        rotor: n.rotorGroup ? (n.rotorAxis === 'z' ? n.rotorGroup.rotation.z : n.rotorGroup.rotation.x) : undefined,
+        switchZ: n.switchActuator?.rotation.z,
+        bodyOpacity,
+        liftOffset: Math.max(0, n.group.position.y - n.baseY)
+      });
+    });
+    const prevWireState = new Map<string, { phase: number; wireOp: number; fromOp: number; toOp: number }>();
+    this.wireNodes.forEach((wn, uid) =>
+      prevWireState.set(uid, {
+        phase: wn.phase,
+        wireOp: wn.normalMat.opacity,
+        fromOp: wn.fromPlug.housingMat.opacity,
+        toOp: wn.toPlug.housingMat.opacity
+      })
+    );
+
+    disposeGroupChildren(this.compRoot, this.assets.sharedSet);
+    disposeGroupChildren(this.wireRoot, this.assets.sharedSet);
+    this.compNodes.clear();
+    this.wireNodes.clear();
+    this.pinHitMeshes = [];
+    this.compHitMeshes = [];
+    this.boardHitMeshes = [];
+    this.wireHitMeshes = [];
+    this.wirePlugHitMeshes = [];
+
+    const boards = components.filter((c) => getCatalogItem(c.modelId).kind === 'breadboard');
+    const hitCollectors = {
+      boardHitMeshes: this.boardHitMeshes,
+      compHitMeshes: this.compHitMeshes,
+      pinHitMeshes: this.pinHitMeshes
+    };
+
+    for (const comp of components) {
+      const spec = getCatalogItem(comp.modelId);
+      const baseY = resolveComponentBaseY(comp, boards);
+      const isPluggedOnBoard = hasPinPluggedOnBoard(comp, boards);
+      const node = buildComponentNode(comp, spec, baseY, isPluggedOnBoard, this.assets, hitCollectors);
+      const prev = prevCompState.get(comp.uid);
+      if (prev) {
+        if (prev.liftOffset && prev.liftOffset > 1e-4) {
+          node.group.position.y = baseY + prev.liftOffset;
+        }
+        if (node.motorShaft && prev.shaftX !== undefined) node.motorShaft.rotation.x = prev.shaftX;
+        if (node.rotorGroup && prev.rotor !== undefined) {
+          if (node.rotorAxis === 'z') node.rotorGroup.rotation.z = prev.rotor;
+          else node.rotorGroup.rotation.x = prev.rotor;
+        }
+        if (node.switchActuator && prev.switchZ !== undefined) node.switchActuator.rotation.z = prev.switchZ;
+        if (prev.bodyOpacity !== undefined && spec.kind !== 'breadboard') {
+          const op = prev.bodyOpacity;
+          const isChassis = spec.kind === 'chassis' || spec.kind === 'deck';
+          for (const m of node.bodyMeshes) {
+            const mats = Array.isArray(m.material) ? m.material : [m.material];
+            for (const rawMat of mats) {
+              if (!(rawMat instanceof THREE.MeshStandardMaterial)) continue;
+              const isLedDome = rawMat === node.ledDomeMat;
+              rawMat.opacity = op;
+              rawMat.transparent = op < 0.99 || isLedDome || isChassis;
+              rawMat.depthWrite = isLedDome ? op >= 0.82 : isChassis ? op >= 0.5 : op >= 0.99;
+            }
+          }
+        }
+      }
+      this.compNodes.set(comp.uid, node);
+      this.compRoot.add(node.group);
+    }
+
+    // Collect accurate 3D world-space AABBs of physical component main bodies (excluding carrier plates & thin leads)
+    // PLUS thin vertical pin posts so wires never clip bodies OR slice through unrelated adjacent pins!
+    this.wireObstacles = [];
+    const compBox = new THREE.Box3();
+    const meshBox = new THREE.Box3();
+    for (const comp of components) {
+      const spec = getCatalogItem(comp.modelId);
+      if (spec.kind === 'breadboard' || spec.kind === 'chassis' || spec.kind === 'deck') continue;
+      const node = this.compNodes.get(comp.uid);
+      if (!node) continue;
+      node.group.updateMatrixWorld(true);
+      if (node.obstacleMeshes.length > 0) {
+        compBox.makeEmpty();
+        for (const m of node.obstacleMeshes) {
+          meshBox.setFromObject(m);
+          if (!meshBox.isEmpty()) compBox.union(meshBox);
+        }
+        if (!compBox.isEmpty()) {
+          this.wireObstacles.push({
+            uid: comp.uid,
+            minX: compBox.min.x,
+            maxX: compBox.max.x,
+            minY: compBox.min.y,
+            maxY: compBox.max.y,
+            minZ: compBox.min.z,
+            maxZ: compBox.max.z
+          });
+        }
+      }
+      // Register each metal pin post as a thin obstacle so unrelated wires never cut across it.
+      // For flat axial resistors, also register the straight horizontal wire shaft (trimmed slightly inside both tips)
+      // so wires approach the solder tips cleanly from outside instead of entering mid-lead and doubling back!
+      const isFlatAxialRes = spec.kind === 'resistor' && !node.isPluggedOnBoard;
+      if (isFlatAxialRes && node.pinAnchors.size >= 2) {
+        const anchors = Array.from(node.pinAnchors.values());
+        const a = anchors[0].worldPos;
+        const b = anchors[1].worldPos;
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const len = Math.hypot(dx, dz);
+        if (len > 0.2) {
+          const trim = 0.075 / len;
+          const x1 = a.x + dx * trim;
+          const z1 = a.z + dz * trim;
+          const x2 = b.x - dx * trim;
+          const z2 = b.z - dz * trim;
+          this.wireObstacles.push({
+            uid: `${comp.uid}:axialLead`,
+            minX: Math.min(x1, x2) - 0.028,
+            maxX: Math.max(x1, x2) + 0.028,
+            minY: a.y - 0.028,
+            maxY: a.y + 0.028,
+            minZ: Math.min(z1, z2) - 0.028,
+            maxZ: Math.max(z1, z2) + 0.028,
+            isPin: true
+          });
+        }
+      }
+      node.pinAnchors.forEach((pa, pinId) => {
+        const pinMinY = isFlatAxialRes
+          ? pa.worldPos.y - 0.028
+          : Math.min(node.baseY, pa.worldPos.y - 0.14);
+        this.wireObstacles.push({
+          uid: `${comp.uid}:pin:${pinId}`,
+          minX: pa.worldPos.x - 0.028,
+          maxX: pa.worldPos.x + 0.028,
+          minY: pinMinY,
+          maxY: isFlatAxialRes ? pa.worldPos.y + 0.028 : pa.worldPos.y,
+          minZ: pa.worldPos.z - 0.028,
+          maxZ: pa.worldPos.z + 0.028,
+          isPin: true
+        });
+      });
+    }
+
+    // Non-breadboard component pins use direct solder joints (sharing one clean solder bead when multiple wires
+    // meet on the same pin — zero Dupont block towers!), while breadboard holes keep male Dupont plugs.
+    const pinJointCounts = new Map<string, number>();
+
+    const wireItems: {
+      w: SimWireInstance;
+      pA: THREE.Vector3;
+      pB: THREE.Vector3;
+      fromStack: number;
+      toStack: number;
+      underEntryHigh: boolean;
+      directSolder: boolean;
+    }[] = [];
+
+    const computeSolderY = (ep: WireEndpoint, base: THREE.Vector3, isUnder: boolean): number => {
+      if (ep.type !== 'pin') return base.y;
+      const node = this.compNodes.get(ep.compUid);
+      const compSpec = node ? getCatalogItem(node.modelId) : null;
+      // Flat axial resistor off-breadboard: solder directly onto the straight horizontal lead tip!
+      if (compSpec?.kind === 'resistor' && node && !node.isPluggedOnBoard) {
+        return base.y;
+      }
+      const compBaseY = node?.baseY ?? 0;
+      const localPinY = base.y - compBaseY;
+      // Floor-standing leaded parts (LED/cap/switch/7805, localPinY <= 0.28): unify solder joints at baseY + 0.10
+      // (matching 1/4W flat resistor axis height ~0.103 so horizontal solder wires stay dead-flat!)
+      if (localPinY <= 0.28) {
+        return compBaseY + (isUnder ? 0.08 : 0.10);
+      }
+      // Raised side terminals (batteries / motors): solder directly onto the raised post/lug
+      return Math.max(0.08, base.y - (isUnder ? 0.08 : 0.05));
+    };
+
+    for (const w of wires) {
+      const baseA = this.resolveEndpointWorldPos(w.from, components);
+      const baseB = this.resolveEndpointWorldPos(w.to, components);
+      if (!baseA || !baseB) continue;
+
+      const isCrossLayer = Math.abs(baseA.y - baseB.y) > 0.45;
+      const fromUnder = isCrossLayer && baseA.y > baseB.y && w.from.type === 'pin';
+      const toUnder = isCrossLayer && baseB.y > baseA.y && w.to.type === 'pin';
+      const underEntryHigh = fromUnder || toUnder;
+      const directSolder = w.from.type === 'pin' && w.to.type === 'pin';
+
+      const placeEnd = (ep: WireEndpoint, base: THREE.Vector3, isUnder: boolean) => {
+        if (ep.type !== 'pin') return { pos: base.clone(), stackIndex: 0 };
+        const key = `${ep.compUid}:${ep.pinId}`;
+        const idx = pinJointCounts.get(key) ?? 0;
+        pinJointCounts.set(key, idx + 1);
+        const solderY = computeSolderY(ep, base, isUnder);
+        return { pos: new THREE.Vector3(base.x, solderY, base.z), stackIndex: idx };
+      };
+
+      const rA = placeEnd(w.from, baseA, fromUnder);
+      const rB = placeEnd(w.to, baseB, toUnder);
+      wireItems.push({
+        w,
+        pA: rA.pos,
+        pB: rB.pos,
+        fromStack: rA.stackIndex,
+        toStack: rB.stackIndex,
+        underEntryHigh,
+        directSolder
+      });
+    }
+    this.resolvedWires = wireItems.map((it) => ({
+      uid: it.w.uid,
+      pA: it.pA,
+      pB: it.pB,
+      underEntryHigh: it.underEntryHigh,
+      directSolder: it.directSolder
+    }));
+    const layerMap = assignWireLayers(wireItems, this.wireObstacles);
+
+    for (const it of wireItems) {
+      const layer = layerMap.get(it) ?? 0;
+      const wireCurve = buildOrthogonalWireCurve(
+        it.pA,
+        it.pB,
+        layer,
+        0.09,
+        it.underEntryHigh,
+        it.directSolder,
+        this.wireObstacles
+      );
+      const curveLen = wireCurve.getLength();
+      const sampleT = curveLen > 1e-4 ? Math.min(0.45, 0.065 / curveLen) : 0;
+      const fromDir =
+        curveLen > 1e-4
+          ? wireCurve.getPointAt(sampleT).sub(it.pA).normalize()
+          : new THREE.Vector3(0, 1, 0);
+      const toDir =
+        curveLen > 1e-4
+          ? wireCurve.getPointAt(1 - sampleT).sub(it.pB).normalize()
+          : new THREE.Vector3(0, 1, 0);
+      const fromPlug = buildWirePlugNode(
+        it.w.uid,
+        'from',
+        it.w.from,
+        it.pA,
+        it.w.color,
+        this.assets,
+        this.wireRoot,
+        this.wirePlugHitMeshes,
+        it.fromStack,
+        fromDir
+      );
+      const toPlug = buildWirePlugNode(
+        it.w.uid,
+        'to',
+        it.w.to,
+        it.pB,
+        it.w.color,
+        this.assets,
+        this.wireRoot,
+        this.wirePlugHitMeshes,
+        it.toStack,
+        toDir
+      );
+      const node = buildWireNode(
+        it.w,
+        it.pA,
+        it.pB,
+        layer,
+        fromPlug,
+        toPlug,
+        this.assets,
+        this.wireHitMeshes,
+        it.underEntryHigh,
+        it.directSolder,
+        this.wireObstacles,
+        wireCurve
+      );
+      const prevW = prevWireState.get(it.w.uid);
+      if (prevW) {
+        node.phase = prevW.phase;
+        node.normalMat.opacity = prevW.wireOp;
+        node.normalMat.transparent = prevW.wireOp < 0.99;
+        node.normalMat.depthWrite = prevW.wireOp >= 0.99;
+        for (const [plug, op] of [
+          [fromPlug, prevW.fromOp],
+          [toPlug, prevW.toOp]
+        ] as const) {
+          for (const m of [plug.housingMat, plug.bootMat]) {
+            m.opacity = op;
+            m.transparent = op < 0.99;
+            m.depthWrite = op >= 0.99;
+          }
+        }
+      }
+      this.wireNodes.set(it.w.uid, node);
+      this.wireRoot.add(node.normalMesh, node.hitMesh);
+      node.particles.forEach((p) => this.wireRoot.add(p));
+    }
+  }
+
+  resolveEndpointWorldPos(ep: WireEndpoint, components: SimComponentInstance[]): THREE.Vector3 | null {
+    if (ep.type === 'pin') {
+      const node = this.compNodes.get(ep.compUid);
+      const pin = node?.pinAnchors.get(ep.pinId);
+      return pin ? pin.worldPos.clone() : null;
+    }
+    const board = components.find((c) => c.uid === ep.boardUid);
+    if (!board) return null;
+    const pos = getHoleWorldPos(board, ep.holeId);
+    return pos ? new THREE.Vector3(pos.x, pos.y + 0.31, pos.z) : null;
+  }
+
+  private quantizeHoleXYZ(wx: number, wy: number, wz: number): string {
+    return `${Math.round(wx * 10)},${Math.round(wy * 5)},${Math.round(wz * 10)}`;
+  }
+
+  private hasHighlightAt(wx: number, wy: number, wz: number): boolean {
+    if (this.activeHighlightKeySet.size === 0) return false;
+    return this.activeHighlightKeySet.has(this.quantizeHoleXYZ(wx, wy, wz));
+  }
+
+  /**
+   * Unified breadboard highlight language across BOTH components and Dupont plugs:
+   * - Exact aiming/landing hole & FREE -> ORANGE ring
+   * - Exact aiming/landing hole & OCCUPIED -> RED ring (prominent)
+   * - Same connected copper strip & FREE -> GREEN ring
+   * - Same connected copper strip & OCCUPIED (cannot insert!) -> RED ring
+   */
+  showBreadboardBusHighlights(
+    targets: { board: SimComponentInstance; holeId: string }[],
+    occupiedKeys?: Set<string>
+  ) {
+    for (const m of this.busHighlightPool) m.visible = false;
+    for (const m of this.pinHoleHighlightPool) m.visible = false;
+    for (const m of this.blockedHoleHighlightPool) m.visible = false;
+    this.activeHighlightKeySet.clear();
+    if (targets.length === 0) return;
+
+    const exactKeys = new Set(targets.map((t) => `${t.board.uid}:${t.holeId}`));
+    let freeStripCursor = 0;
+    let validTargetCursor = 0;
+    let blockedCursor = 0;
+    const seen = new Set<string>();
+
+    for (const t of targets) {
+      const boardTopY = (t.board.y ?? 0) + BREADBOARD_TOP_Y;
+      const holes = getBusHolesForHole(t.holeId);
+      for (const h of holes) {
+        const key = `${t.board.uid}:${h.holeId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const [rx, rz] = rotateGridOffset(h.gx, h.gz, t.board.rotQuarter);
+        const wx = t.board.x + rx * PITCH;
+        const wz = t.board.z + rz * PITCH;
+        const isExact = exactKeys.has(key);
+        const isOccupied = occupiedKeys ? occupiedKeys.has(key) : false;
+        this.activeHighlightKeySet.add(this.quantizeHoleXYZ(wx, boardTopY, wz));
+
+        if (isOccupied) {
+          if (blockedCursor < this.blockedHoleHighlightPool.length) {
+            const bm = this.blockedHoleHighlightPool[blockedCursor++];
+            bm.position.set(wx, boardTopY + (isExact ? 0.019 : 0.017), wz);
+            bm.scale.setScalar(isExact ? 1.2 : 1.0);
+            bm.visible = true;
+          }
+        } else if (isExact) {
+          if (validTargetCursor < this.pinHoleHighlightPool.length) {
+            const om = this.pinHoleHighlightPool[validTargetCursor++];
+            om.position.set(wx, boardTopY + 0.018, wz);
+            om.scale.setScalar(1.14);
+            om.visible = true;
+          }
+        } else if (freeStripCursor < this.busHighlightPool.length) {
+          const gm = this.busHighlightPool[freeStripCursor++];
+          gm.position.set(wx, boardTopY + 0.016, wz);
+          gm.visible = true;
+        }
+      }
+    }
+  }
+
+  setWireTargetReticle(
+    worldPos: THREE.Vector3 | null,
+    state: 'start' | 'end' | 'blocked' = 'start',
+    isBoardHole = false
+  ) {
+    // Breadboard holes already show the flush circular green/red hole ring — hide reticle to avoid clutter!
+    if (!worldPos || isBoardHole) {
+      this.wireTargetReticle.visible = false;
+      return;
+    }
+    this.wireTargetReticle.visible = true;
+    this.wireTargetReticle.position.set(worldPos.x, worldPos.y, worldPos.z);
+    this.wireTargetReticle.scale.setScalar(0.95);
+    const mat = this.wireTargetReticle.material as THREE.MeshBasicMaterial;
+    mat.color.setHex(state === 'blocked' ? 0xf43f5e : 0xf97316);
+  }
+
+  setPreviewWire(
+    startPos: THREE.Vector3 | null,
+    endPos: THREE.Vector3 | null,
+    color = 0x38bdf8,
+    movingPlugKind: 'none' | 'male' | 'female' = 'none',
+    startPlugKind: 'none' | 'male' | 'female' = 'none',
+    ignoreWireUid: string | null = null,
+    isBlocked = false,
+    fixedIsPin = false
+  ) {
+    if (this.previewWireMesh) {
+      this.fxRoot.remove(this.previewWireMesh);
+      this.previewWireMesh.geometry.dispose();
+      this.previewWireMesh = null;
+    }
+    if (!startPos || !endPos) {
+      this.previewPlugGroup.visible = false;
+      this.previewFemalePlugGroup.visible = false;
+      this.previewStartPlugGroup.visible = false;
+      this.previewStartFemaleGroup.visible = false;
+      return;
+    }
+
+    const startIsPin = startPlugKind === 'female' || fixedIsPin;
+    const endIsPin = movingPlugKind === 'female';
+    const isCrossLayer = Math.abs(startPos.y - endPos.y) > 0.45;
+    const startUnder = isCrossLayer && startPos.y > endPos.y && startIsPin;
+    const endUnder = isCrossLayer && endPos.y > startPos.y && endIsPin;
+    const isCrossUnder = startUnder || endUnder;
+    const directSolder = startIsPin && endIsPin;
+
+    const previewPinSolderY = (pos: THREE.Vector3, isUnder: boolean): number => {
+      // Match the unified solder joint height of floor-standing leaded parts & flat axial resistors
+      const layerMod = pos.y - Math.floor(pos.y / 1.55) * 1.55;
+      if (layerMod <= 0.28) {
+        if (layerMod <= 0.135) return pos.y; // Already at flat axial resistor lead tip height
+        const floorY = pos.y - layerMod;
+        return floorY + (isUnder ? 0.08 : 0.10);
+      }
+      return Math.max(0.08, pos.y - (isUnder ? 0.08 : 0.05));
+    };
+
+    const startAttach = startPos.clone();
+    if (startPlugKind === 'male') {
+      this.previewStartPlugGroup.visible = true;
+      this.previewStartFemaleGroup.visible = false;
+      const startSeatY = Math.max(BREADBOARD_TOP_Y, startPos.y - 0.02);
+      this.previewStartPlugGroup.position.set(startPos.x, startSeatY, startPos.z);
+      this.previewStartPlugBootMat.color.setHex(color);
+      startAttach.y = startSeatY + 0.31;
+    } else if (startPlugKind === 'female') {
+      this.previewStartPlugGroup.visible = false;
+      this.previewStartFemaleGroup.visible = true;
+      const sy = previewPinSolderY(startPos, startUnder);
+      this.previewStartFemaleGroup.position.set(startPos.x, sy, startPos.z);
+      this.previewStartFemaleBootMat.color.setHex(color);
+      startAttach.y = sy;
+    } else {
+      this.previewStartPlugGroup.visible = false;
+      this.previewStartFemaleGroup.visible = false;
+      if (fixedIsPin) {
+        startAttach.y = previewPinSolderY(startPos, startUnder);
+      }
+    }
+
+    const endAttach = endPos.clone();
+    if (movingPlugKind === 'male') {
+      this.previewPlugGroup.visible = true;
+      this.previewFemalePlugGroup.visible = false;
+      const baseSeatY = Math.max(BREADBOARD_TOP_Y, endPos.y - 0.02);
+      const plugBaseY = isBlocked ? baseSeatY + 0.16 : baseSeatY;
+      this.previewPlugGroup.position.set(endPos.x, plugBaseY, endPos.z);
+      this.previewPlugHousingMat.color.setHex(isBlocked ? 0x7f1d1d : 0x111827);
+      this.previewPlugHousingMat.emissive.setHex(isBlocked ? 0xef4444 : 0x000000);
+      this.previewPlugHousingMat.emissiveIntensity = isBlocked ? 0.35 : 0;
+      this.previewPlugBootMat.color.setHex(isBlocked ? 0xf43f5e : color);
+      endAttach.y = plugBaseY + 0.31;
+    } else if (movingPlugKind === 'female') {
+      this.previewPlugGroup.visible = false;
+      this.previewFemalePlugGroup.visible = true;
+      const fy = previewPinSolderY(endPos, endUnder);
+      this.previewFemalePlugGroup.position.set(endPos.x, fy, endPos.z);
+      this.previewFemaleBootMat.color.setHex(color);
+      endAttach.y = fy;
+    } else {
+      this.previewPlugGroup.visible = false;
+      this.previewFemalePlugGroup.visible = false;
+    }
+
+    if (startAttach.distanceTo(endAttach) < 0.05) return;
+
+    const previewItem = { pA: startAttach, pB: endAttach, underEntryHigh: isCrossUnder, directSolder };
+    const candidates = [
+      ...this.resolvedWires
+        .filter((rw) => rw.uid !== ignoreWireUid)
+        .map((rw) => ({
+          pA: rw.pA,
+          pB: rw.pB,
+          underEntryHigh: rw.underEntryHigh,
+          directSolder: rw.directSolder
+        })),
+      previewItem
+    ];
+    const layer = assignWireLayers(candidates, this.wireObstacles).get(previewItem) ?? 0;
+    const curve = buildOrthogonalWireCurve(
+      startAttach,
+      endAttach,
+      layer,
+      0.09,
+      isCrossUnder,
+      directSolder,
+      this.wireObstacles
+    );
+
+    this.previewWireMat.color.setHex(color);
+    this.previewWireMesh = new THREE.Mesh(
+      new THREE.TubeGeometry(curve, 32, 0.028, 10, false),
+      this.previewWireMat
+    );
+    this.fxRoot.add(this.previewWireMesh);
+  }
+
+  setPlacementGhost(
+    modelId: string | null,
+    x = 0,
+    y = 0,
+    z = 0,
+    rotQuarter = 0,
+    boards: SimComponentInstance[] = [],
+    occupiedKeys?: Set<string>,
+    ghostState: 'none' | 'lift' | 'blocked' = 'none'
+  ) {
+    if (!modelId) {
+      this.ghostGroup.visible = false;
+      return;
+    }
+    const spec = getCatalogItem(modelId);
+    const [rbx, rbz] = spec.bodyCenter ? rotateGridOffset(spec.bodyCenter.x, spec.bodyCenter.z, rotQuarter) : [0, 0];
+    const liftY = ghostState === 'none' ? 0 : 0.18;
+    this.ghostGroup.visible = true;
+    (this.ghostMesh.material as THREE.MeshBasicMaterial).color.setHex(
+      ghostState === 'blocked' ? 0xf43f5e : 0x38bdf8
+    );
+    this.ghostMesh.scale.set(spec.size.w, Math.max(0.15, spec.size.h), spec.size.d);
+    this.ghostMesh.position.set(x + rbx, y + liftY + spec.size.h * 0.5, z + rbz);
+    this.ghostMesh.rotation.y = -(rotQuarter * Math.PI) / 2;
+
+    const busTargets: { board: SimComponentInstance; holeId: string }[] = [];
+    this.ghostPinDots.forEach((dot, idx) => {
+      const p = spec.pins[idx];
+      if (!p) {
+        dot.visible = false;
+        return;
+      }
+      const wp = getPinWorldXZ(x, z, rotQuarter, p.gx, p.gz);
+      dot.position.set(wp.x, y + liftY + 0.025, wp.z);
+      const mat = dot.material as THREE.MeshBasicMaterial;
+      mat.color.setHex(p.polarity === '+' ? 0xef4444 : p.polarity === '-' ? 0x3b82f6 : 0x38bdf8);
+      dot.visible = true;
+
+      if (ghostState !== 'lift') {
+        const hit = findNearestBoardHole(boards, wp.x, wp.z, HOLE_SNAP_RADIUS, y);
+        if (hit) {
+          const b = boards.find((bb) => bb.uid === hit.boardUid);
+          if (b) busTargets.push({ board: b, holeId: hit.hole.holeId });
+        }
+      }
+    });
+    this.showBreadboardBusHighlights(ghostState === 'lift' ? [] : busTargets, occupiedKeys);
+  }
+
+  raycastWorkbench(ndc: THREE.Vector2, components: SimComponentInstance[]) {
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(ndc, this.camera);
+
+    const handleHits =
+      this.wirePlugHitMeshes.length > 0 ? raycaster.intersectObjects(this.wirePlugHitMeshes, false) : [];
+    const pinHits = raycaster.intersectObjects(this.pinHitMeshes, false);
+    const wireHits = raycaster.intersectObjects(this.wireHitMeshes, false);
+    const compHits = raycaster.intersectObjects(this.compHitMeshes, false);
+    const boardHits = raycaster.intersectObjects(this.boardHitMeshes, false);
+
+    const groundPt = new THREE.Vector3();
+    raycaster.ray.intersectPlane(this.groundPlane, groundPt);
+
+    let holeHit: { boardUid: string; holeId: string; worldPos: THREE.Vector3 } | null = null;
+    if (boardHits.length > 0) {
+      const pt = boardHits[0].point;
+      const hitBoardUid = boardHits[0].object.userData.compUid as string | undefined;
+      const boards = components.filter(
+        (c) => getCatalogItem(c.modelId).kind === 'breadboard' && (!hitBoardUid || c.uid === hitBoardUid)
+      );
+      const nearest = findNearestBoardHole(boards, pt.x, pt.z, HOLE_SNAP_RADIUS);
+      if (nearest) {
+        holeHit = {
+          boardUid: nearest.boardUid,
+          holeId: nearest.hole.holeId,
+          worldPos: new THREE.Vector3(nearest.x, nearest.y + 0.02, nearest.z)
+        };
+      }
+    }
+
+    // 3D ray-to-point magnetic snap for free desk/multi-layer component pins
+    let nearestDeskPin: { compUid: string; pinId: string; worldPos: THREE.Vector3 } | null = null;
+    let bestRayDist = 0.22;
+    this.compNodes.forEach((node) => {
+      if (node.isPluggedOnBoard) return;
+      node.pinAnchors.forEach((pa, pinId) => {
+        const d = raycaster.ray.distanceToPoint(pa.worldPos);
+        if (d < bestRayDist) {
+          bestRayDist = d;
+          nearestDeskPin = { compUid: node.uid, pinId, worldPos: pa.worldPos.clone() };
+        }
+      });
+    });
+
+    return { handleHits, pinHits, wireHits, compHits, boardHits, holeHit, nearestDeskPin, groundPt };
+  }
+
+  renderFrame(dt: number, sim: SimFrameResult, components: SimComponentInstance[], rs: SceneRenderState) {
+    this.controls.update();
+    this.probePulsePhase += dt;
+    // Hide elevated Layer 2/3 reference workplane grid in Observation mode for a clean distraction-free view!
+    this.workPlaneGroup.visible = rs.isEditMode && this.activeWorkY > 0.05;
+
+    const canSpawnSmoke = this.smokeSpawnAccum >= 0.09;
+    this.updateSelectionIndicator(sim, rs);
+    this.updateComponentsAndSmoke(dt, sim, components, rs, canSpawnSmoke);
+    this.updateWiresAndPlugs(dt, sim, rs, canSpawnSmoke);
+    if (canSpawnSmoke) this.smokeSpawnAccum = 0;
+
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  private updateSelectionIndicator(sim: SimFrameResult, rs: SceneRenderState) {
+    const selectedNode = rs.selectedCompUid ? this.compNodes.get(rs.selectedCompUid) : undefined;
+    if (selectedNode && rs.isEditMode && !rs.isWireFocus) {
+      const spec = getCatalogItem(selectedNode.modelId);
+      const pad = 0.09;
+      const w = spec.size.w + pad;
+      const h = Math.max(0.28, spec.size.h) + pad;
+      const d = spec.size.d + pad;
+      const t = 0.026;
+      const armX = Math.min(0.26, w * 0.34);
+      const armY = Math.min(0.18, h * 0.38);
+      const armZ = Math.min(0.26, d * 0.34);
+
+      const ctr = this.getBodyWorldCenterXZ(selectedNode);
+      this.selectionGroup.visible = true;
+      this.selectionGroup.position.set(ctr.x, selectedNode.baseY + h * 0.5, ctr.z);
+      this.selectionGroup.rotation.y = selectedNode.group.rotation.y;
+
+      for (const b of this.selectionBars) {
+        const cx = b.sx * (w * 0.5);
+        const cy = b.sy * (h * 0.5);
+        const cz = b.sz * (d * 0.5);
+        if (b.axis === 'x') {
+          b.mesh.scale.set(armX, t, t);
+          b.mesh.position.set(cx - b.sx * (armX * 0.5 - t * 0.5), cy, cz);
+        } else if (b.axis === 'y') {
+          b.mesh.scale.set(t, armY, t);
+          b.mesh.position.set(cx, cy - b.sy * (armY * 0.5 - t * 0.5), cz);
+        } else {
+          b.mesh.scale.set(t, t, armZ);
+          b.mesh.position.set(cx, cy, cz - b.sz * (armZ * 0.5 - t * 0.5));
+        }
+      }
+      this.selectionBasePad.scale.set(w, 1, d);
+      this.selectionBasePad.position.set(0, -h * 0.5 + 0.009, 0);
+      this.probeHaloMesh.visible = false;
+    } else if (selectedNode && !rs.isEditMode) {
+      const spec = getCatalogItem(selectedNode.modelId);
+      const tel = sim.components[selectedNode.uid];
+      const haloMat = this.probeHaloMesh.material as THREE.MeshBasicMaterial;
+      haloMat.color.setHex(
+        tel?.health === 'burned' ? 0xfb7185 : tel?.health === 'hot' ? 0xfbbf24 : 0x2dd4bf
+      );
+      haloMat.opacity = 0.78 + 0.16 * Math.sin(this.probePulsePhase * 3.2);
+
+      const ctr = this.getBodyWorldCenterXZ(selectedNode);
+      this.probeHaloMesh.visible = true;
+      this.probeHaloMesh.position.set(ctr.x, selectedNode.baseY + 0.011, ctr.z);
+      this.probeHaloMesh.rotation.y = selectedNode.group.rotation.y;
+      this.probeHaloMesh.scale.set(spec.size.w + 0.42, 1, spec.size.d + 0.42);
+      this.selectionGroup.visible = false;
+    } else {
+      this.selectionGroup.visible = false;
+      this.probeHaloMesh.visible = false;
+    }
+  }
+
+  private updateComponentsAndSmoke(
+    dt: number,
+    sim: SimFrameResult,
+    components: SimComponentInstance[],
+    rs: SceneRenderState,
+    canSpawnSmoke: boolean
+  ) {
+    this.smokeSpawnAccum += dt;
+
+    const isDraggingAnyPart = rs.draggingCompUid !== null || this.ghostGroup.visible;
+    // Keep depthTest=true permanently on all hole rings:
+    // - Translucent component shells (depthWrite=false) still let rings show cleanly through them
+    // - Opaque vertical pins & Dupont plugs naturally rise right OUT OF the center of each ring!
+    this.busHighlightMat.depthTest = true;
+    this.pinHoleHighlightMat.depthTest = true;
+    this.blockedHoleHighlightMat.depthTest = true;
+
+    // Mechanical drivetrain footprint-proximity coupling: spinning motors drive touching/nearby gears, axles & wheels!
+    const getFootprintBox = (c: SimComponentInstance) => {
+      const sp = getCatalogItem(c.modelId);
+      const [rbx, rbz] = sp.bodyCenter ? rotateGridOffset(sp.bodyCenter.x, sp.bodyCenter.z, c.rotQuarter) : [0, 0];
+      const odd = ((c.rotQuarter % 2) + 2) % 2 === 1;
+      const hw = (odd ? sp.size.d : sp.size.w) * 0.5;
+      const hd = (odd ? sp.size.w : sp.size.d) * 0.5;
+      return { cx: c.x + rbx, cz: c.z + rbz, hw, hd };
+    };
+    const boxesNear = (
+      a: { cx: number; cz: number; hw: number; hd: number },
+      b: { cx: number; cz: number; hw: number; hd: number },
+      margin: number
+    ) => {
+      const dx = Math.max(0, Math.abs(a.cx - b.cx) - (a.hw + b.hw));
+      const dz = Math.max(0, Math.abs(a.cz - b.cz) - (a.hd + b.hd));
+      return Math.hypot(dx, dz) <= margin;
+    };
+
+    const coupledRpm = new Map<string, number>();
+    const activeMotors: { box: { cx: number; cz: number; hw: number; hd: number }; rpm: number }[] = [];
+    for (const c of components) {
+      const sp = getCatalogItem(c.modelId);
+      const t = sim.components[c.uid];
+      if (sp.kind === 'motor' && t?.motorRpm && Math.abs(t.motorRpm) > 5) {
+        activeMotors.push({ box: getFootprintBox(c), rpm: t.motorRpm });
+      }
+    }
+    if (activeMotors.length > 0) {
+      const mechParts = components
+        .filter((c) => {
+          const k = getCatalogItem(c.modelId).kind;
+          return k === 'gear' || k === 'axle' || k === 'wheel';
+        })
+        .map((c) => ({ c, box: getFootprintBox(c) }));
+      for (const mp of mechParts) {
+        for (const mot of activeMotors) {
+          if (boxesNear(mp.box, mot.box, 0.95)) {
+            coupledRpm.set(mp.c.uid, mot.rpm * 0.35);
+            break;
+          }
+        }
+      }
+      for (let pass = 0; pass < 3; pass++) {
+        for (const mp of mechParts) {
+          if (coupledRpm.has(mp.c.uid)) continue;
+          for (const other of mechParts) {
+            const r = coupledRpm.get(other.c.uid);
+            if (r !== undefined && boxesNear(mp.box, other.box, 0.85)) {
+              coupledRpm.set(mp.c.uid, r);
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    for (const comp of components) {
+      const node = this.compNodes.get(comp.uid);
+      const tel = sim.components[comp.uid];
+      if (!node || !tel) continue;
+
+      // Gently lift a dragged component above the breadboard when any pin collides with an occupied hole
+      const targetCompY =
+        rs.draggingCompUid === comp.uid && rs.draggingCompBlocked ? node.baseY + 0.18 : node.baseY;
+      node.group.position.y += (targetCompY - node.group.position.y) * Math.min(1, dt * 22);
+
+      if (node.switchActuator) {
+        const closed = comp.switchClosed !== false;
+        node.switchActuator.rotation.z +=
+          ((closed ? 0.22 : -0.22) - node.switchActuator.rotation.z) * Math.min(1, dt * 16);
+      }
+      // Unified physical-to-perceptual LED optical response (identical for all LED colors):
+      // - `ledFlux`: relative luminous flux (I / I_rated), linearly proportional to forward current
+      // - `ledVisual`: Stevens perceptual brightness curve (flux^0.48), continuous from 0 with zero hard jump
+      const ledFlux = tel.health === 'burned' ? 0 : Math.max(0, Math.min(1.25, tel.ledBrightness ?? 0));
+      const ledVisual = ledFlux > 0.002 ? Math.pow(ledFlux, 0.48) : 0;
+      if (node.ledDomeMat && node.ledLight) {
+        node.ledDomeMat.emissiveIntensity = ledVisual * 1.55;
+        node.ledLight.intensity = ledFlux * 3.8;
+        if (node.ledCoreMesh && node.ledCoreMat) {
+          node.ledCoreMesh.visible = ledVisual > 0.02 && !this.thermalMode;
+          node.ledCoreMat.opacity = Math.min(0.95, ledVisual * 0.9);
+          node.ledCoreMesh.scale.setScalar(0.42 + ledVisual * 0.32);
+        }
+        if (node.ledGlowSprite) {
+          const showGlow = ledVisual > 0.02 && !this.thermalMode;
+          node.ledGlowSprite.visible = showGlow;
+          if (showGlow) {
+            const gMat = node.ledGlowSprite.material as THREE.SpriteMaterial;
+            gMat.opacity = Math.min(0.92, ledVisual * 0.86);
+            const s = 0.46 + ledVisual * 0.56;
+            node.ledGlowSprite.scale.set(s, s, 1);
+          }
+        }
+      }
+      if (node.motorShaft && tel.motorRpm) {
+        const omega = (tel.motorRpm * Math.PI * 2) / 60;
+        node.motorShaft.rotation.x += Math.sign(omega) * Math.min(22, Math.abs(omega) * 0.08) * dt;
+      }
+      if (node.rotorGroup) {
+        const rpm = coupledRpm.get(comp.uid) ?? 0;
+        if (Math.abs(rpm) > 1) {
+          const omega = (rpm * Math.PI * 2) / 60;
+          const step = Math.sign(omega) * Math.min(14, Math.abs(omega) * 0.08) * dt;
+          if (node.rotorAxis === 'z') node.rotorGroup.rotation.z += step;
+          else node.rotorGroup.rotation.x += step;
+        }
+      }
+
+      const spec = getCatalogItem(comp.modelId);
+      const isChassis = spec.kind === 'chassis' || spec.kind === 'deck';
+
+      const makeBodyGhost = spec.kind !== 'breadboard' && !isChassis && rs.isWireFocus;
+      const makeBodyTranslucent =
+        !makeBodyGhost &&
+        spec.kind !== 'breadboard' &&
+        !isChassis &&
+        (this.xrayMode || isDraggingAnyPart || rs.isSoftTranslucent);
+
+      const hidePinFrame = rs.isEditMode && comp.uid === rs.draggingCompUid;
+      node.pinAnchors.forEach((pa) => {
+        const padMat = pa.padFrame.material as THREE.MeshBasicMaterial;
+        const coveredByCircle =
+          node.isPluggedOnBoard && this.hasHighlightAt(pa.worldPos.x, node.baseY, pa.worldPos.z);
+        pa.padFrame.visible = !hidePinFrame && !coveredByCircle && node.isPluggedOnBoard;
+        padMat.opacity = node.isPluggedOnBoard ? 0.55 : 0;
+        padMat.depthTest = true;
+        pa.padFrame.scale.setScalar(1);
+      });
+
+      const fadeLerp = Math.min(1, dt * 18);
+      for (const m of node.bodyMeshes) {
+        const mats = Array.isArray(m.material) ? m.material : [m.material];
+        for (const rawMat of mats) {
+          if (!(rawMat instanceof THREE.MeshStandardMaterial)) continue;
+          const isLedDome = rawMat === node.ledDomeMat;
+          let targetOp = 1;
+          if (makeBodyGhost) targetOp = 0.16;
+          else if (makeBodyTranslucent) targetOp = 0.32;
+          else if (isChassis) {
+            const fadeChassis = rs.isWireFocus || this.xrayMode || isDraggingAnyPart || rs.isSoftTranslucent;
+            targetOp = fadeChassis ? 0.22 : 0.56;
+          } else if (isLedDome) {
+            targetOp = 0.88;
+          }
+
+          const nextOp =
+            Math.abs(targetOp - rawMat.opacity) < 0.012
+              ? targetOp
+              : rawMat.opacity + (targetOp - rawMat.opacity) * fadeLerp;
+          const wantTransparent = nextOp < 0.99 || isLedDome || isChassis;
+          if (rawMat.transparent !== wantTransparent) {
+            rawMat.transparent = wantTransparent;
+            rawMat.needsUpdate = true;
+          }
+          rawMat.opacity = nextOp;
+          rawMat.depthWrite = isLedDome ? nextOp >= 0.82 : isChassis ? nextOp >= 0.5 : nextOp >= 0.99;
+
+          if (tel.health === 'burned') {
+            rawMat.color.setHex(0x18181b);
+            rawMat.emissive.setHex(0x000000);
+          } else if (this.thermalMode) {
+            const tc = tempToThermalColor(tel.temperature);
+            rawMat.color.copy(tc);
+            rawMat.emissive.copy(tc);
+            rawMat.emissiveIntensity = 0.25;
+          } else {
+            if (isLedDome && node.ledBaseHex !== undefined && node.ledOffHex !== undefined) {
+              const cOff = new THREE.Color(node.ledOffHex);
+              const cLit = new THREE.Color(node.ledBaseHex);
+              rawMat.color.copy(cOff).lerp(cLit, Math.min(1, ledVisual));
+            } else {
+              const orig = node.originalColors.get(rawMat);
+              if (orig !== undefined) rawMat.color.setHex(orig);
+            }
+            if (tel.health === 'hot') {
+              rawMat.emissive.setHex(0x991b1b);
+              rawMat.emissiveIntensity = Math.min(0.85, (tel.temperature - 70) / 80);
+            } else if (!isLedDome) {
+              rawMat.emissive.setHex(0x000000);
+              rawMat.emissiveIntensity = 0;
+            }
+          }
+        }
+      }
+
+      if (canSpawnSmoke && (tel.temperature > 95 || (tel.health === 'burned' && tel.temperature > 35))) {
+        const puffMat = new THREE.MeshBasicMaterial({
+          color: tel.health === 'burned' ? 0x64748b : 0xe2e8f0,
+          transparent: true,
+          opacity: 0.72,
+          depthWrite: false
+        });
+        const puff = new THREE.Mesh(this.smokeGeo, puffMat);
+        const ctr = this.getBodyWorldCenterXZ(node);
+        puff.position.set(
+          ctr.x + (Math.random() - 0.5) * 0.26,
+          node.baseY + Math.max(0.5, spec.size.h * 0.8),
+          ctr.z + (Math.random() - 0.5) * 0.26
+        );
+        this.fxRoot.add(puff);
+        this.smokePuffs.push({ mesh: puff, velY: 0.55 + Math.random() * 0.35, life: 0, maxLife: 1.4 });
+      }
+    }
+
+    for (let i = this.smokePuffs.length - 1; i >= 0; i--) {
+      const p = this.smokePuffs[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        this.fxRoot.remove(p.mesh);
+        (p.mesh.material as THREE.Material).dispose();
+        this.smokePuffs.splice(i, 1);
+        continue;
+      }
+      const t = p.life / p.maxLife;
+      p.mesh.position.y += p.velY * dt;
+      p.mesh.scale.setScalar(1 + t * 2.4);
+      (p.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.65;
+    }
+  }
+
+  private updateWiresAndPlugs(
+    dt: number,
+    sim: SimFrameResult,
+    rs: SceneRenderState,
+    canSpawnSmoke: boolean
+  ) {
+    const up = new THREE.Vector3(0, 1, 0);
+    const posTmp = new THREE.Vector3();
+    const tanTmp = new THREE.Vector3();
+    const focusWire = rs.selectedWireUid;
+    const replugUid = rs.replugging?.wireUid ?? null;
+    const replugEnd = rs.replugging?.movingEnd ?? null;
+    const isDraggingAnyPart = rs.draggingCompUid !== null || this.ghostGroup.visible;
+
+    for (const m of this.wirePlugHitMeshes) {
+      m.visible = rs.allowPlugGrab;
+    }
+
+    const fadeLerp = Math.min(1, dt * 18);
+    const applyPlugStyle = (
+      plug: WirePlug3D,
+      wireColor: number,
+      targetPlugOpacity: number,
+      isHoveredGrab: boolean,
+      wireHealth: 'ok' | 'hot' | 'burned',
+      wireTemp: number
+    ) => {
+      for (const m of [plug.housingMat, plug.bootMat]) {
+        const nextOp =
+          Math.abs(targetPlugOpacity - m.opacity) < 0.012
+            ? targetPlugOpacity
+            : m.opacity + (targetPlugOpacity - m.opacity) * fadeLerp;
+        const wantTrans = nextOp < 0.99;
+        if (m.transparent !== wantTrans) {
+          m.transparent = wantTrans;
+          m.needsUpdate = true;
+        }
+        m.opacity = nextOp;
+        m.depthWrite = !wantTrans;
+      }
+
+      if (wireHealth === 'burned') {
+        plug.housingMat.color.setHex(0x18181b);
+        plug.bootMat.color.setHex(0x18181b);
+      } else if (this.thermalMode) {
+        const tc = tempToThermalColor(wireTemp);
+        plug.housingMat.color.copy(tc);
+        plug.bootMat.color.copy(tc);
+      } else {
+        plug.housingMat.color.setHex(plug.kind === 'solder' ? 0xdbeafe : 0x111827);
+        plug.bootMat.color.setHex(wireColor);
+      }
+
+      if (isHoveredGrab) {
+        plug.housingMat.emissive.setHex(0x38bdf8);
+        plug.housingMat.emissiveIntensity = 0.48;
+        plug.bootMat.emissive.setHex(0xfacc15);
+        plug.bootMat.emissiveIntensity = 0.5;
+      } else if (this.thermalMode && wireHealth !== 'burned') {
+        const tc = tempToThermalColor(wireTemp);
+        plug.housingMat.emissive.copy(tc);
+        plug.housingMat.emissiveIntensity = 0.25;
+        plug.bootMat.emissive.copy(tc);
+        plug.bootMat.emissiveIntensity = 0.25;
+      } else {
+        plug.housingMat.emissive.setHex(0x000000);
+        plug.housingMat.emissiveIntensity = 0;
+        plug.bootMat.emissive.setHex(0x000000);
+        plug.bootMat.emissiveIntensity = 0;
+      }
+      if (plug.kind === 'solder') {
+        const targetScale = isHoveredGrab ? 1.35 : 1.0;
+        plug.hoverScale += (targetScale - plug.hoverScale) * Math.min(1, dt * 18);
+        plug.group.scale.setScalar(plug.hoverScale);
+        plug.group.position.copy(plug.basePos);
+      } else {
+        const targetLift = isHoveredGrab ? 0.068 : 0;
+        plug.liftY += (targetLift - plug.liftY) * Math.min(1, dt * 18);
+        plug.group.position.set(plug.basePos.x, plug.basePos.y + plug.liftY, plug.basePos.z);
+      }
+    };
+
+    this.wireNodes.forEach((wn) => {
+      const isBeingReplugged = replugUid === wn.uid;
+      const isFocused = focusWire === wn.uid;
+      const wt = sim.wires[wn.uid];
+      const wireTemp = wt?.temperature ?? 25;
+      const wireHealth = wt?.health ?? 'ok';
+
+      for (const [end, plug] of [
+        ['from', wn.fromPlug],
+        ['to', wn.toPlug]
+      ] as const) {
+        const hidePulledPlug = isBeingReplugged && replugEnd === end;
+        plug.group.visible = !hidePulledPlug;
+        if (plug.ring) {
+          const coveredByCircle = this.hasHighlightAt(plug.basePos.x, plug.basePos.y, plug.basePos.z);
+          plug.ring.visible = !hidePulledPlug && !coveredByCircle;
+        }
+
+        if (!hidePulledPlug) {
+          const plugOpacity = isFocused
+            ? 1.0
+            : focusWire
+              ? rs.isWireFocus
+                ? 0.16
+                : 0.24
+              : rs.isWireFocus
+                ? 0.22
+                : isDraggingAnyPart
+                  ? 0.25
+                  : this.xrayMode
+                    ? 0.35
+                    : 1.0;
+          const isHoveredGrab =
+            rs.allowPlugGrab &&
+            rs.hoveredPlug !== null &&
+            rs.hoveredPlug.wireUid === wn.uid &&
+            rs.hoveredPlug.end === end;
+          applyPlugStyle(plug, wn.spec.color, plugOpacity, isHoveredGrab, wireHealth, wireTemp);
+        }
+      }
+
+      if (isBeingReplugged) {
+        wn.normalMesh.visible = false;
+        for (const p of wn.particles) p.visible = false;
+        return;
+      }
+
+      wn.normalMesh.visible = true;
+      // Unify fading: dim non-focused wires consistently during wire-focus, X-Ray, AND holding/dragging parts!
+      const targetOpacity = isFocused
+        ? 1.0
+        : focusWire
+          ? 0.24
+          : isDraggingAnyPart
+            ? 0.42
+            : rs.isWireFocus || this.xrayMode
+              ? 0.55
+              : 1.0;
+      const nextWireOp =
+        Math.abs(targetOpacity - wn.normalMat.opacity) < 0.012
+          ? targetOpacity
+          : wn.normalMat.opacity + (targetOpacity - wn.normalMat.opacity) * fadeLerp;
+      const wantTransparent = nextWireOp < 0.99;
+      if (wn.normalMat.transparent !== wantTransparent) {
+        wn.normalMat.transparent = wantTransparent;
+        wn.normalMat.needsUpdate = true;
+      }
+      wn.normalMat.opacity = nextWireOp;
+      wn.normalMat.depthWrite = !wantTransparent;
+
+      // Wire thermal coloring, hot glow & burned charred appearance
+      if (wireHealth === 'burned') {
+        wn.normalMat.color.setHex(0x18181b);
+        wn.normalMat.emissive.setHex(0x000000);
+        wn.normalMat.emissiveIntensity = 0;
+      } else if (this.thermalMode) {
+        const tc = tempToThermalColor(wireTemp);
+        wn.normalMat.color.copy(tc);
+        wn.normalMat.emissive.copy(tc);
+        wn.normalMat.emissiveIntensity = 0.28;
+      } else {
+        wn.normalMat.color.setHex(wn.spec.color);
+        if (wireHealth === 'hot') {
+          wn.normalMat.emissive.setHex(0x991b1b);
+          wn.normalMat.emissiveIntensity = Math.min(0.85, (wireTemp - 70) / 80);
+        } else {
+          wn.normalMat.emissive.setHex(0x000000);
+          wn.normalMat.emissiveIntensity = 0;
+        }
+      }
+
+      // Spawn rising smoke puffs from wire midpoint if overheating or melted!
+      if (canSpawnSmoke && (wireTemp > 95 || (wireHealth === 'burned' && wireTemp > 35))) {
+        wn.curve.getPointAt(0.5, posTmp);
+        const puffMat = new THREE.MeshBasicMaterial({
+          color: wireHealth === 'burned' ? 0x64748b : 0xe2e8f0,
+          transparent: true,
+          opacity: 0.72,
+          depthWrite: false
+        });
+        const puff = new THREE.Mesh(this.smokeGeo, puffMat);
+        puff.position.set(
+          posTmp.x + (Math.random() - 0.5) * 0.16,
+          posTmp.y + 0.08,
+          posTmp.z + (Math.random() - 0.5) * 0.16
+        );
+        this.fxRoot.add(puff);
+        this.smokePuffs.push({ mesh: puff, velY: 0.55 + Math.random() * 0.35, life: 0, maxLife: 1.4 });
+      }
+
+      const amps = wt ? wt.current : 0;
+      const absI = Math.abs(amps);
+      if (!sim.running || absI < 0.0008 || wireHealth === 'burned') {
+        for (const p of wn.particles) p.visible = false;
+        return;
+      }
+
+      const dir = amps >= 0 ? 1 : -1;
+      const worldSpeed = 0.42 + Math.min(1.1, Math.log10(1 + absI * 40) * 0.55);
+      wn.phase = (wn.phase + (dir * worldSpeed * dt) / wn.curveLength) % 1;
+      if (wn.phase < 0) wn.phase += 1;
+
+      const n = wn.particles.length;
+      for (let i = 0; i < n; i++) {
+        const u = (wn.phase + i / n) % 1;
+        wn.curve.getPointAt(u, posTmp);
+        wn.curve.getTangentAt(u, tanTmp);
+        if (dir === -1) tanTmp.negate();
+        const pm = wn.particles[i];
+        pm.visible = true;
+        pm.position.copy(posTmp);
+        pm.quaternion.setFromUnitVectors(up, tanTmp.normalize());
+      }
+    });
+  }
+}

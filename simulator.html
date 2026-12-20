@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3D 真实电路与面包板模拟器 (Phase 1)</title>
+</head>
+<body>
+  <div id="sim-app">
+    <!-- Top Editor Toolbar -->
+    <header class="sim-topbar">
+      <div class="tb-left">
+        <span class="sim-logo">CIRCUIT SIM 3D</span>
+        <span class="sim-stage-tag">Phase 1 · MNA 实时物理求解 + 400孔面包板</span>
+      </div>
+
+      <div class="tb-center">
+        <div class="mode-switch" title="切换 编辑(E) / 观察(V) 模式，也可按 Tab 切换">
+          <button id="btn-mode-edit" class="mode-seg active">✏️ 编辑 <kbd>E</kbd></button>
+          <button id="btn-mode-view" class="mode-seg">👀 观察 <kbd>V</kbd></button>
+        </div>
+        <div class="tb-divider"></div>
+        <button id="btn-run" class="tb-btn run-btn">▶ 运行仿真</button>
+        <button id="btn-repair" class="tb-btn" title="一键修复全部过热/烧毁的元器件">🔧 修复烧毁</button>
+        <button id="btn-xray" class="tb-btn" title="开启 X-Ray 半透明透视，直接看穿所有元件外壳与底部针脚">👁️ 透视</button>
+        <button id="btn-thermal" class="tb-btn" title="切换 3D 红外热成像视图，观察发烫元器件">🔥 热成像</button>
+        <button id="btn-cam-top" class="tb-btn" title="在俯视布线视角与 3D 立体视角间切换">📷 俯视/3D</button>
+        <div class="layer-switch" title="切换当前编辑工作平面高度（支持多层叠放元件与跨层立体飞线）">
+          <button id="btn-layer-0" class="layer-seg active" data-layer="0">1层</button>
+          <button id="btn-layer-1" class="layer-seg" data-layer="1">2层</button>
+          <button id="btn-layer-2" class="layer-seg" data-layer="2">3层</button>
+        </div>
+        <div class="tb-divider"></div>
+        <select id="preset-select" class="tb-select" title="一键加载内置实验电路">
+          <option value="">🧪 加载示例实验...</option>
+        </select>
+        <button id="btn-undo" class="tb-btn" title="撤销上一步 (Ctrl+Z)">↩ 撤销</button>
+        <button id="btn-clear" class="tb-btn danger-btn" title="清空当前工作台">🗑️ 清空</button>
+      </div>
+
+      <div class="tb-right">
+        <a href="/" class="tb-btn link-btn">🚗 返回遥控车演示</a>
+      </div>
+    </header>
+
+    <!-- Main Editor Workspace -->
+    <div class="sim-workspace">
+      <!-- Left Categorized Component Palette -->
+      <aside class="sim-palette">
+        <div class="palette-head">
+          <input id="palette-search" type="text" placeholder="🔍 搜索元器件（电阻/电容/面包板/马达）..." />
+        </div>
+        <div id="palette-list" class="palette-list"></div>
+        <div class="palette-foot">
+          💡 <b>拖拽元件</b>到工作台摆放；<b>点击左侧杜邦导线</b>后在板子上点两个孔位/针脚即可连线；<b>直接拖动杜邦插头</b>可改接位置！
+        </div>
+      </aside>
+
+      <!-- Center 3D Viewport -->
+      <main class="sim-viewport-wrap">
+        <div id="sim-canvas-wrap" class="sim-canvas-wrap">
+          <div id="sim-pin-labels" class="sim-pin-labels"></div>
+          <div id="wire-target-tag" class="wire-target-tag hidden"></div>
+          <div id="probe-badge" class="probe-badge hidden"></div>
+        </div>
+
+        <!-- Floating Wire-Drawing Hint Banner -->
+        <div id="wiring-banner" class="wiring-banner hidden">
+          ⚡ 正在连线：点击目标针脚或面包板孔位完成连接（右键或按 Esc 取消）
+        </div>
+
+        <!-- Live Burnout / Overheat Alerts Overlay -->
+        <div id="alert-stack" class="alert-stack"></div>
+
+        <!-- Bottom Status Bar -->
+        <footer class="sim-statusbar">
+          <span id="status-mode">✏️ 摆放模式 (E)：拖拽摆放/移动元件 ｜ 选中按 R 旋转、Del 删除 ｜ 按 W 切换连线模式</span>
+          <span id="status-hover" class="status-hover"></span>
+        </footer>
+      </main>
+
+      <!-- Right Live Inspector Panel -->
+      <aside id="sim-inspector" class="sim-inspector">
+        <div class="insp-empty" id="insp-empty">
+          <div class="insp-empty-icon">🔬</div>
+          <h3>点击任意元器件或导线</h3>
+          <p>查看实时电压、电流、功耗、温度（°C）与故障诊断；可调电阻值、拨动开关或模拟马达堵转。</p>
+          <div class="insp-shortcuts">
+            <div><kbd>E / V</kbd> 切换 编辑 / 观察（Tab 快速切换）</div>
+            <div><kbd>点击左侧导线</kbd> 自动透视，连续点两点连线（Esc/右键/点空白结束）</div>
+            <div><kbd>拖动杜邦插头</kbd> 直接拔起改插（同孔防重插）</div>
+            <div><kbd>R</kbd> 旋转选中元件 90°</div>
+            <div><kbd>[ / ]</kbd> 升降选中元件所在层（支持跨层飞线）</div>
+            <div><kbd>按住 Alt</kbd> 瞬时透视并高亮鼠标下元件的导通孔</div>
+            <div><kbd>Delete</kbd> 删除选中元件或导线</div>
+            <div><kbd>Ctrl + Z</kbd> 撤销</div>
+          </div>
+        </div>
+        <div id="insp-content" class="insp-content hidden"></div>
+      </aside>
+    </div>
+  </div>
+  <script type="module" src="/src/simulator/simApp.ts"></script>
+</body>
+</html>

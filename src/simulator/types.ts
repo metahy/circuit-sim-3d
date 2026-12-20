@@ -1,0 +1,166 @@
+export type SimDomain = 'circuit' | 'mechanical';
+
+export type SimCategory =
+  | 'board'
+  | 'power'
+  | 'passive'
+  | 'active'
+  | 'actuator'
+  | 'chassis'
+  | 'drivetrain';
+
+export type SimPartKind =
+  | 'battery'
+  | 'switch'
+  | 'regulator'
+  | 'resistor'
+  | 'capacitor'
+  | 'led'
+  | 'motor'
+  | 'breadboard'
+  | 'chassis'
+  | 'deck'
+  | 'wheel'
+  | 'axle'
+  | 'gear'
+  | 'caster';
+
+export interface SimPinDef {
+  id: string;
+  name: string;
+  /** Local grid offset in breadboard pitch units (1 unit = 0.254 world units = 2.54mm) */
+  gx: number;
+  gz: number;
+  /** Pin top height in world space above placement plane */
+  pinY?: number;
+  polarity?: '+' | '-';
+}
+
+export interface SimPartCatalogItem {
+  modelId: string;
+  kind: SimPartKind;
+  category: SimCategory;
+  name: string;
+  shortName: string;
+  specBadge: string;
+  description: string;
+  /** Default physical parameters */
+  voltage?: number;          // Battery nominal voltage (V)
+  internalResistance?: number; // Battery / motor armature resistance (Ohm)
+  resistance?: number;       // Resistor Ohm
+  capacitance?: number;      // Farads (e.g. 100e-6)
+  polarized?: boolean;       // Electrolytic cap polarity check
+  maxVoltage?: number;       // Max rated voltage (V)
+  ratedCurrent?: number;     // Nominal operating current (A), e.g. 20mA for 5mm LED
+  maxCurrent?: number;       // Max rated current (A)
+  maxPower?: number;         // Max rated power (W)
+  forwardVoltage?: number;   // LED Vf (V)
+  ledColor?: number;         // LED hex color
+  resistorBands?: number[];  // 4-band color hexes
+  bodyColor?: number;
+  pins: SimPinDef[];
+  /** Footprints in world units for 3D model sizing */
+  size: { w: number; h: number; d: number };
+  /** Optional local X/Z offset of visual body center (for 1-pitch parts with pins at gx=0,1 or gz=0,1) */
+  bodyCenter?: { x: number; z: number };
+  /** Optional local top surface Y for stackable carrier decks (e.g. chassis or 2nd-tier standoff deck) */
+  deckSurfaceY?: number;
+}
+
+/** Placed component instance in the user's circuit */
+export interface SimComponentInstance {
+  uid: string;
+  modelId: string;
+  /** World X/Z position (snapped to grid or breadboard hole grid) */
+  x: number;
+  z: number;
+  /** Optional base elevation Y in world units (0 = desk, ~1.56/1.6 = Layer 2, 3.2 = Layer 3) */
+  y?: number;
+  /** Rotation in 90-degree steps: 0, 1, 2, 3 */
+  rotQuarter: number;
+  /** Interactive component state (e.g. switch closed/open, motor stall test) */
+  switchClosed?: boolean;
+  stalled?: boolean;
+  /** Custom user-tunable value override (e.g. resistance or voltage) */
+  customValue?: number;
+}
+
+/** Endpoint of a user-drawn wire: either a component pin or a specific breadboard hole */
+export type WireEndpoint =
+  | { type: 'pin'; compUid: string; pinId: string }
+  | { type: 'hole'; boardUid: string; holeId: string };
+
+export interface SimWireInstance {
+  uid: string;
+  from: WireEndpoint;
+  to: WireEndpoint;
+  color: number;
+}
+
+export type ComponentHealth = 'ok' | 'hot' | 'burned';
+
+export interface SimComponentTelemetry {
+  uid: string;
+  voltage: number;      // Voltage across main 2 pins (V)
+  current: number;      // Current flowing pin0 -> pin1 (A)
+  power: number;        // Instantaneous dissipated power (W)
+  temperature: number;  // °C (ambient 25°C)
+  health: ComponentHealth;
+  burnReason?: string;
+  /** Extra live state for visuals */
+  ledBrightness?: number; // 0..1
+  motorRpm?: number;      // signed RPM
+  capChargeV?: number;    // capacitor stored voltage
+  pinVoltages: Record<string, number>;
+}
+
+export interface SimWireTelemetry {
+  uid: string;
+  current: number; // signed A (from -> to)
+  voltage: number; // net voltage (V)
+  temperature: number; // °C (ambient 25°C)
+  health: ComponentHealth;
+  burnReason?: string;
+}
+
+export interface SimFrameResult {
+  simTime: number;
+  running: boolean;
+  components: Record<string, SimComponentTelemetry>;
+  wires: Record<string, SimWireTelemetry>;
+  warnings: string[];
+  errors: string[];
+}
+
+export interface SimProjectSnapshot {
+  components: SimComponentInstance[];
+  wires: SimWireInstance[];
+}
+
+export interface WirePaletteItem {
+  id: string;
+  name: string;
+  badge: string;
+  color: number;
+  css: string;
+}
+
+/** Clean, explicit per-frame visual directives passed from Controller -> 3D Scene */
+export interface SceneRenderState {
+  isEditMode: boolean;
+  /** True during wire placement or Dupont plug re-plugging (fades parts to 16% glass) */
+  isWireFocus: boolean;
+  /** True while dragging a component or focusing a selected wire (fades parts to 32%) */
+  isSoftTranslucent: boolean;
+  /** True while dragging a component on workbench or from palette */
+  draggingCompUid: string | null;
+  /** True when the currently dragged component has a pin colliding with an occupied breadboard hole */
+  draggingCompBlocked?: boolean;
+  selectedCompUid: string | null;
+  selectedWireUid: string | null;
+  hoveredCompUid: string | null;
+  hoveredWireUid: string | null;
+  hoveredPlug: { wireUid: string; end: 'from' | 'to' } | null;
+  replugging: { wireUid: string; movingEnd: 'from' | 'to' } | null;
+  allowPlugGrab: boolean;
+}
