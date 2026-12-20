@@ -1,5 +1,6 @@
 import { CATEGORY_META, DOMAIN_META, getCatalogItem, LAYER_HEIGHT, PART_CATALOG, WIRE_PALETTE_ITEMS } from './catalog';
 import { InspectTraceResult } from './circuitTrace';
+import { getGearTeeth, MAX_GEAR_TEETH, MIN_GEAR_TEETH } from './drivetrain';
 import {
   SimComponentInstance,
   SimFrameResult,
@@ -353,6 +354,13 @@ export function renderInspectorPanel(
         <span>电源电压 (V)</span>
         <input id="inp-custom-val" type="number" min="1" max="24" step="0.5" value="${val}" />
       </div>`;
+  } else if (spec.kind === 'gear' && !isReadOnlyView) {
+    const teeth = getGearTeeth(comp);
+    customControlHtml = `
+      <div class="insp-input-row">
+        <span>齿轮齿数 (Z)</span>
+        <input id="inp-custom-val" type="number" min="${MIN_GEAR_TEETH}" max="${MAX_GEAR_TEETH}" step="1" value="${teeth}" />
+      </div>`;
   }
 
   const pluggedMap = new Map(cb.getPluggedHoles(comp).map((x) => [x.pinId, x.holeId]));
@@ -466,9 +474,11 @@ export function renderInspectorPanel(
     const inp = ev.target as HTMLInputElement;
     const raw = Number(inp.value);
     if (!Number.isFinite(raw) || raw <= 0) return;
-    const min = spec.kind === 'battery' ? 0.5 : 1;
-    const max = spec.kind === 'battery' ? 24 : 100000;
-    const clamped = Math.max(min, Math.min(max, raw));
+    const min = spec.kind === 'battery' ? 0.5 : spec.kind === 'gear' ? MIN_GEAR_TEETH : 1;
+    const max = spec.kind === 'battery' ? 24 : spec.kind === 'gear' ? MAX_GEAR_TEETH : 100000;
+    const clamped = spec.kind === 'gear'
+      ? Math.max(min, Math.min(max, Math.round(raw)))
+      : Math.max(min, Math.min(max, raw));
     if (clamped !== raw) inp.value = String(clamped);
     cb.onChangeCustomValue(comp, clamped);
   });

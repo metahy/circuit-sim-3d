@@ -12,22 +12,32 @@ import {
 import { TraceBusHighlight } from './circuitTrace';
 import { getCatalogItem, getPinWorldXZ, PITCH, rotateGridOffset } from './catalog';
 import {
+  getGearHubLocalY,
+  getGearOuterRadius,
+  getGearTeeth,
+  solveDrivetrainRpm,
+  VISUAL_OMEGA_SCALE
+} from './drivetrain';
+import {
   buildComponentNode,
   buildWireNode,
   buildWirePlugNode,
   Comp3DNode,
   createSharedSceneAssets,
   disposeGroupChildren,
+  liftXrayColor,
   SharedSceneAssets,
   tempToThermalColor,
   Wire3DNode,
   WirePlug3D
 } from './partMeshFactory';
+import { StudioEnvironment } from './studioEnv';
 import {
   SceneRenderState,
   SimComponentInstance,
   SimFrameResult,
   SimWireInstance,
+  StudioTheme,
   WireEndpoint
 } from './types';
 import {
@@ -65,6 +75,8 @@ export class SimulatorScene3D {
   private fxRoot = new THREE.Group();
 
   private compNodes = new Map<string, Comp3DNode>();
+  private compDataMap = new Map<string, SimComponentInstance>();
+  private coupledRpm = new Map<string, number>();
   private wireNodes = new Map<string, Wire3DNode>();
   private busPosts: BusPost3D[] = [];
   private resolvedWires: {
@@ -84,6 +96,19 @@ export class SimulatorScene3D {
   private scratchTan = new THREE.Vector3();
   private scratchColorA = new THREE.Color();
   private scratchColorB = new THREE.Color();
+  private scratchHsl: THREE.HSL = { h: 0, s: 0, l: 0 };
+  private studioEnv!: StudioEnvironment;
+  private camAnim: {
+    startSph: THREE.Spherical;
+    endSph: THREE.Spherical;
+    dTheta: number;
+    startTarget: THREE.Vector3;
+    endTarget: THREE.Vector3;
+    elapsed: number;
+    duration: number;
+  } | null = null;
+  private scratchSpherical = new THREE.Spherical();
+  private scratchOffset = new THREE.Vector3();
 
   private pinHitMeshes: THREE.Object3D[] = [];
   private compHitMeshes: THREE.Object3D[] = [];
@@ -130,9 +155,18 @@ export class SimulatorScene3D {
 
   // Live rubber-band preview wire & moving Dupont plugs (male for breadboard holes, female for desk pins!)
   private previewWireMesh: THREE.Mesh | null = null;
+  private previewWireXrayMesh: THREE.Mesh | null = null;
   private previewWireMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.88 });
+  private previewWireXrayMat = new THREE.MeshBasicMaterial({
+    color: 0x7dd3fc,
+    transparent: true,
+    opacity: 0.42,
+    depthTest: true,
+    depthFunc: THREE.GreaterDepth,
+    depthWrite: false
+  });
   private previewPlugGroup = new THREE.Group();
-  private previewPlugHousingMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.52, metalness: 0.15 });
+  private previewPlugHousingMat = new THREE.MeshStandardMaterial({ color: 0x232e3f, roughness: 0.44, metalness: 0.15 });
   private previewPlugBootMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.38 });
   private previewFemalePlugGroup = new THREE.Group();
   private previewFemaleBootMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.38 });
@@ -156,7 +190,6 @@ export class SimulatorScene3D {
 
   constructor(container: HTMLElement) {
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x0b1120);
 
     this.camera = new THREE.PerspectiveCamera(42, container.clientWidth / container.clientHeight, 0.1, 140);
     this.camera.position.set(-0.6, 9.4, 8.2);
@@ -167,7 +200,6 @@ export class SimulatorScene3D {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.15;
     container.appendChild(this.renderer.domElement);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
@@ -176,10 +208,15 @@ export class SimulatorScene3D {
     this.controls.target.set(-0.6, 0.2, 0);
     this.controls.minDistance = 2.0;
     this.controls.maxDistance = 36;
-    this.controls.maxPolarAngle = Math.PI * 0.48;
+    // Allow safe turntable rotation nearly straight underneath (~173°) to inspect under-part wiring & solder joints
+    this.controls.maxPolarAngle = Math.PI * 0.96;
+    this.controls.addEventListener('start', () => {
+      this.camAnim = null;
+    });
 
     this.assets = createSharedSceneAssets();
-    this.setupLightingAndDesk();
+    this.studioEnv = new StudioEnvironment(this.scene, this.renderer);
+    this.setupWorkplaneHelper();
     this.setupOverlayHelpers();
 
     this.scene.add(this.compRoot, this.wireRoot, this.fxRoot, this.busHighlightGroup, this.traceBusGroup);
@@ -211,35 +248,7 @@ export class SimulatorScene3D {
     this.fxRoot.add(this.ghostGroup);
   }
 
-  private setupLightingAndDesk() {
-    this.scene.add(new THREE.HemisphereLight(0xe2e8f0, 0x1e293b, 0.9));
-    const key = new THREE.DirectionalLight(0xffffff, 1.45);
-    key.position.set(10, 22, 14);
-    key.castShadow = true;
-    key.shadow.mapSize.set(2048, 2048);
-    key.shadow.camera.left = -24;
-    key.shadow.camera.right = 24;
-    key.shadow.camera.top = 24;
-    key.shadow.camera.bottom = -24;
-    key.shadow.bias = -0.0005;
-    this.scene.add(key);
-
-    const fill = new THREE.DirectionalLight(0x7dd3fc, 0.65);
-    fill.position.set(-12, 11, -10);
-    this.scene.add(fill);
-
-    const matDesk = new THREE.Mesh(
-      new THREE.PlaneGeometry(72, 54),
-      new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.88, metalness: 0.06 })
-    );
-    matDesk.rotation.x = -Math.PI / 2;
-    matDesk.receiveShadow = true;
-    this.scene.add(matDesk);
-
-    const grid = new THREE.GridHelper(64, 80, 0x1e3a5f, 0x162236);
-    grid.position.y = 0.003;
-    this.scene.add(grid);
-
+  private setupWorkplaneHelper() {
     // Subtle elevated translucent reference workplane shown when editing on Layer 2 / Layer 3
     const wpGrid = new THREE.GridHelper(18, 32, 0x38bdf8, 0x0ea5e9);
     const wpMats = Array.isArray(wpGrid.material) ? wpGrid.material : [wpGrid.material];
@@ -429,7 +438,7 @@ export class SimulatorScene3D {
     };
     buildMalePreviewPlug(this.previewPlugHousingMat, this.previewPlugBootMat, this.previewPlugGroup);
     buildMalePreviewPlug(
-      new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.52, metalness: 0.15 }),
+      new THREE.MeshStandardMaterial({ color: 0x232e3f, roughness: 0.44, metalness: 0.15 }),
       this.previewStartPlugBootMat,
       this.previewStartPlugGroup
     );
@@ -443,14 +452,85 @@ export class SimulatorScene3D {
     this.renderer.setSize(w, h);
   }
 
-  setCameraPreset(preset: 'iso' | 'top') {
-    if (preset === 'top') {
-      this.camera.position.set(-0.6, 13.0, 0.8);
-      this.controls.target.set(-0.6, 0.1, 0);
-    } else {
-      this.camera.position.set(-0.6, 9.4, 8.2);
-      this.controls.target.set(-0.6, 0.2, 0);
+  /**
+   * Smoothly reset to the default 3D isometric view, automatically framing the bounding box
+   * of all visible components & wires (falls back to workbench origin when empty).
+   */
+  resetCameraToFit() {
+    const box = new THREE.Box3();
+    this.compNodes.forEach((node) => {
+      for (const m of node.bodyMeshes) {
+        if (m.visible) box.expandByObject(m);
+      }
+    });
+    this.wireNodes.forEach((wn) => {
+      if (wn.normalMesh.visible) box.expandByObject(wn.normalMesh);
+    });
+
+    const isoDir = new THREE.Vector3(0, 9.2, 8.2).normalize();
+    let endTarget = new THREE.Vector3(-0.6, 0.2, 0);
+    let dist = 12.3;
+
+    if (!box.isEmpty()) {
+      const center = new THREE.Vector3();
+      const sphere = new THREE.Sphere();
+      box.getCenter(center);
+      box.getBoundingSphere(sphere);
+      endTarget.copy(center);
+      const halfFovRad = THREE.MathUtils.degToRad(this.camera.fov * 0.5);
+      const aspect = Math.max(0.6, this.camera.aspect);
+      const hFovHalf = Math.atan(Math.tan(halfFovRad) * aspect);
+      const limitingSin = Math.sin(Math.min(halfFovRad, hFovHalf));
+      const fitDist = (sphere.radius / Math.max(0.25, limitingSin)) * 1.18;
+      dist = THREE.MathUtils.clamp(fitDist, 7.2, 24);
     }
+
+    const endSph = new THREE.Spherical().setFromVector3(isoDir.multiplyScalar(dist));
+    endSph.phi = THREE.MathUtils.clamp(endSph.phi, 0.04, Math.PI * 0.96);
+    this.startSphericalCamAnim(endSph, endTarget, 0.3);
+  }
+
+  /** Smoothly animate camera along a spherical orbit arc to a unit viewing direction (never dives through target!) */
+  animateCameraToDirection(dir: THREE.Vector3) {
+    const endTarget = this.controls.target.clone();
+    const curDist = this.camera.position.distanceTo(this.controls.target);
+    const dist = THREE.MathUtils.clamp(curDist, 5.5, 18);
+    const endSph = new THREE.Spherical().setFromVector3(dir.clone().normalize().multiplyScalar(dist));
+    endSph.phi = THREE.MathUtils.clamp(endSph.phi, 0.04, Math.PI * 0.96);
+    this.startSphericalCamAnim(endSph, endTarget, 0.28);
+  }
+
+  private startSphericalCamAnim(endSph: THREE.Spherical, endTarget: THREE.Vector3, duration: number) {
+    const startOffset = new THREE.Vector3().subVectors(this.camera.position, this.controls.target);
+    const startSph = new THREE.Spherical().setFromVector3(startOffset);
+    // Shortest-arc azimuth delta in [-PI, PI]
+    let dTheta = endSph.theta - startSph.theta;
+    while (dTheta > Math.PI) dTheta -= Math.PI * 2;
+    while (dTheta < -Math.PI) dTheta += Math.PI * 2;
+    this.camAnim = {
+      startSph,
+      endSph,
+      dTheta,
+      startTarget: this.controls.target.clone(),
+      endTarget,
+      elapsed: 0,
+      duration
+    };
+  }
+
+  /** Orbit camera around current target by spherical delta (used when dragging the 3D ViewGizmo) */
+  orbitByDelta(dAzimuth: number, dPolar: number) {
+    this.camAnim = null;
+    this.scratchOffset.subVectors(this.camera.position, this.controls.target);
+    this.scratchSpherical.setFromVector3(this.scratchOffset);
+    this.scratchSpherical.theta -= dAzimuth;
+    this.scratchSpherical.phi = THREE.MathUtils.clamp(
+      this.scratchSpherical.phi - dPolar,
+      0.04,
+      Math.PI * 0.96
+    );
+    this.scratchOffset.setFromSpherical(this.scratchSpherical);
+    this.camera.position.copy(this.controls.target).add(this.scratchOffset);
     this.controls.update();
   }
 
@@ -460,6 +540,10 @@ export class SimulatorScene3D {
 
   setXrayMode(enabled: boolean) {
     this.xrayMode = enabled;
+  }
+
+  setStudioTheme(theme: StudioTheme) {
+    this.studioEnv.setTheme(theme);
   }
 
   projectToCanvas(
@@ -498,30 +582,59 @@ export class SimulatorScene3D {
     return { x: node.group.position.x + rx, z: node.group.position.z + rz };
   }
 
+  /** Live visual dimensions (accounts for parametric spur-gear tooth resizing) */
+  private getCompVisualBox(node: Comp3DNode): { w: number; h: number; d: number; centerY: number } {
+    const spec = getCatalogItem(node.modelId);
+    if (spec.kind === 'gear') {
+      const comp = this.compDataMap.get(node.uid);
+      const teeth = comp ? getGearTeeth(comp) : 24;
+      const outerR = getGearOuterRadius(teeth);
+      const outerD = outerR * 2;
+      return {
+        w: spec.size.w,
+        h: outerD,
+        d: outerD,
+        centerY: node.baseY + getGearHubLocalY(teeth, node.baseY)
+      };
+    }
+    const h = Math.max(0.28, spec.size.h);
+    return { w: spec.size.w, h, d: spec.size.d, centerY: node.baseY + h * 0.5 };
+  }
+
   getComponentTopAnchor(compUid: string): THREE.Vector3 | null {
     const node = this.compNodes.get(compUid);
     if (!node) return null;
-    const spec = getCatalogItem(node.modelId);
+    const vb = this.getCompVisualBox(node);
     const ctr = this.getBodyWorldCenterXZ(node);
-    const topY = node.baseY + Math.max(0.42, spec.size.h) + 0.28;
+    const topY = Math.max(node.baseY + 0.42, vb.centerY + vb.h * 0.5) + 0.28;
     return new THREE.Vector3(ctr.x, topY, ctr.z);
   }
 
   /** Rebuild 3D meshes whenever circuit topology changes, safely disposing old GPU resources! */
   syncCircuitGeometry(components: SimComponentInstance[], wires: SimWireInstance[]) {
-    // Preserve live animation angles, current opacities & wire flow phases across geometry rebuilds
-    // so dragging across grid steps NEVER flashes back to opacity=1 or twitches!
+    // Preserve live animation angles, separate solid/acrylic opacities & wire flow phases across geometry rebuilds
+    // so dragging across grid steps NEVER flashes solid parts (or deck brass standoffs during bottom-view)!
     const prevCompState = new Map<
       string,
-      { shaftX?: number; rotor?: number; switchZ?: number; bodyOpacity?: number; liftOffset?: number }
+      {
+        shaftX?: number;
+        rotor?: number;
+        switchZ?: number;
+        bodyOpacity?: number;
+        acrylicOpacity?: number;
+        liftOffset?: number;
+      }
     >();
     this.compNodes.forEach((n, uid) => {
       let bodyOpacity: number | undefined;
+      let acrylicOpacity: number | undefined;
       for (const m of n.bodyMeshes) {
         const rawMat = Array.isArray(m.material) ? m.material[0] : m.material;
-        if (rawMat instanceof THREE.MeshStandardMaterial && rawMat !== n.ledDomeMat) {
-          bodyOpacity = rawMat.opacity;
-          break;
+        if (!(rawMat instanceof THREE.MeshStandardMaterial) || rawMat === n.ledDomeMat) continue;
+        if (m.userData.isAcrylicPlate) {
+          if (acrylicOpacity === undefined) acrylicOpacity = rawMat.opacity;
+        } else if (!m.userData.isCarrierTrim) {
+          if (bodyOpacity === undefined) bodyOpacity = rawMat.opacity;
         }
       }
       if (bodyOpacity === undefined && n.ledDomeMat) bodyOpacity = n.ledDomeMat.opacity;
@@ -530,6 +643,7 @@ export class SimulatorScene3D {
         rotor: n.rotorGroup ? (n.rotorAxis === 'z' ? n.rotorGroup.rotation.z : n.rotorGroup.rotation.x) : undefined,
         switchZ: n.switchActuator?.rotation.z,
         bodyOpacity,
+        acrylicOpacity,
         liftOffset: Math.max(0, n.group.position.y - n.baseY)
       });
     });
@@ -546,6 +660,7 @@ export class SimulatorScene3D {
     disposeGroupChildren(this.compRoot, this.assets.sharedSet);
     disposeGroupChildren(this.wireRoot, this.assets.sharedSet);
     this.compNodes.clear();
+    this.compDataMap.clear();
     this.wireNodes.clear();
     this.busPosts = [];
     this.pinHitMeshes = [];
@@ -562,6 +677,7 @@ export class SimulatorScene3D {
     };
 
     for (const comp of components) {
+      this.compDataMap.set(comp.uid, comp);
       const spec = getCatalogItem(comp.modelId);
       const baseY = resolveComponentBaseY(comp, boards);
       const isPluggedOnBoard = hasPinPluggedOnBoard(comp, boards);
@@ -577,17 +693,21 @@ export class SimulatorScene3D {
           else node.rotorGroup.rotation.x = prev.rotor;
         }
         if (node.switchActuator && prev.switchZ !== undefined) node.switchActuator.rotation.z = prev.switchZ;
-        if (prev.bodyOpacity !== undefined && spec.kind !== 'breadboard') {
-          const op = prev.bodyOpacity;
+        if ((prev.bodyOpacity !== undefined || prev.acrylicOpacity !== undefined) && spec.kind !== 'breadboard') {
           const isChassis = spec.kind === 'chassis' || spec.kind === 'deck';
           for (const m of node.bodyMeshes) {
+            const isAcrylicMesh = isChassis && Boolean(m.userData.isAcrylicPlate);
+            const targetMeshOp = isAcrylicMesh
+              ? (prev.acrylicOpacity ?? 0.52)
+              : prev.bodyOpacity;
+            if (targetMeshOp === undefined) continue;
             const mats = Array.isArray(m.material) ? m.material : [m.material];
             for (const rawMat of mats) {
               if (!(rawMat instanceof THREE.MeshStandardMaterial)) continue;
               const isLedDome = rawMat === node.ledDomeMat;
-              rawMat.opacity = op;
-              rawMat.transparent = op < 0.99 || isLedDome || isChassis;
-              rawMat.depthWrite = isLedDome ? op >= 0.6 : isChassis ? op >= 0.5 : op >= 0.55;
+              rawMat.opacity = targetMeshOp;
+              rawMat.transparent = targetMeshOp < 0.99 || isLedDome || isAcrylicMesh;
+              rawMat.depthWrite = isAcrylicMesh ? false : isLedDome ? targetMeshOp >= 0.6 : targetMeshOp >= 0.55;
             }
           }
         }
@@ -1004,7 +1124,7 @@ export class SimulatorScene3D {
         }
       }
       this.wireNodes.set(it.w.uid, node);
-      this.wireRoot.add(node.normalMesh, node.hitMesh);
+      this.wireRoot.add(node.normalMesh, node.xrayMesh, node.hitMesh);
       node.particles.forEach((p) => this.wireRoot.add(p));
     }
   }
@@ -1276,6 +1396,10 @@ export class SimulatorScene3D {
     isBlocked = false,
     fixedIsPin = false
   ) {
+    if (this.previewWireXrayMesh) {
+      this.fxRoot.remove(this.previewWireXrayMesh);
+      this.previewWireXrayMesh = null;
+    }
     if (this.previewWireMesh) {
       this.fxRoot.remove(this.previewWireMesh);
       this.previewWireMesh.geometry.dispose();
@@ -1353,7 +1477,7 @@ export class SimulatorScene3D {
       const baseSeatY = Math.max(BREADBOARD_TOP_Y, endPos.y - 0.02);
       const plugBaseY = isBlocked ? baseSeatY + 0.16 : baseSeatY;
       this.previewPlugGroup.position.set(endPos.x, plugBaseY, endPos.z);
-      this.previewPlugHousingMat.color.setHex(isBlocked ? 0x7f1d1d : 0x111827);
+      this.previewPlugHousingMat.color.setHex(isBlocked ? 0x7f1d1d : 0x232e3f);
       this.previewPlugHousingMat.emissive.setHex(isBlocked ? 0xef4444 : 0x000000);
       this.previewPlugHousingMat.emissiveIntensity = isBlocked ? 0.35 : 0;
       this.previewPlugBootMat.color.setHex(isBlocked ? 0xf43f5e : color);
@@ -1377,12 +1501,13 @@ export class SimulatorScene3D {
     const { plan } = assignPreviewWireLayer(previewItem, committed, this.wireObstacles);
     const curve = buildFilletedPath(plan.corners, 0.09);
 
+    const previewGeo = new THREE.TubeGeometry(curve, 32, 0.028, 10, false);
     this.previewWireMat.color.setHex(color);
-    this.previewWireMesh = new THREE.Mesh(
-      new THREE.TubeGeometry(curve, 32, 0.028, 10, false),
-      this.previewWireMat
-    );
-    this.fxRoot.add(this.previewWireMesh);
+    this.previewWireMesh = new THREE.Mesh(previewGeo, this.previewWireMat);
+    liftXrayColor(color, this.previewWireXrayMat.color, 0.64, this.scratchHsl);
+    this.previewWireXrayMesh = new THREE.Mesh(previewGeo, this.previewWireXrayMat);
+    this.previewWireXrayMesh.renderOrder = 32;
+    this.fxRoot.add(this.previewWireMesh, this.previewWireXrayMesh);
   }
 
   setPlacementGhost(
@@ -1498,8 +1623,30 @@ export class SimulatorScene3D {
   }
 
   renderFrame(dt: number, sim: SimFrameResult, components: SimComponentInstance[], rs: SceneRenderState) {
+    if (this.camAnim) {
+      this.camAnim.elapsed += dt;
+      const rawT = Math.min(1, this.camAnim.elapsed / this.camAnim.duration);
+      const ease = 1 - Math.pow(1 - rawT, 3);
+      this.controls.target.lerpVectors(this.camAnim.startTarget, this.camAnim.endTarget, ease);
+      this.scratchSpherical.radius = THREE.MathUtils.lerp(
+        this.camAnim.startSph.radius,
+        this.camAnim.endSph.radius,
+        ease
+      );
+      this.scratchSpherical.phi = THREE.MathUtils.lerp(
+        this.camAnim.startSph.phi,
+        this.camAnim.endSph.phi,
+        ease
+      );
+      this.scratchSpherical.theta = this.camAnim.startSph.theta + this.camAnim.dTheta * ease;
+      this.scratchOffset.setFromSpherical(this.scratchSpherical);
+      this.camera.position.copy(this.controls.target).add(this.scratchOffset);
+      if (rawT >= 1) this.camAnim = null;
+    }
     this.controls.update();
     this.probePulsePhase += dt;
+
+    this.studioEnv.updateForCameraY(this.camera.position.y);
     // Hide elevated Layer 2/3 reference workplane grid in Observation mode for a clean distraction-free view!
     this.workPlaneGroup.visible = rs.isEditMode && this.activeWorkY > 0.05;
 
@@ -1515,11 +1662,11 @@ export class SimulatorScene3D {
   private updateSelectionIndicator(sim: SimFrameResult, rs: SceneRenderState) {
     const selectedNode = rs.selectedCompUid ? this.compNodes.get(rs.selectedCompUid) : undefined;
     if (selectedNode && rs.isEditMode && !rs.isWireFocus) {
-      const spec = getCatalogItem(selectedNode.modelId);
+      const vb = this.getCompVisualBox(selectedNode);
       const pad = 0.09;
-      const w = spec.size.w + pad;
-      const h = Math.max(0.28, spec.size.h) + pad;
-      const d = spec.size.d + pad;
+      const w = vb.w + pad;
+      const h = vb.h + pad;
+      const d = vb.d + pad;
       const t = 0.026;
       const armX = Math.min(0.26, w * 0.34);
       const armY = Math.min(0.18, h * 0.38);
@@ -1527,7 +1674,7 @@ export class SimulatorScene3D {
 
       const ctr = this.getBodyWorldCenterXZ(selectedNode);
       this.selectionGroup.visible = true;
-      this.selectionGroup.position.set(ctr.x, selectedNode.baseY + h * 0.5, ctr.z);
+      this.selectionGroup.position.set(ctr.x, vb.centerY, ctr.z);
       this.selectionGroup.rotation.y = selectedNode.group.rotation.y;
 
       for (const b of this.selectionBars) {
@@ -1549,7 +1696,7 @@ export class SimulatorScene3D {
       this.selectionBasePad.position.set(0, -h * 0.5 + 0.009, 0);
       this.probeHaloMesh.visible = false;
     } else if (selectedNode && !rs.isEditMode) {
-      const spec = getCatalogItem(selectedNode.modelId);
+      const vb = this.getCompVisualBox(selectedNode);
       const tel = sim.components[selectedNode.uid];
       const haloMat = this.probeHaloMesh.material as THREE.MeshBasicMaterial;
       haloMat.color.setHex(
@@ -1563,7 +1710,7 @@ export class SimulatorScene3D {
       const haloOffsetY = selectedNode.isPluggedOnBoard ? 0.016 : 0.011;
       this.probeHaloMesh.position.set(ctr.x, selectedNode.baseY + haloOffsetY, ctr.z);
       this.probeHaloMesh.rotation.y = selectedNode.group.rotation.y;
-      this.probeHaloMesh.scale.set(spec.size.w + 0.42, 1, spec.size.d + 0.42);
+      this.probeHaloMesh.scale.set(vb.w + 0.42, 1, vb.d + 0.42);
       this.selectionGroup.visible = false;
     } else {
       this.selectionGroup.visible = false;
@@ -1588,63 +1735,8 @@ export class SimulatorScene3D {
     this.pinHoleHighlightMat.depthTest = true;
     this.blockedHoleHighlightMat.depthTest = true;
 
-    // Mechanical drivetrain footprint-proximity coupling: spinning motors drive touching/nearby gears, axles & wheels!
-    const getFootprintBox = (c: SimComponentInstance) => {
-      const sp = getCatalogItem(c.modelId);
-      const [rbx, rbz] = sp.bodyCenter ? rotateGridOffset(sp.bodyCenter.x, sp.bodyCenter.z, c.rotQuarter) : [0, 0];
-      const odd = ((c.rotQuarter % 2) + 2) % 2 === 1;
-      const hw = (odd ? sp.size.d : sp.size.w) * 0.5;
-      const hd = (odd ? sp.size.w : sp.size.d) * 0.5;
-      return { cx: c.x + rbx, cy: c.y ?? 0, cz: c.z + rbz, hw, hd };
-    };
-    const boxesNear = (
-      a: { cx: number; cy: number; cz: number; hw: number; hd: number },
-      b: { cx: number; cy: number; cz: number; hw: number; hd: number },
-      margin: number
-    ) => {
-      if (Math.abs(a.cy - b.cy) > 0.75) return false;
-      const dx = Math.max(0, Math.abs(a.cx - b.cx) - (a.hw + b.hw));
-      const dz = Math.max(0, Math.abs(a.cz - b.cz) - (a.hd + b.hd));
-      return Math.hypot(dx, dz) <= margin;
-    };
-
-    const coupledRpm = new Map<string, number>();
-    const activeMotors: { box: { cx: number; cy: number; cz: number; hw: number; hd: number }; rpm: number }[] = [];
-    for (const c of components) {
-      const sp = getCatalogItem(c.modelId);
-      const t = sim.components[c.uid];
-      if (sp.kind === 'motor' && t?.motorRpm && Math.abs(t.motorRpm) > 5) {
-        activeMotors.push({ box: getFootprintBox(c), rpm: t.motorRpm });
-      }
-    }
-    if (activeMotors.length > 0) {
-      const mechParts = components
-        .filter((c) => {
-          const k = getCatalogItem(c.modelId).kind;
-          return k === 'gear' || k === 'axle' || k === 'wheel';
-        })
-        .map((c) => ({ c, box: getFootprintBox(c) }));
-      for (const mp of mechParts) {
-        for (const mot of activeMotors) {
-          if (boxesNear(mp.box, mot.box, 0.95)) {
-            coupledRpm.set(mp.c.uid, mot.rpm * 0.35);
-            break;
-          }
-        }
-      }
-      for (let pass = 0; pass < 3; pass++) {
-        for (const mp of mechParts) {
-          if (coupledRpm.has(mp.c.uid)) continue;
-          for (const other of mechParts) {
-            const r = coupledRpm.get(other.c.uid);
-            if (r !== undefined && boxesNear(mp.box, other.box, 0.85)) {
-              coupledRpm.set(mp.c.uid, r);
-              break;
-            }
-          }
-        }
-      }
-    }
+    solveDrivetrainRpm(components, sim, (uid) => this.compNodes.get(uid)?.baseY, this.coupledRpm);
+    const coupledRpm = this.coupledRpm;
 
     for (const comp of components) {
       const node = this.compNodes.get(comp.uid);
@@ -1688,7 +1780,16 @@ export class SimulatorScene3D {
           node.ledGlowSprite.visible = showGlow;
           if (showGlow) {
             const gMat = node.ledGlowSprite.material as THREE.SpriteMaterial;
-            gMat.opacity = Math.min(0.92, ledVisual * 0.86) * ledTraceGain;
+            // Use NormalBlending on light studio desk so red/green/blue halos stay deeply saturated instead of washing white!
+            const isLightStudio = this.studioEnv.theme === 'light';
+            const targetBlend = isLightStudio ? THREE.NormalBlending : THREE.AdditiveBlending;
+            if (gMat.blending !== targetBlend) {
+              gMat.blending = targetBlend;
+              gMat.needsUpdate = true;
+            }
+            const gain = isLightStudio ? 0.62 : 0.86;
+            const cap = isLightStudio ? 0.68 : 0.92;
+            gMat.opacity = Math.min(cap, ledVisual * gain) * ledTraceGain;
             const s = 0.46 + ledVisual * 0.56;
             node.ledGlowSprite.scale.set(s, s, 1);
           }
@@ -1696,13 +1797,13 @@ export class SimulatorScene3D {
       }
       if (node.motorShaft && tel.motorRpm) {
         const omega = (tel.motorRpm * Math.PI * 2) / 60;
-        node.motorShaft.rotation.x += Math.sign(omega) * Math.min(22, Math.abs(omega) * 0.08) * dt;
+        node.motorShaft.rotation.x += Math.sign(omega) * Math.min(36, Math.abs(omega) * VISUAL_OMEGA_SCALE) * dt;
       }
       if (node.rotorGroup) {
         const rpm = coupledRpm.get(comp.uid) ?? 0;
         if (Math.abs(rpm) > 1) {
           const omega = (rpm * Math.PI * 2) / 60;
-          const step = Math.sign(omega) * Math.min(14, Math.abs(omega) * 0.08) * dt;
+          const step = Math.sign(omega) * Math.min(36, Math.abs(omega) * VISUAL_OMEGA_SCALE) * dt;
           if (node.rotorAxis === 'z') node.rotorGroup.rotation.z += step;
           else node.rotorGroup.rotation.x += step;
         }
@@ -1727,19 +1828,49 @@ export class SimulatorScene3D {
       });
 
       const fadeLerp = Math.min(1, dt * 18);
+      const camY = this.camera.position.y;
+      // Auto-fade component carriers (breadboard, chassis, upper deck) whenever camera views their underside,
+      // letting the user inspect pins, solder joints & wiring tucked directly on top of the carrier!
+      const carrierUnderView =
+        spec.kind === 'breadboard'
+          ? camY < node.baseY - 0.04
+          : spec.kind === 'chassis'
+            ? camY < node.baseY - 0.01
+            : spec.kind === 'deck'
+              ? camY < node.baseY + spec.size.h - 0.16
+              : false;
+
+      if (node.breadboardHolesMat) {
+        const targetHoleOp = carrierUnderView ? 0.15 : 1.0;
+        const nextHoleOp =
+          Math.abs(targetHoleOp - node.breadboardHolesMat.opacity) < 0.012
+            ? targetHoleOp
+            : node.breadboardHolesMat.opacity + (targetHoleOp - node.breadboardHolesMat.opacity) * fadeLerp;
+        const wantHoleTrans = nextHoleOp < 0.99;
+        if (node.breadboardHolesMat.transparent !== wantHoleTrans) {
+          node.breadboardHolesMat.transparent = wantHoleTrans;
+          node.breadboardHolesMat.needsUpdate = true;
+        }
+        node.breadboardHolesMat.opacity = nextHoleOp;
+        node.breadboardHolesMat.depthWrite = !carrierUnderView && nextHoleOp >= 0.55;
+      }
+
       for (const m of node.bodyMeshes) {
         const isAcrylicMesh = isChassis && Boolean(m.userData.isAcrylicPlate);
+        const isCarrierTrim = isChassis && Boolean(m.userData.isCarrierTrim);
         const mats = Array.isArray(m.material) ? m.material : [m.material];
         for (const rawMat of mats) {
           if (!(rawMat instanceof THREE.MeshStandardMaterial)) continue;
           const isLedDome = rawMat === node.ledDomeMat;
           let targetOp = 1;
           if (spec.kind === 'breadboard') {
-            targetOp = 1;
+            targetOp = carrierUnderView ? 0.2 : 1;
           } else if (isAcrylicMesh) {
             const fadeChassis =
               rs.isWireFocus || this.xrayMode || isDraggingAnyPart || rs.isSoftTranslucent || trace !== null;
-            targetOp = fadeChassis ? 0.22 : 0.52;
+            targetOp = carrierUnderView ? 0.14 : fadeChassis ? 0.22 : 0.52;
+          } else if (isCarrierTrim && carrierUnderView) {
+            targetOp = 0.22;
           } else if (trace !== null) {
             // Observation-mode 3-tier visual hierarchy:
             // Tier 1 (Primary): 100% solid (LED dome 0.88)
@@ -1772,13 +1903,15 @@ export class SimulatorScene3D {
             rawMat.needsUpdate = true;
           }
           rawMat.opacity = nextOp;
-          // Acrylic sheets stay depthWrite=false so LED glows, wires & lower layers remain visible through them;
+          // Acrylic sheets & underside-faded carriers stay depthWrite=false so components/wires above remain crisp;
           // solid housings enable depthWrite >= 0.55 to prevent internal-to-outer occlusion pops during fade-in.
           rawMat.depthWrite = isAcrylicMesh
             ? false
-            : isLedDome
-              ? targetOp >= 0.6 || nextOp >= 0.6
-              : targetOp >= 0.55 || nextOp >= 0.55;
+            : (spec.kind === 'breadboard' || isCarrierTrim) && carrierUnderView
+              ? false
+              : isLedDome
+                ? targetOp >= 0.6 || nextOp >= 0.6
+                : targetOp >= 0.55 || nextOp >= 0.55;
 
           if (tel.health === 'burned') {
             rawMat.color.setHex(0x18181b);
@@ -1896,7 +2029,7 @@ export class SimulatorScene3D {
         plug.housingMat.color.copy(tc);
         plug.bootMat.color.copy(tc);
       } else {
-        plug.housingMat.color.setHex(plug.kind === 'solder' ? 0xdbeafe : 0x111827);
+        plug.housingMat.color.setHex(plug.kind === 'solder' ? 0xdbeafe : 0x232e3f);
         plug.bootMat.color.setHex(wireColor);
       }
 
@@ -1981,11 +2114,29 @@ export class SimulatorScene3D {
 
       if (isBeingReplugged) {
         wn.normalMesh.visible = false;
+        wn.xrayMesh.visible = false;
         for (const p of wn.particles) p.visible = false;
         return;
       }
 
       wn.normalMesh.visible = true;
+      // Depth-fail X-Ray silhouette pass: ONLY enabled for wires the user is actively focusing, hovering, or tracing
+      // (0 extra draw calls when idle & 0 in Play mode!)
+      const isHoveredWire =
+        rs.hoveredWireUid === wn.uid ||
+        (rs.hoveredPlug !== null && rs.hoveredPlug.wireUid === wn.uid);
+      const showXraySilhouette = isTraceWire || focusWire === wn.uid || isHoveredWire;
+      wn.xrayMesh.visible = showXraySilhouette;
+      if (showXraySilhouette) {
+        if (wireHealth === 'burned') {
+          wn.xrayMat.color.setHex(0x64748b);
+        } else if (this.thermalMode) {
+          wn.xrayMat.color.copy(tempToThermalColor(wireTemp));
+        } else {
+          liftXrayColor(wn.spec.color, wn.xrayMat.color, 0.62, this.scratchHsl);
+        }
+        wn.xrayMat.opacity = isSecondaryNetWire ? 0.28 : 0.46;
+      }
       // Unify fading: dim non-focused wires consistently during Observation trace, wire-focus, X-Ray, AND dragging!
       // In full-net wire trace, keep the clicked measured wire 100% solid & gently boosted while sibling net wires sit at 72%.
       const targetOpacity = trace !== null

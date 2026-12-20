@@ -424,10 +424,10 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     category: 'drivetrain',
     name: '尼龙减速直齿轮',
     shortName: '减速直齿轮',
-    specBadge: '32齿 · 模数0.5',
-    description: '套在车轴或马达输出轴上的减速直齿轮，降低转速放大驱动扭矩；靠近旋转马达或车轴时自动联动旋转。',
+    specBadge: '24齿(可调) · 模数0.5',
+    description: '支持 10~36 齿自定义的平行轴直齿轮。套在车轴上与横置马达主动小齿（10齿）外啮合时，按真实齿数比反向减速并放大扭矩。',
     pins: [],
-    size: { w: 0.24, h: 0.92, d: 0.92 }
+    size: { w: 0.24, h: 0.94, d: 0.94 }
   }
 ];
 

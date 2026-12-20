@@ -1030,3 +1030,137 @@ body,
   background: rgba(100, 116, 139, 0.2);
   color: #94a3b8;
 }
+
+/* ============================================================================
+ * Minimalist Semantic 3-Axis View Orientation Gizmo (Blender-inspired)
+ * ============================================================================ */
+.view-gizmo {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 96px;
+  height: 96px;
+  z-index: 22;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(15, 23, 42, 0.14) 0%, rgba(15, 23, 42, 0.04) 70%, transparent 100%);
+  transition: background 0.18s ease, box-shadow 0.18s ease;
+  user-select: none;
+  pointer-events: auto;
+}
+
+.view-gizmo:hover {
+  background: rgba(15, 23, 42, 0.34);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(148, 163, 184, 0.22);
+}
+
+.view-gizmo.is-light {
+  background: radial-gradient(circle, rgba(15, 23, 42, 0.07) 0%, rgba(15, 23, 42, 0.02) 70%, transparent 100%);
+}
+
+.view-gizmo.is-light:hover {
+  background: rgba(255, 255, 255, 0.56);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.12), inset 0 0 0 1px rgba(100, 116, 139, 0.28);
+}
+
+.vg-svg {
+  display: block;
+  width: 96px;
+  height: 96px;
+  cursor: grab;
+  overflow: visible;
+}
+
+.vg-svg.is-dragging {
+  cursor: grabbing;
+}
+
+.vg-hub {
+  fill: rgba(203, 213, 225, 0.65);
+}
+
+.view-gizmo.is-light .vg-hub {
+  fill: rgba(51, 65, 85, 0.65);
+}
+
+.vg-node {
+  cursor: pointer;
+}
+
+.vg-node:hover .vg-dot {
+  filter: brightness(1.18) drop-shadow(0 0 4px rgba(255, 255, 255, 0.45));
+}
+
+.vg-label {
+  fill: #ffffff;
+  font-weight: 700;
+  font-family: system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  pointer-events: none;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+.vg-home-btn {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.78);
+  color: #e2e8f0;
+  font-size: 13px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.6;
+  transform: scale(0.94);
+  transition: opacity 0.16s ease, transform 0.16s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.view-gizmo:hover .vg-home-btn,
+.vg-home-btn:focus-visible {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.vg-home-btn:hover {
+  background: #0ea5e9;
+  border-color: #38bdf8;
+  color: #ffffff;
+}
+
+.view-gizmo.is-light .vg-home-btn {
+  background: rgba(255, 255, 255, 0.88);
+  color: #334155;
+  border-color: rgba(100, 116, 139, 0.35);
+}
+
+.view-gizmo.is-light .vg-home-btn:hover {
+  background: #0284c7;
+  color: #ffffff;
+}
+
+.vg-under-tag {
+  position: absolute;
+  left: 50%;
+  bottom: -22px;
+  transform: translateX(-50%);
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  color: #fef3c7;
+  background: rgba(217, 119, 6, 0.88);
+  border: 1px solid rgba(251, 191, 36, 0.65);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.vg-under-tag.hidden {
+  display: none;
+}

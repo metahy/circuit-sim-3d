@@ -7,21 +7,24 @@ import {
   getOccupiedBreadboardHoles,
   HOLE_SNAP_RADIUS
 } from './breadboard';
-import { getCatalogItem, getPinWorldXZ, LAYER_HEIGHT, PITCH } from './catalog';
+import { getCatalogItem, getPinWorldXZ, LAYER_HEIGHT, PITCH, rotateGridOffset } from './catalog';
 import {
   computeComponentInspectTrace,
   computeWireInspectTrace,
   InspectTraceResult
 } from './circuitTrace';
+import { AXLE_HUB_LOCAL_Y, GEAR_HUB_LOCAL_Y } from './drivetrain';
 import { CircuitMNASolver } from './mnaSolver';
 import { SIM_PRESETS } from './presets';
 import { SimulatorScene3D } from './simScene';
+import { ViewOrientationGizmo } from './viewGizmo';
 import {
   SceneRenderState,
   SimComponentInstance,
   SimFrameResult,
   SimProjectSnapshot,
   SimWireInstance,
+  StudioTheme,
   WireEndpoint,
   WirePaletteItem
 } from './types';
@@ -95,7 +98,7 @@ let running = false;
 let thermalMode = false;
 let xrayMode = false;
 let altPeekActive = false;
-let isTopView = false;
+let studioTheme: StudioTheme = 'dark';
 let activeWorkLayer = 0; // 0 = Layer 1 (0), 1 = Layer 2 (1.6), 2 = Layer 3 (3.2)
 
 // Selection & Ephemeral Hover State
@@ -147,7 +150,7 @@ const btnRun = document.getElementById('btn-run') as HTMLButtonElement;
 const btnRepair = document.getElementById('btn-repair') as HTMLButtonElement;
 const btnXray = document.getElementById('btn-xray') as HTMLButtonElement;
 const btnThermal = document.getElementById('btn-thermal') as HTMLButtonElement;
-const btnCamTop = document.getElementById('btn-cam-top') as HTMLButtonElement;
+const btnTheme = document.getElementById('btn-theme') as HTMLButtonElement | null;
 const layerSwitchEl = document.querySelector('.sim-topbar .layer-switch') as HTMLElement | null;
 const layerBtns = [0, 1, 2].map((i) => document.getElementById(`btn-layer-${i}`) as HTMLButtonElement);
 const btnUndo = document.getElementById('btn-undo') as HTMLButtonElement;
@@ -158,6 +161,14 @@ const paletteList = document.getElementById('palette-list')!;
 const simPinLabelsEl = document.getElementById('sim-pin-labels')!;
 const wireTargetTagEl = document.getElementById('wire-target-tag')!;
 const probeBadgeEl = document.getElementById('probe-badge')!;
+const viewGizmoEl = document.getElementById('view-gizmo');
+const viewGizmo = viewGizmoEl
+  ? new ViewOrientationGizmo(viewGizmoEl, {
+      onSelectDirection: (dir) => simScene.animateCameraToDirection(dir),
+      onResetIso: () => simScene.resetCameraToFit(),
+      onOrbitDelta: (dAz, dPol) => simScene.orbitByDelta(dAz, dPol)
+    })
+  : null;
 const wiringBanner = document.getElementById('wiring-banner')!;
 const alertStack = document.getElementById('alert-stack')!;
 const statusModeEl = document.getElementById('status-mode')!;
@@ -397,8 +408,8 @@ function syncInspectorUI() {
         pushUndo();
         comp.customValue = value;
         const spec = getCatalogItem(comp.modelId);
-        if (spec.kind === 'battery') {
-          rebuildScene(); // Battery voltage text is baked onto 3D label texture
+        if (spec.kind === 'battery' || spec.kind === 'gear') {
+          rebuildScene(); // Battery voltage label & parametric spur gear geometry update in 3D
         } else {
           lastSimResult = solver.step(0.016, running, components, wires);
           syncInspectorUI();
@@ -611,10 +622,58 @@ function computeSnappedPlacement(
     }
   }
 
-  // 2) Auto-stack onto carrier decks (acrylic chassis / 2nd-tier standoff deck) matching the current layer!
+  // 2) Coaxial drivetrain auto-alignment:
+  //    - Spur gears gliding near a parallel steel axle snap coaxially onto the axle shaft height!
+  //    - Steel axles placed near wheels auto-align to the wheel hub height!
+  let snappedToDrivetrain = false;
+  if (!onBoard && !overHolelessBoard && spec.kind === 'gear') {
+    const [gAx, gAz] = rotateGridOffset(1, 0, rotQuarter);
+    for (const other of components) {
+      if (other.uid === ignoreCompUid) continue;
+      const oSpec = getCatalogItem(other.modelId);
+      if (oSpec.kind !== 'axle') continue;
+      const [aAx, aAz] = rotateGridOffset(0, 1, other.rotQuarter);
+      if (Math.abs(gAx * aAx + gAz * aAz) < 0.95) continue;
+      const dx = x - other.x;
+      const dz = z - other.z;
+      const axialProj = dx * aAx + dz * aAz;
+      const perpDist = Math.hypot(dx - axialProj * aAx, dz - axialProj * aAz);
+      if (perpDist <= 0.45 && Math.abs(axialProj) <= oSpec.size.d * 0.5 + 0.1) {
+        // Lock cleanly onto the axle line & coaxial hub elevation
+        x = other.x + axialProj * aAx;
+        z = other.z + axialProj * aAz;
+        y = (other.y ?? 0) + AXLE_HUB_LOCAL_Y - GEAR_HUB_LOCAL_Y;
+        ghostY = y;
+        snappedToDrivetrain = true;
+        break;
+      }
+    }
+  } else if (!onBoard && !overHolelessBoard && spec.kind === 'axle') {
+    const [aAx, aAz] = rotateGridOffset(0, 1, rotQuarter);
+    for (const other of components) {
+      if (other.uid === ignoreCompUid) continue;
+      const oSpec = getCatalogItem(other.modelId);
+      if (oSpec.kind !== 'wheel') continue;
+      const [wAx, wAz] = rotateGridOffset(1, 0, other.rotQuarter);
+      if (Math.abs(aAx * wAx + aAz * wAz) < 0.95) continue;
+      const dx = other.x - x;
+      const dz = other.z - z;
+      const axialProj = dx * aAx + dz * aAz;
+      const perpDist = Math.hypot(dx - axialProj * aAx, dz - axialProj * aAz);
+      if (perpDist <= 0.45 && Math.abs(axialProj) <= spec.size.d * 0.5 + 0.35) {
+        y = (other.y ?? 0) + oSpec.size.h * 0.5 - AXLE_HUB_LOCAL_Y;
+        ghostY = y;
+        snappedToDrivetrain = true;
+        break;
+      }
+    }
+  }
+
+  // 3) Auto-stack onto carrier decks (acrylic chassis / 2nd-tier standoff deck) matching the current layer!
   const canStackOnDeck =
     !onBoard &&
     !overHolelessBoard &&
+    !snappedToDrivetrain &&
     spec.kind !== 'chassis' &&
     spec.kind !== 'wheel' &&
     spec.kind !== 'caster' &&
@@ -793,10 +852,12 @@ btnThermal.addEventListener('click', () => {
   btnThermal.classList.toggle('active', thermalMode);
   simScene.setThermalMode(thermalMode);
 });
-btnCamTop.addEventListener('click', () => {
-  isTopView = !isTopView;
-  btnCamTop.classList.toggle('active', isTopView);
-  simScene.setCameraPreset(isTopView ? 'top' : 'iso');
+btnTheme?.addEventListener('click', () => {
+  studioTheme = studioTheme === 'dark' ? 'light' : 'dark';
+  btnTheme.classList.toggle('active', studioTheme === 'light');
+  btnTheme.textContent = studioTheme === 'light' ? '🌙 深色台面' : '☀️ 浅色台面';
+  simScene.setStudioTheme(studioTheme);
+  viewGizmo?.setTheme(studioTheme);
 });
 layerBtns.forEach((btn, idx) => {
   btn?.addEventListener('click', () => setWorkLayer(idx));
@@ -2009,6 +2070,7 @@ function animate() {
 
   lastSimResult = solver.step(dt, running, components, wires);
   simScene.renderFrame(dt, lastSimResult, components, buildSceneRenderState());
+  viewGizmo?.syncFromCamera(simScene.camera);
   syncOverlays();
 
   uiThrottleAccum += dt;

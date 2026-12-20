@@ -105,15 +105,17 @@ export const SIM_PRESETS: SimPreset[] = [
     summary: '一层底盘装电池、130 马达、齿轮车轴与轮胎；二层铜柱架装总开关与绿 LED 指示灯，立体跨层飞线供电！运行后点击二层开关可同时控制指示灯与一层车轮启停。',
     build: () => ({
       components: [
-        // Layer 1: Acrylic chassis + 2nd-tier brass standoff deck + battery + motor + drivetrain
+        // Layer 1: Acrylic chassis + 2nd-tier brass standoff deck + battery + coaxial rear axle drivetrain
+        // Rear axle, 24T spur gear & left/right wheels are strictly coaxial along World Z at Y = 0.89!
+        // Transverse 130 motor (rotQuarter = 1, Z-axis shaft at Y = 0.61) meshes its 10T brass pinion cleanly into g1!
         { uid: 'ch1', modelId: 'chassis-rc', x: 0, y: 0, z: 0, rotQuarter: 0 },
-        { uid: 'deck1', modelId: 'deck-upper', x: -1 * PITCH, y: 0.19, z: 0, rotQuarter: 0 },
-        { uid: 'bat1', modelId: 'bat-2s', x: -6 * PITCH, y: 0.19, z: 0, rotQuarter: 0 },
-        { uid: 'm1', modelId: 'motor-130', x: 6 * PITCH, y: 0.19, z: 0, rotQuarter: 0, stalled: false },
-        { uid: 'g1', modelId: 'gear-spur', x: 10 * PITCH, y: 0, z: 0, rotQuarter: 0 },
-        { uid: 'ax1', modelId: 'axle-steel', x: 10 * PITCH, y: 0, z: 0, rotQuarter: 0 },
-        { uid: 'whL', modelId: 'wheel-rubber', x: 10 * PITCH, y: 0, z: -7 * PITCH, rotQuarter: 1 },
-        { uid: 'whR', modelId: 'wheel-rubber', x: 10 * PITCH, y: 0, z: 7 * PITCH, rotQuarter: 1 },
+        { uid: 'deck1', modelId: 'deck-upper', x: 0, y: 0.19, z: 0, rotQuarter: 0 },
+        { uid: 'bat1', modelId: 'bat-2s', x: 5 * PITCH, y: 0.19, z: 0, rotQuarter: 2 },
+        { uid: 'm1', modelId: 'motor-130', x: -3 * PITCH, y: 0.19, z: -1 * PITCH, rotQuarter: 1, stalled: false },
+        { uid: 'g1', modelId: 'gear-spur', x: -5 * PITCH, y: 0.43, z: 2 * PITCH, rotQuarter: 1, customValue: 24 },
+        { uid: 'ax1', modelId: 'axle-steel', x: -5 * PITCH, y: 0.75, z: 0, rotQuarter: 0 },
+        { uid: 'whL', modelId: 'wheel-rubber', x: -5 * PITCH, y: 0, z: -6 * PITCH, rotQuarter: 1 },
+        { uid: 'whR', modelId: 'wheel-rubber', x: -5 * PITCH, y: 0, z: 6 * PITCH, rotQuarter: 1 },
         // Layer 2 (y = 1.75, sitting right on top of the upper acrylic deck!)
         { uid: 'sw1', modelId: 'sw-kcd1', x: -5 * PITCH, y: 1.75, z: -2 * PITCH, rotQuarter: 0, switchClosed: true },
         { uid: 'r1', modelId: 'res-220', x: 0, y: 1.75, z: -2 * PITCH, rotQuarter: 0 },

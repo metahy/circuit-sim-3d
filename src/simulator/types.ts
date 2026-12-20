@@ -1,4 +1,5 @@
 export type SimDomain = 'circuit' | 'mechanical';
+export type StudioTheme = 'dark' | 'light';
 
 export type SimCategory =
   | 'board'
