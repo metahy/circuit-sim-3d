@@ -272,7 +272,12 @@ export class CircuitMNASolver {
     return st;
   }
 
-  private computeTopologyKey(components: SimComponentInstance[], wires: SimWireInstance[]): string {
+  private computeTopologyKey(
+    components: SimComponentInstance[],
+    wires: SimWireInstance[],
+    detachedCompUid: string | null = null,
+    detachedWireUid: string | null = null
+  ): string {
     const parts: string[] = [];
     for (const c of components) {
       parts.push(`${c.uid}@${c.modelId}:${c.x.toFixed(3)},${(c.y ?? 0).toFixed(3)},${c.z.toFixed(3)},${c.rotQuarter}`);
@@ -283,11 +288,19 @@ export class CircuitMNASolver {
       const t = w.to.type === 'pin' ? `p:${w.to.compUid}:${w.to.pinId}` : `h:${w.to.boardUid}:${w.to.holeId}`;
       parts.push(`${w.uid}=${f}->${t}`);
     }
+    if (detachedCompUid || detachedWireUid) {
+      parts.push(`|det:${detachedCompUid ?? ''}:${detachedWireUid ?? ''}`);
+    }
     return parts.join(';');
   }
 
-  private compileTopology(components: SimComponentInstance[], wires: SimWireInstance[]): CompiledTopology {
-    const key = this.computeTopologyKey(components, wires);
+  private compileTopology(
+    components: SimComponentInstance[],
+    wires: SimWireInstance[],
+    detachedCompUid: string | null = null,
+    detachedWireUid: string | null = null
+  ): CompiledTopology {
+    const key = this.computeTopologyKey(components, wires, detachedCompUid, detachedWireUid);
     if (this.compiledTopo && this.compiledTopo.key === key) {
       return this.compiledTopo;
     }
@@ -327,12 +340,15 @@ export class CircuitMNASolver {
         }
 
         // Auto-plug into breadboard hole on the SAME vertical layer using O(1) grid lookup
-        const wp = getPinWorldXZ(comp.x, comp.z, comp.rotQuarter, pin.gx, pin.gz);
-        const holeHit = findNearestBoardHole(boards, wp.x, wp.z, HOLE_SNAP_RADIUS, comp.y ?? 0);
-        if (holeHit) {
-          const bk = busNodeKey(holeHit.boardUid, holeHit.hole.busId);
-          uf.union(pk, bk);
-          islandUf.union(pk, bk);
+        // (Skip while this component is actively lifted/dragged so passing over live rails never causes accidental shorts!)
+        if (comp.uid !== detachedCompUid) {
+          const wp = getPinWorldXZ(comp.x, comp.z, comp.rotQuarter, pin.gx, pin.gz);
+          const holeHit = findNearestBoardHole(boards, wp.x, wp.z, HOLE_SNAP_RADIUS, comp.y ?? 0);
+          if (holeHit) {
+            const bk = busNodeKey(holeHit.boardUid, holeHit.hole.busId);
+            uf.union(pk, bk);
+            islandUf.union(pk, bk);
+          }
         }
       }
     }
@@ -344,7 +360,7 @@ export class CircuitMNASolver {
     };
 
     for (const w of wires) {
-      if (!isValidEndpoint(w.from) || !isValidEndpoint(w.to)) continue;
+      if (w.uid === detachedWireUid || !isValidEndpoint(w.from) || !isValidEndpoint(w.to)) continue;
       const fk = endpointNodeKey(w.from, boardModelMap);
       const tk = endpointNodeKey(w.to, boardModelMap);
       uf.find(fk);
@@ -413,7 +429,7 @@ export class CircuitMNASolver {
     const wireNodes = new Int32Array(wires.length * 2);
     for (let wi = 0; wi < wires.length; wi++) {
       const w = wires[wi];
-      if (!isValidEndpoint(w.from) || !isValidEndpoint(w.to)) {
+      if (w.uid === detachedWireUid || !isValidEndpoint(w.from) || !isValidEndpoint(w.to)) {
         wireNodes[wi * 2] = -2;
         wireNodes[wi * 2 + 1] = -2;
       } else {
@@ -440,7 +456,9 @@ export class CircuitMNASolver {
     frameDt: number,
     running: boolean,
     components: SimComponentInstance[],
-    wires: SimWireInstance[]
+    wires: SimWireInstance[],
+    detachedCompUid: string | null = null,
+    detachedWireUid: string | null = null
   ): SimFrameResult {
     // Prune deleted components & wires
     const aliveIds = new Set(components.map((c) => c.uid));
@@ -493,7 +511,7 @@ export class CircuitMNASolver {
       return { simTime: this.simTime, running: false, components: compOut, wires: wireOut, warnings, errors };
     }
 
-    const topo = this.compileTopology(components, wires);
+    const topo = this.compileTopology(components, wires, detachedCompUid, detachedWireUid);
     const N = topo.nodeCount;
     const A = this.matA;
     const b = this.vecB;

@@ -114,7 +114,6 @@ type InteractionState =
       originalEndpoint: WireEndpoint;
       color: number;
       dragStarted: boolean;
-      awaitingClickDrop: boolean;
       returnToWireFocus: boolean;
     };
 
@@ -1961,7 +1960,6 @@ function startReplugging(
     originalEndpoint,
     color: wire.color,
     dragStarted: false,
-    awaitingClickDrop: false,
     returnToWireFocus
   });
 
@@ -1998,7 +1996,7 @@ function startReplugging(
   simScene.controls.enabled = false;
   domEl.style.cursor = 'grabbing';
   wiringBanner.textContent =
-    '🔌 正在改接导线端点：拖到或点击目标空孔/针脚完成改接（右键、Esc 或松手空白处自动复原）';
+    '🔌 正在拖拽改接导线端点：拖到目标空孔/针脚后松手完成（右键、Esc 或松手空白处自动复原）';
   wiringBanner.classList.remove('hidden');
   return true;
 }
@@ -2395,7 +2393,7 @@ domEl.addEventListener('pointermove', (e) => {
     }
 
     case 'replugging': {
-      if ((e.buttons & 1) !== 0 && !state.awaitingClickDrop) {
+      if ((e.buttons & 1) !== 0) {
         const moveDist = Math.hypot(e.clientX - pointerDownScreen.x, e.clientY - pointerDownScreen.y);
         if (moveDist > 5) state.dragStarted = true;
       }
@@ -2410,13 +2408,13 @@ domEl.addEventListener('pointermove', (e) => {
           domEl.style.cursor = 'not-allowed';
         } else {
           setWireTargetUI({ worldPos: target.worldPos, label: `✓ 改接到: ${target.labelBody}`, mode: 'end', isBoardHole });
-          statusHoverEl.textContent = `松手或点击改接到: ${target.labelBody}（右键/Esc 复原）`;
+          statusHoverEl.textContent = `松手改接到: ${target.labelBody}（右键/Esc 复原）`;
           domEl.style.cursor = 'grabbing';
         }
       } else {
         simScene.showBreadboardBusHighlights([]);
         setWireTargetUI(null);
-        statusHoverEl.textContent = '拖到或点击目标空孔/针脚改接端点（空白处松手或 Esc 复原）';
+        statusHoverEl.textContent = '拖到目标空孔/针脚后松手改接（空白处松手或 Esc 复原）';
         domEl.style.cursor = 'grabbing';
       }
       const layerBaseY = activeWorkLayer * LAYER_HEIGHT;
@@ -2729,13 +2727,14 @@ domEl.addEventListener('pointerup', (e) => {
     return;
   }
 
-  // 2) Finish re-plugging a Dupont plug (before orbit-drag moveDist check!)
+  // 2) Finish re-plugging a wire endpoint (drag-only; a plain click simply focuses the wire without unplugging!)
   if (state.kind === 'replugging') {
-    if (!state.dragStarted && !state.awaitingClickDrop) {
-      state.awaitingClickDrop = true;
+    const replugWireUid = state.wireUid;
+    if (!state.dragStarted) {
+      transitionTo({ kind: 'wire-focus', wireUid: replugWireUid });
+      domEl.style.cursor = 'grab';
       return;
     }
-    const replugWireUid = state.wireUid;
     const target = resolveTargetEndpoint(hit, { wireUid: replugWireUid, end: state.movingEnd });
     const wire = wires.find((w) => w.uid === replugWireUid);
     const nextFocus = state.returnToWireFocus
@@ -3319,19 +3318,15 @@ function syncOverlays() {
   }
 }
 
-function getSimActiveWires(): SimWireInstance[] {
-  if (state.kind === 'replugging' && (state.dragStarted || state.awaitingClickDrop)) {
-    const liftedUid = state.wireUid;
-    return wires.filter((w) => w.uid !== liftedUid);
-  }
-  return wires;
-}
-
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
 
-  lastSimResult = solver.step(dt, running, components, getSimActiveWires());
+  // While actively dragging a breadboard component or wire endpoint, lift it out of the circuit
+  // so dragging past intermediate live holes/rails never causes accidental mid-transit short circuits!
+  const detachedCompUid = state.kind === 'dragging-comp' && state.moved ? state.compUid : null;
+  const detachedWireUid = state.kind === 'replugging' && state.dragStarted ? state.wireUid : null;
+  lastSimResult = solver.step(dt, running, components, wires, detachedCompUid, detachedWireUid);
   if (running && !document.hidden) {
     let maxBuz = 0;
     for (const c of components) {
