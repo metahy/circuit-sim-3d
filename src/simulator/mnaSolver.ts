@@ -1,5 +1,5 @@
 import { getCatalogItem, getPinWorldXZ } from './catalog';
-import { BREADBOARD_HOLE_MAP, findNearestBoardHole, HOLE_SNAP_RADIUS } from './breadboard';
+import { findNearestBoardHole, getBoardHoleDef, HOLE_SNAP_RADIUS } from './breadboard';
 import {
   ComponentHealth,
   SimComponentInstance,
@@ -9,6 +9,17 @@ import {
   SimWireTelemetry,
   WireEndpoint
 } from './types';
+
+/** Hoisted static pin/voltage tables to eliminate per-iteration GC churn in the 60Hz MNA hot loop */
+const RGB_LED_VFS: readonly [number, number, number] = [2.0, 2.8, 3.0];
+const RGB_LED_PIN_IDX: readonly [number, number, number] = [0, 2, 3];
+const L293D_INPUT_PINS: readonly number[] = [0, 1, 6, 8, 9, 14];
+const L293D_HALF_BRIDGES: readonly (readonly [number, number, number])[] = [
+  [0, 1, 2],   // en12, in1 -> out1
+  [0, 6, 5],   // en12, in2 -> out2
+  [8, 9, 10],  // en34, in3 -> out3
+  [8, 14, 13]  // en34, in4 -> out4
+];
 
 /** Internal persistent physical state of each component across simulation timesteps */
 interface CompDynamicState {
@@ -23,6 +34,25 @@ interface CompDynamicState {
   burnReason?: string;
   ledConducting: boolean;
   reverseStressSec: number;
+  /** RGB LED per-channel conduction flags [R, G, B] */
+  rgbConducting: [boolean, boolean, boolean];
+  rgbCurrents: [number, number, number];
+  /** NPN transistor B-E diode state & converged C-E conductance */
+  npnBeOn: boolean;
+  npnGce: number;
+  /** Cached LDR resistance to avoid repeating Math.pow 56x/frame */
+  ldrLastLight: number;
+  ldrR: number;
+  /** 5V relay hysteresis contact state */
+  relayClosed: boolean;
+  /** YK04 warm-started supply voltage & reflected output load current (KCL) */
+  yk04VSup: number;
+  yk04ReflectedI: number;
+  /** L293D reflected VCC2 motor-rail current, warm-started voltages & 4x2-bit half-bridge state mask */
+  l293ReflectedI: number;
+  l293VLogic: number;
+  l293VPwr: number;
+  l293BridgeMask: number;
 }
 
 class UnionFind {
@@ -114,9 +144,9 @@ function busNodeKey(boardUid: string, busId: string): string {
   return `bus:${boardUid}:${busId}`;
 }
 
-function endpointNodeKey(ep: WireEndpoint): string {
+function endpointNodeKey(ep: WireEndpoint, boardModelMap: Map<string, string>): string {
   if (ep.type === 'pin') return pinNodeKey(ep.compUid, ep.pinId);
-  const def = BREADBOARD_HOLE_MAP.get(ep.holeId);
+  const def = getBoardHoleDef(boardModelMap.get(ep.boardUid) ?? 'breadboard-400', ep.holeId);
   return def ? busNodeKey(ep.boardUid, def.busId) : `hole:${ep.boardUid}:${ep.holeId}`;
 }
 
@@ -178,6 +208,19 @@ export class CircuitMNASolver {
       st.regLoadI = 0;
       st.regVIn = 0;
       st.ledConducting = false;
+      st.rgbConducting = [false, false, false];
+      st.rgbCurrents = [0, 0, 0];
+      st.npnBeOn = false;
+      st.npnGce = 1e-7;
+      st.ldrLastLight = -1;
+      st.ldrR = 10000;
+      st.relayClosed = false;
+      st.yk04VSup = 0;
+      st.yk04ReflectedI = 0;
+      st.l293ReflectedI = 0;
+      st.l293VLogic = 0;
+      st.l293VPwr = 0;
+      st.l293BridgeMask = 0;
     });
     this.wireStates.forEach((ws) => {
       ws.temp = 25;
@@ -209,7 +252,20 @@ export class CircuitMNASolver {
         temp: 25,
         health: 'ok',
         ledConducting: false,
-        reverseStressSec: 0
+        reverseStressSec: 0,
+        rgbConducting: [false, false, false],
+        rgbCurrents: [0, 0, 0],
+        npnBeOn: false,
+        npnGce: 1e-7,
+        ldrLastLight: -1,
+        ldrR: 10000,
+        relayClosed: false,
+        yk04VSup: 0,
+        yk04ReflectedI: 0,
+        l293ReflectedI: 0,
+        l293VLogic: 0,
+        l293VPwr: 0,
+        l293BridgeMask: 0
       };
       this.states.set(uid, st);
     }
@@ -238,7 +294,7 @@ export class CircuitMNASolver {
 
     const boards = components.filter((c) => getCatalogItem(c.modelId).kind === 'breadboard');
     const compUidSet = new Set(components.map((c) => c.uid));
-    const boardUidSet = new Set(boards.map((b) => b.uid));
+    const boardModelMap = new Map<string, string>(boards.map((b) => [b.uid, b.modelId]));
 
     const uf = new UnionFind();
     const islandUf = new UnionFind();
@@ -251,13 +307,24 @@ export class CircuitMNASolver {
       const spec = getCatalogItem(comp.modelId);
       if (spec.kind === 'breadboard' || spec.pins.length === 0) continue;
       let firstPk: string | null = null;
-      for (const pin of spec.pins) {
+      let secondIslandPk: string | null = null;
+      for (let pi = 0; pi < spec.pins.length; pi++) {
+        const pin = spec.pins[pi];
         const pk = pinNodeKey(comp.uid, pin.id);
         uf.find(pk);
         islandUf.find(pk);
         activeTerminals.push(pk);
-        if (firstPk) islandUf.union(firstPk, pk);
-        else firstPk = pk;
+        // Keep galvanically isolated pin groups (relay coil vs contacts, DPDT pole 1 vs pole 2) in separate islands!
+        const isSecondGroup =
+          (spec.kind === 'relay' && pi >= 2) ||
+          (spec.kind === 'dpdt' && pi >= 3);
+        if (isSecondGroup) {
+          if (secondIslandPk) islandUf.union(secondIslandPk, pk);
+          else secondIslandPk = pk;
+        } else {
+          if (firstPk) islandUf.union(firstPk, pk);
+          else firstPk = pk;
+        }
 
         // Auto-plug into breadboard hole on the SAME vertical layer using O(1) grid lookup
         const wp = getPinWorldXZ(comp.x, comp.z, comp.rotQuarter, pin.gx, pin.gz);
@@ -272,13 +339,14 @@ export class CircuitMNASolver {
 
     const isValidEndpoint = (ep: WireEndpoint): boolean => {
       if (ep.type === 'pin') return compUidSet.has(ep.compUid);
-      return boardUidSet.has(ep.boardUid) && BREADBOARD_HOLE_MAP.has(ep.holeId);
+      const bModel = boardModelMap.get(ep.boardUid);
+      return bModel !== undefined && getBoardHoleDef(bModel, ep.holeId) !== undefined;
     };
 
     for (const w of wires) {
       if (!isValidEndpoint(w.from) || !isValidEndpoint(w.to)) continue;
-      const fk = endpointNodeKey(w.from);
-      const tk = endpointNodeKey(w.to);
+      const fk = endpointNodeKey(w.from, boardModelMap);
+      const tk = endpointNodeKey(w.to, boardModelMap);
       uf.find(fk);
       uf.find(tk);
       islandUf.union(fk, tk);
@@ -349,8 +417,8 @@ export class CircuitMNASolver {
         wireNodes[wi * 2] = -2;
         wireNodes[wi * 2 + 1] = -2;
       } else {
-        wireNodes[wi * 2] = getNodeIdx(endpointNodeKey(w.from));
-        wireNodes[wi * 2 + 1] = getNodeIdx(endpointNodeKey(w.to));
+        wireNodes[wi * 2] = getNodeIdx(endpointNodeKey(w.from, boardModelMap));
+        wireNodes[wi * 2 + 1] = getNodeIdx(endpointNodeKey(w.to, boardModelMap));
       }
     }
 
@@ -490,9 +558,8 @@ export class CircuitMNASolver {
           const n1 = pins[1];
 
           if (st.health === 'burned') {
-            stampConductance(n0, n1, 1e-8);
-            if ((spec.kind === 'regulator' || spec.kind === 'potentiometer') && pins.length >= 3) {
-              stampConductance(pins[2], n1, 1e-8);
+            for (let pi = 1; pi < pins.length; pi++) {
+              stampConductance(pins[0], pins[pi], 1e-8);
             }
             continue;
           }
@@ -517,6 +584,148 @@ export class CircuitMNASolver {
               const closed = comp.switchClosed === true;
               const r = closed ? SW_CLOSED_R : 1e8;
               stampConductance(n0, n1, 1 / r);
+              break;
+            }
+            case 'dpdt': {
+              // 6-pin ON-OFF-ON DPDT toggle: [0:a1, 1:com1, 2:b1, 3:a2, 4:com2, 5:b2], customValue = -1 | 0 | +1
+              if (pins.length < 6) break;
+              const pos = Math.round(comp.customValue ?? 0);
+              const gLeft = pos < 0 ? 1 / SW_CLOSED_R : 1e-8;
+              const gRight = pos > 0 ? 1 / SW_CLOSED_R : 1e-8;
+              stampConductance(pins[1], pins[0], gLeft);
+              stampConductance(pins[1], pins[2], gRight);
+              stampConductance(pins[4], pins[3], gLeft);
+              stampConductance(pins[4], pins[5], gRight);
+              break;
+            }
+            case 'ldr': {
+              // GL5528 photoresistor: light 0% (dark) -> 100kΩ, 50% -> 10kΩ, 100% (bright) -> 1kΩ (cached!)
+              const light =
+                comp.customValue !== undefined && Number.isFinite(comp.customValue)
+                  ? Math.max(0, Math.min(100, comp.customValue))
+                  : 50;
+              if (light !== st.ldrLastLight) {
+                st.ldrLastLight = light;
+                st.ldrR = 1000 * Math.pow(100, 1 - light / 100);
+              }
+              stampConductance(n0, n1, 1 / st.ldrR);
+              break;
+            }
+            case 'rgb_led': {
+              // Common-cathode RGB LED: [0:R, 1:GND, 2:G, 3:B]
+              if (pins.length < 4) break;
+              for (let k = 0; k < 3; k++) {
+                const chNode = pins[RGB_LED_PIN_IDX[k]];
+                if (st.rgbConducting[k]) {
+                  const g = 1 / 18;
+                  stampConductance(chNode, n1, g);
+                  stampCurrent(n1, chNode, RGB_LED_VFS[k] * g);
+                } else {
+                  stampConductance(chNode, n1, 1e-7);
+                }
+              }
+              break;
+            }
+            case 'npn': {
+              // S8050 NPN BJT: [0:E, 1:B, 2:C] — B-E diode (0.65V) controls C-E saturation/active conductance
+              if (pins.length < 3) break;
+              const nE = pins[0];
+              const nB = pins[1];
+              const nC = pins[2];
+              if (st.npnBeOn) {
+                const gBe = 1 / 35;
+                stampConductance(nB, nE, gBe);
+                stampCurrent(nE, nB, 0.65 * gBe);
+              } else {
+                stampConductance(nB, nE, 1e-7);
+              }
+              stampConductance(nC, nE, Math.max(1e-7, st.npnGce));
+              break;
+            }
+            case 'relay': {
+              // 5V SPDT relay: [0:coil1, 1:coil2, 2:com, 3:nc, 4:no] — 70Ω coil isolated from 10A contacts
+              if (pins.length < 5) break;
+              stampConductance(pins[0], pins[1], 1 / 70);
+              const gNo = st.relayClosed ? 1 / 0.04 : 1e-8;
+              const gNc = st.relayClosed ? 1e-8 : 1 / 0.04;
+              stampConductance(pins[2], pins[4], gNo);
+              stampConductance(pins[2], pins[3], gNc);
+              break;
+            }
+            case 'rf_yk04': {
+              // YK04 433MHz 4-ch receiver: [0:gnd, 1:vcc, 2:d0, 3:d1, 4:d2, 5:d3, 6:vt]
+              if (pins.length < 7) break;
+              const nGnd = pins[0];
+              const nVcc = pins[1];
+              const vMax = spec.maxVoltage ?? 6.2;
+              stampConductance(nVcc, nGnd, 1 / 1000); // ~5mA quiescent draw
+              const rawVsup = (nVcc >= 0 ? lastV[nVcc] : 0) - (nGnd >= 0 ? lastV[nGnd] : 0);
+              const vSup = stepIdx === 0 && iter === 0 && rawVsup <= 0.01 ? st.yk04VSup : rawVsup;
+              const powered = vSup >= 2.8 && vSup <= vMax;
+              const mask = Math.round(comp.customValue ?? 0) & 0x0f;
+              const gOut = 1 / 120; // Authentic ~15mA weak signal drive!
+              const vHi = Math.max(0, vSup - 0.15);
+              for (let ch = 0; ch < 5; ch++) {
+                const nPin = pins[2 + ch];
+                const isHigh = powered && (ch < 4 ? ((mask >> ch) & 1) === 1 : mask !== 0);
+                if (powered) {
+                  stampConductance(nPin, nGnd, gOut);
+                  if (isHigh) stampCurrent(nGnd, nPin, vHi * gOut);
+                } else {
+                  stampConductance(nPin, nGnd, 1e-5);
+                }
+              }
+              // Reflect sourced output currents back to VCC->GND so KCL holds on supply & ground wires!
+              if (st.yk04ReflectedI > 1e-5 && vSup > 0.5) {
+                stampConductance(nVcc, nGnd, st.yk04ReflectedI / vSup);
+              }
+              break;
+            }
+            case 'l293d': {
+              // TI L293D Dual H-Bridge DIP-16:
+              // [0:en12, 1:in1, 2:out1, 3:gnd1, 4:gnd2, 5:out2, 6:in2, 7:vcc2,
+              //  8:en34, 9:in3, 10:out3, 11:gnd3, 12:gnd4, 13:out4, 14:in4, 15:vcc1]
+              if (pins.length < 16) break;
+              const nGnd = pins[3];
+              // Internal lead-frame shorts all 4 GND pins together
+              stampConductance(pins[3], pins[4], 1 / 0.02);
+              stampConductance(pins[3], pins[11], 1 / 0.02);
+              stampConductance(pins[3], pins[12], 1 / 0.02);
+              const nVcc1 = pins[15];
+              const nVcc2 = pins[7];
+              stampConductance(nVcc1, nGnd, 1 / 400); // Logic quiescent ~12mA
+              stampConductance(nVcc2, nGnd, 1 / 2000);
+              // Weak pull-down on logic inputs so floating pins stay reliably LOW
+              for (let k = 0; k < L293D_INPUT_PINS.length; k++) {
+                stampConductance(pins[L293D_INPUT_PINS[k]], nGnd, 1 / 100000);
+              }
+
+              const vGnd = nGnd >= 0 ? lastV[nGnd] : 0;
+              const rawVLogic = (nVcc1 >= 0 ? lastV[nVcc1] : 0) - vGnd;
+              const rawVPwr = (nVcc2 >= 0 ? lastV[nVcc2] : 0) - vGnd;
+              const vLogic = stepIdx === 0 && iter === 0 && rawVLogic <= 0.01 ? st.l293VLogic : rawVLogic;
+              const vPwr = stepIdx === 0 && iter === 0 && rawVPwr <= 0.01 ? st.l293VPwr : rawVPwr;
+              const logicOk = vLogic >= 3.5;
+
+              const gBridge = 1 / 1.4;
+              const vOutHi = Math.max(0, vPwr - 1.1); // Realistic Darlington saturation drop ~1.1V
+              for (let bi = 0; bi < L293D_HALF_BRIDGES.length; bi++) {
+                const [enIdx, inIdx, outIdx] = L293D_HALF_BRIDGES[bi];
+                const vEn = (pins[enIdx] >= 0 ? lastV[pins[enIdx]] : 0) - vGnd;
+                const vIn = (pins[inIdx] >= 0 ? lastV[pins[inIdx]] : 0) - vGnd;
+                const nOut = pins[outIdx];
+                if (logicOk && vEn >= 2.0) {
+                  stampConductance(nOut, nGnd, gBridge);
+                  if (vIn >= 2.0 && vOutHi > 0.05) {
+                    stampCurrent(nGnd, nOut, vOutHi * gBridge);
+                  }
+                } else {
+                  stampConductance(nOut, nGnd, 1e-6); // Hi-Z coast
+                }
+              }
+              if (st.l293ReflectedI > 1e-4 && vPwr > 0.5) {
+                stampConductance(nVcc2, nGnd, st.l293ReflectedI / vPwr);
+              }
               break;
             }
             case 'resistor': {
@@ -645,6 +854,112 @@ export class CircuitMNASolver {
               st.ledConducting = shouldConduct;
               anyNonlinearChanged = true;
             }
+          } else if (spec.kind === 'rgb_led' && pins.length >= 4) {
+            const vGnd = pins[1] >= 0 ? lastV[pins[1]] : 0;
+            for (let k = 0; k < 3; k++) {
+              const chNode = pins[RGB_LED_PIN_IDX[k]];
+              const vCh = chNode >= 0 ? lastV[chNode] : 0;
+              const shouldConduct = vCh - vGnd > RGB_LED_VFS[k] + 1e-4;
+              if (shouldConduct !== st.rgbConducting[k]) {
+                st.rgbConducting[k] = shouldConduct;
+                anyNonlinearChanged = true;
+              }
+            }
+          } else if (spec.kind === 'npn' && pins.length >= 3) {
+            const vE = pins[0] >= 0 ? lastV[pins[0]] : 0;
+            const vB = pins[1] >= 0 ? lastV[pins[1]] : 0;
+            const vC = pins[2] >= 0 ? lastV[pins[2]] : 0;
+            const beOn = vB - vE > 0.65 + 1e-4;
+            if (beOn !== st.npnBeOn) {
+              st.npnBeOn = beOn;
+              anyNonlinearChanged = true;
+            }
+            const ib = beOn ? Math.max(0, (vB - vE - 0.65) / 35) : 0;
+            const vCe = vC - vE;
+            let targetGce = 1e-7;
+            if (ib > 1e-6 && vCe >= -1e-4) {
+              // Smooth active-to-saturation transition with zero chattering even for low-current (<16mA) LED loads!
+              const gSat = 1 / 1.2;
+              const gActive = vCe > 1e-3 ? (100 * ib) / vCe : gSat;
+              targetGce = Math.max(1e-7, Math.min(gSat, gActive));
+            }
+            const prevGce = st.npnGce;
+            let nextGce = prevGce * 0.4 + targetGce * 0.6;
+            if (ib <= 1e-6 && nextGce < 1e-5) nextGce = 1e-7;
+            st.npnGce = nextGce;
+            if (Math.abs(nextGce - prevGce) > Math.max(1e-6, prevGce * 0.04)) {
+              anyNonlinearChanged = true;
+            }
+          } else if (spec.kind === 'relay' && pins.length >= 5) {
+            const vC0 = pins[0] >= 0 ? lastV[pins[0]] : 0;
+            const vC1 = pins[1] >= 0 ? lastV[pins[1]] : 0;
+            const vCoil = Math.abs(vC0 - vC1);
+            const nextClosed = st.relayClosed ? vCoil > 1.5 : vCoil >= 3.5;
+            if (nextClosed !== st.relayClosed) {
+              st.relayClosed = nextClosed;
+              anyNonlinearChanged = true;
+            }
+          } else if (spec.kind === 'rf_yk04' && pins.length >= 7) {
+            const vGnd = pins[0] >= 0 ? lastV[pins[0]] : 0;
+            const vVcc = pins[1] >= 0 ? lastV[pins[1]] : 0;
+            const vSup = Math.max(0, vVcc - vGnd);
+            const vMax = spec.maxVoltage ?? 6.2;
+            const powered = vSup >= 2.8 && vSup <= vMax;
+            const mask = Math.round(components[ci].customValue ?? 0) & 0x0f;
+            const vHi = Math.max(0, vSup - 0.15);
+            let sumSrcI = 0;
+            if (powered) {
+              for (let ch = 0; ch < 5; ch++) {
+                const isHigh = ch < 4 ? ((mask >> ch) & 1) === 1 : mask !== 0;
+                if (!isHigh) continue;
+                const vPin = (pins[2 + ch] >= 0 ? lastV[pins[2 + ch]] : 0) - vGnd;
+                sumSrcI += Math.max(0, (vHi - vPin) / 120);
+              }
+            }
+            const clampedSrcI = Math.min(0.25, sumSrcI);
+            if (Math.abs(vSup - st.yk04VSup) > 0.04 || Math.abs(clampedSrcI - st.yk04ReflectedI) > 0.001) {
+              st.yk04VSup = vSup;
+              st.yk04ReflectedI = clampedSrcI;
+              anyNonlinearChanged = true;
+            }
+          } else if (spec.kind === 'l293d' && pins.length >= 16) {
+            const vGnd = pins[3] >= 0 ? lastV[pins[3]] : 0;
+            const vLogic = Math.max(0, (pins[15] >= 0 ? lastV[pins[15]] : 0) - vGnd);
+            const vPwr = Math.max(0, (pins[7] >= 0 ? lastV[pins[7]] : 0) - vGnd);
+            let totalOutI = 0;
+            let nextMask = 0;
+            if (vLogic >= 3.5) {
+              const vOutHi = Math.max(0, vPwr - 1.1);
+              for (let bi = 0; bi < L293D_HALF_BRIDGES.length; bi++) {
+                const [enIdx, inIdx, outIdx] = L293D_HALF_BRIDGES[bi];
+                const vEn = (pins[enIdx] >= 0 ? lastV[pins[enIdx]] : 0) - vGnd;
+                const vIn = (pins[inIdx] >= 0 ? lastV[pins[inIdx]] : 0) - vGnd;
+                const vOut = (pins[outIdx] >= 0 ? lastV[pins[outIdx]] : 0) - vGnd;
+                let chState = 0; // 0=Hi-Z, 1=LOW, 2=HIGH
+                if (vEn >= 2.0) {
+                  if (vIn >= 2.0 && vOutHi > 0.05) {
+                    chState = 2;
+                    totalOutI += Math.max(0, (vOutHi - vOut) / 1.4);
+                  } else {
+                    chState = 1;
+                  }
+                }
+                nextMask |= chState << (bi * 2);
+              }
+            }
+            const clampedI = Math.min(3.0, totalOutI);
+            if (
+              nextMask !== st.l293BridgeMask ||
+              Math.abs(clampedI - st.l293ReflectedI) > 0.008 ||
+              Math.abs(vLogic - st.l293VLogic) > 0.04 ||
+              Math.abs(vPwr - st.l293VPwr) > 0.04
+            ) {
+              st.l293BridgeMask = nextMask;
+              st.l293ReflectedI = clampedI;
+              st.l293VLogic = vLogic;
+              st.l293VPwr = vPwr;
+              anyNonlinearChanged = true;
+            }
           } else if (spec.kind === 'regulator' && pins.length >= 3) {
             const nIn = pins[0];
             const nGnd = pins[1];
@@ -744,6 +1059,251 @@ export class CircuitMNASolver {
               if (st.temp >= 145) {
                 st.health = 'burned';
                 st.burnReason = `${spec.shortName} 过流烧毁！实际电流 ${(Math.abs(current) * 1000).toFixed(0)}mA 超过额定 ${(spec.maxCurrent * 1000).toFixed(0)}mA，触点过热熔断。建议更换 6A KCD1 船型开关！`;
+              }
+            }
+            break;
+          }
+          case 'dpdt': {
+            if (pins.length < 6) break;
+            const pos = Math.round(comp.customValue ?? 0);
+            let i1 = 0;
+            let i2 = 0;
+            if (pos < 0) {
+              i1 = ((pins[1] >= 0 ? lastV[pins[1]] : 0) - (pins[0] >= 0 ? lastV[pins[0]] : 0)) / SW_CLOSED_R;
+              i2 = ((pins[4] >= 0 ? lastV[pins[4]] : 0) - (pins[3] >= 0 ? lastV[pins[3]] : 0)) / SW_CLOSED_R;
+            } else if (pos > 0) {
+              i1 = ((pins[1] >= 0 ? lastV[pins[1]] : 0) - (pins[2] >= 0 ? lastV[pins[2]] : 0)) / SW_CLOSED_R;
+              i2 = ((pins[4] >= 0 ? lastV[pins[4]] : 0) - (pins[5] >= 0 ? lastV[pins[5]] : 0)) / SW_CLOSED_R;
+            }
+            const maxI = Math.max(Math.abs(i1), Math.abs(i2));
+            current = Math.abs(i1) >= Math.abs(i2) ? i1 : i2;
+            displayVoltage = (pins[1] >= 0 ? lastV[pins[1]] : 0) - (pins[4] >= 0 ? lastV[pins[4]] : 0);
+            powerLoss = (i1 * i1 + i2 * i2) * SW_CLOSED_R;
+            displayPower = powerLoss;
+            const iMax = spec.maxCurrent ?? 3.0;
+            ratedPower = iMax * iMax * SW_CLOSED_R * 2;
+            if (maxI > iMax * 1.05) {
+              overstressed = true;
+              const ratio = maxI / iMax;
+              st.temp += Math.min(400, ratio * ratio * 55) * dt;
+              if (st.temp >= 150) {
+                st.health = 'burned';
+                st.burnReason = `${spec.shortName} 触点过流熔毁！电流 ${maxI.toFixed(2)}A 超过额定 ${iMax}A。`;
+              }
+            }
+            break;
+          }
+          case 'ldr': {
+            const rLdr = st.ldrR;
+            current = vDiff / rLdr;
+            powerLoss = current * current * rLdr;
+            displayPower = powerLoss;
+            const pMax = spec.maxPower ?? 0.1;
+            ratedPower = pMax;
+            if (powerLoss > pMax * 1.15) {
+              overstressed = true;
+              st.temp += Math.min(350, (powerLoss / pMax) * 80) * dt;
+              if (st.temp >= 150) {
+                st.health = 'burned';
+                st.burnReason = `${spec.shortName} 过功率烧毁！实耗 ${powerLoss.toFixed(2)}W 超过额定 ${pMax}W，请配合分压电阻使用。`;
+              }
+            }
+            break;
+          }
+          case 'rgb_led': {
+            if (pins.length < 4) break;
+            const vGnd = pins[1] >= 0 ? lastV[pins[1]] : 0;
+            let maxChI = 0;
+            let sumI = 0;
+            let sumP = 0;
+            for (let k = 0; k < 3; k++) {
+              const chNode = pins[RGB_LED_PIN_IDX[k]];
+              const vCh = (chNode >= 0 ? lastV[chNode] : 0) - vGnd;
+              const iCh = st.rgbConducting[k] ? Math.max(0, (vCh - RGB_LED_VFS[k]) / 18) : 0;
+              st.rgbCurrents[k] = iCh;
+              if (iCh > maxChI) maxChI = iCh;
+              sumI += iCh;
+              sumP += iCh * Math.max(0, vCh);
+            }
+            current = sumI;
+            displayVoltage = Math.max(
+              (pins[0] >= 0 ? lastV[pins[0]] : 0) - vGnd,
+              (pins[2] >= 0 ? lastV[pins[2]] : 0) - vGnd,
+              (pins[3] >= 0 ? lastV[pins[3]] : 0) - vGnd
+            );
+            powerLoss = sumP;
+            displayPower = sumP;
+            const iMax = spec.maxCurrent ?? 0.035;
+            ratedPower = iMax * 3.0 * 3;
+            if (maxChI > iMax * 1.1) {
+              overstressed = true;
+              const ratio = maxChI / iMax;
+              st.temp += Math.min(480, ratio * ratio * 85) * dt;
+              if (st.temp >= 145) {
+                st.health = 'burned';
+                st.burnReason = `${spec.shortName} 单色通道过流烧毁！电流 ${(maxChI * 1000).toFixed(0)}mA 超过上限 ${(iMax * 1000).toFixed(0)}mA，请为 R/G/B 分别串联 220Ω~1kΩ 限流电阻。`;
+              }
+            }
+            break;
+          }
+          case 'npn': {
+            if (pins.length < 3) break;
+            const vE = pins[0] >= 0 ? lastV[pins[0]] : 0;
+            const vB = pins[1] >= 0 ? lastV[pins[1]] : 0;
+            const vC = pins[2] >= 0 ? lastV[pins[2]] : 0;
+            const vBe = vB - vE;
+            const vCe = vC - vE;
+            const ib = st.npnBeOn ? Math.max(0, (vBe - 0.65) / 35) : 0;
+            const ic = Math.max(0, vCe * st.npnGce);
+            current = ic;
+            displayVoltage = vCe;
+            powerLoss = Math.max(0, vCe * ic + Math.max(0, vBe) * ib);
+            displayPower = powerLoss;
+            const iMax = spec.maxCurrent ?? 0.8;
+            const pMax = spec.maxPower ?? 0.625;
+            ratedPower = pMax;
+            if (ic > iMax * 1.05 || ib > 0.08 || powerLoss > pMax * 1.15) {
+              overstressed = true;
+              const ratio = Math.max(ic / iMax, ib / 0.08, powerLoss / pMax);
+              st.temp += Math.min(420, ratio * ratio * 75) * dt;
+              if (st.temp >= 150) {
+                st.health = 'burned';
+                st.burnReason = `${spec.shortName} 过流/过热烧毁！Ic=${(ic * 1000).toFixed(0)}mA、Ib=${(ib * 1000).toFixed(1)}mA、功耗 ${powerLoss.toFixed(2)}W，请给基极串联限流电阻（如 1kΩ）并勿超 0.8A。`;
+              }
+            }
+            break;
+          }
+          case 'relay': {
+            if (pins.length < 5) break;
+            const vCoil = (pins[0] >= 0 ? lastV[pins[0]] : 0) - (pins[1] >= 0 ? lastV[pins[1]] : 0);
+            const iCoil = vCoil / 70;
+            const vCom = pins[2] >= 0 ? lastV[pins[2]] : 0;
+            const vSw = st.relayClosed
+              ? vCom - (pins[4] >= 0 ? lastV[pins[4]] : 0)
+              : vCom - (pins[3] >= 0 ? lastV[pins[3]] : 0);
+            const iContact = vSw / 0.04;
+            current = Math.abs(iContact) > 1e-3 ? iContact : iCoil;
+            displayVoltage = vCoil;
+            powerLoss = Math.abs(vCoil * iCoil) + iContact * iContact * 0.04;
+            displayPower = powerLoss;
+            ratedPower = spec.maxPower ?? 1.0;
+            const vMax = spec.maxVoltage ?? 8.5;
+            const iMax = spec.maxCurrent ?? 10.0;
+            if (Math.abs(vCoil) > vMax || Math.abs(iContact) > iMax * 1.05) {
+              overstressed = true;
+              st.temp += 160 * dt;
+              if (st.temp >= 150) {
+                st.health = 'burned';
+                st.burnReason = `${spec.shortName} 线圈过压或触点过流烧毁！线圈电压 ${Math.abs(vCoil).toFixed(1)}V（上限 ${vMax}V）、触点电流 ${Math.abs(iContact).toFixed(1)}A。`;
+              }
+            }
+            break;
+          }
+          case 'rf_yk04': {
+            if (pins.length < 7) break;
+            const vGnd = pins[0] >= 0 ? lastV[pins[0]] : 0;
+            const vSup = (pins[1] >= 0 ? lastV[pins[1]] : 0) - vGnd;
+            const mask = Math.round(comp.customValue ?? 0) & 0x0f;
+            const vMax = spec.maxVoltage ?? 6.2;
+            const iMaxPin = spec.maxCurrent ?? 0.03;
+            const powered = vSup >= 2.8 && vSup <= vMax;
+            const vHi = Math.max(0, vSup - 0.15);
+            let maxPinI = 0;
+            let sumOutI = 0;
+            let driverLoss = 0;
+            for (let ch = 0; ch < 5; ch++) {
+              const isHigh = powered && (ch < 4 ? ((mask >> ch) & 1) === 1 : mask !== 0);
+              const vPin = (pins[2 + ch] >= 0 ? lastV[pins[2 + ch]] : 0) - vGnd;
+              const iPin = powered ? (isHigh ? (vHi - vPin) / 120 : -vPin / 120) : 0;
+              if (Math.abs(iPin) > maxPinI) maxPinI = Math.abs(iPin);
+              if (iPin > 0) {
+                sumOutI += iPin;
+                driverLoss += iPin * Math.max(0, vSup - vPin);
+              } else {
+                driverLoss += (-iPin) * Math.max(0, vPin);
+              }
+            }
+            current = Math.max(0, vSup / 1000) + sumOutI;
+            displayVoltage = vSup;
+            // Internal chip dissipation only (quiescent + output stage drop; excludes external LED/resistor power!)
+            powerLoss = Math.max(0, (vSup * vSup) / 1000) + driverLoss;
+            displayPower = powerLoss;
+            ratedPower = 0.25;
+            if (vSup > vMax) {
+              overstressed = true;
+              st.temp += Math.min(480, (vSup - 5.5) * 160) * dt;
+              if (st.temp >= 140) {
+                st.health = 'burned';
+                st.burnReason = `${spec.shortName} 过压烧毁！供电 ${vSup.toFixed(1)}V 远超 5.5V 安全上限，请务必先经 LM7805 稳压至 5.0V 后再接 YK04！`;
+              }
+            } else if (maxPinI > iMaxPin * 1.05) {
+              overstressed = true;
+              st.temp += Math.min(360, (maxPinI / iMaxPin) * 95) * dt;
+              if (st.temp >= 145) {
+                st.health = 'burned';
+                st.burnReason = `${spec.shortName} 输出脚过载烧毁！单脚输出 ${(maxPinI * 1000).toFixed(0)}mA 超过弱电信号上限（~15mA），驱动马达请改接 L293D 或 S8050 三极管！`;
+              }
+            }
+            break;
+          }
+          case 'l293d': {
+            if (pins.length < 16) break;
+            const vGnd = pins[3] >= 0 ? lastV[pins[3]] : 0;
+            const vLogic = (pins[15] >= 0 ? lastV[pins[15]] : 0) - vGnd;
+            const vPwr = (pins[7] >= 0 ? lastV[pins[7]] : 0) - vGnd;
+            const vOutHi = Math.max(0, vPwr - 1.1);
+            let sumSourceI = 0;
+            let sumSinkI = 0;
+            let chipLoss = Math.max(0, (vLogic * vLogic) / 400);
+            if (vLogic >= 3.5) {
+              for (let bi = 0; bi < L293D_HALF_BRIDGES.length; bi++) {
+                const [enIdx, inIdx, outIdx] = L293D_HALF_BRIDGES[bi];
+                const vEn = (pins[enIdx] >= 0 ? lastV[pins[enIdx]] : 0) - vGnd;
+                const vIn = (pins[inIdx] >= 0 ? lastV[pins[inIdx]] : 0) - vGnd;
+                const vOut = (pins[outIdx] >= 0 ? lastV[pins[outIdx]] : 0) - vGnd;
+                if (vEn >= 2.0) {
+                  if (vIn >= 2.0 && vOutHi > 0.05) {
+                    const iOut = Math.max(0, (vOutHi - vOut) / 1.4);
+                    sumSourceI += iOut;
+                    chipLoss += iOut * Math.max(0, vPwr - vOut);
+                  } else {
+                    const iSink = Math.max(0, vOut / 1.4);
+                    sumSinkI += iSink;
+                    chipLoss += iSink * Math.max(0, vOut);
+                  }
+                }
+              }
+            }
+            // max(source, sink) is exact for BOTH symmetric H-bridge loads AND single-ended loads!
+            current = Math.max(sumSourceI, sumSinkI);
+            displayVoltage = vPwr > 0.2 ? vPwr : vLogic;
+            powerLoss = chipLoss;
+            displayPower = chipLoss;
+            const pMax = spec.maxPower ?? 3.5;
+            const iMax = spec.maxCurrent ?? 1.2;
+            const vPwrMax = spec.maxVoltage ?? 36;
+            ratedPower = pMax;
+            if (vLogic > 8.0) {
+              overstressed = true;
+              st.temp += Math.min(480, (vLogic - 7.0) * 140) * dt;
+              if (st.temp >= 150) {
+                st.health = 'burned';
+                st.burnReason = `${spec.shortName} 逻辑端 VCC1 过压烧毁！VCC1=${vLogic.toFixed(1)}V（上限 7V），请接 LM7805 的 +5V 稳压输出！`;
+              }
+            } else if (vPwr > vPwrMax) {
+              overstressed = true;
+              st.temp += Math.min(480, (vPwr - vPwrMax) * 90) * dt;
+              if (st.temp >= 150) {
+                st.health = 'burned';
+                st.burnReason = `${spec.shortName} 电机供电 VCC2 过压烧毁！VCC2=${vPwr.toFixed(1)}V 超过上限 ${vPwrMax}V。`;
+              }
+            } else if (current > iMax * 1.15 || chipLoss > pMax * 1.15) {
+              overstressed = true;
+              const ratio = Math.max(current / iMax, chipLoss / pMax);
+              st.temp += Math.min(420, ratio * 75) * dt;
+              if (st.temp >= 155) {
+                st.health = 'burned';
+                st.burnReason = `${spec.shortName} 过流/过热烧毁！负载电流 ${current.toFixed(2)}A、片内损耗 ${chipLoss.toFixed(1)}W 超过安全上限。`;
               }
             }
             break;
@@ -986,7 +1546,7 @@ export class CircuitMNASolver {
 
         if (ws.temp >= 155) {
           ws.health = 'burned';
-          ws.burnReason = `杜邦导线过流熔断！流经电流高达 ${absI.toFixed(2)}A（细杜邦线安全上限 2.8A），请排查是否正负极直接短路或缺少限流电阻！`;
+          ws.burnReason = `连接导线过流熔断！流经电流高达 ${absI.toFixed(2)}A（28AWG 导线安全上限 2.8A），请排查是否正负极直接短路或缺少限流电阻！`;
         } else {
           ws.health = ws.temp >= 72 ? 'hot' : 'ok';
         }
@@ -1012,11 +1572,20 @@ export class CircuitMNASolver {
       const current = st.health === 'burned' ? 0 : finalCompCurrent[ci];
       const power = st.health === 'burned' ? 0 : finalCompPower[ci];
       let ledBrightness = 0;
+      let rgbBrightness: [number, number, number] | undefined;
       let buzzerLevel = 0;
 
       if (spec.kind === 'led' && st.health !== 'burned') {
         const iRated = spec.ratedCurrent ?? 0.02;
         ledBrightness = current > 1e-5 ? Math.min(1.25, current / iRated) : 0;
+      } else if (spec.kind === 'rgb_led' && st.health !== 'burned') {
+        const iRated = spec.ratedCurrent ?? 0.02;
+        rgbBrightness = [
+          st.rgbCurrents[0] > 1e-5 ? Math.min(1.25, st.rgbCurrents[0] / iRated) : 0,
+          st.rgbCurrents[1] > 1e-5 ? Math.min(1.25, st.rgbCurrents[1] / iRated) : 0,
+          st.rgbCurrents[2] > 1e-5 ? Math.min(1.25, st.rgbCurrents[2] / iRated) : 0
+        ];
+        ledBrightness = Math.max(rgbBrightness[0], rgbBrightness[1], rgbBrightness[2]);
       } else if (spec.kind === 'buzzer' && st.health !== 'burned' && st.ledConducting && current > 0.002) {
         const vf = spec.forwardVoltage ?? 1.8;
         buzzerLevel = Math.min(1, Math.max(0.15, (voltage - vf) / 3.2));
@@ -1037,6 +1606,8 @@ export class CircuitMNASolver {
         health: st.health,
         burnReason: st.burnReason,
         ledBrightness,
+        rgbBrightness,
+        relayClosed: spec.kind === 'relay' ? st.relayClosed && st.health !== 'burned' : undefined,
         buzzerLevel,
         motorRpm: (st.motorOmega * 60) / (2 * Math.PI),
         capChargeV: st.capV,
@@ -1056,7 +1627,7 @@ export class CircuitMNASolver {
       if (ws.health === 'burned' && ws.burnReason) {
         errors.push(ws.burnReason);
       } else if (ws.health === 'hot') {
-        warnings.push(`杜邦导线正在发烫 (${ws.temp.toFixed(0)}°C / ${Math.abs(current).toFixed(2)}A)，请排查过流或短路！`);
+        warnings.push(`连接导线正在发烫 (${ws.temp.toFixed(0)}°C / ${Math.abs(current).toFixed(2)}A)，请排查过流或短路！`);
       }
 
       wireTelemetry[w.uid] = {

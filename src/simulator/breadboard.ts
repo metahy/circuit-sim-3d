@@ -16,19 +16,27 @@ export interface BreadboardHoleDef {
 
 export const BREADBOARD_TOP_Y = 0.28;
 
-/**
- * Build standard 400-hole breadboard hole map:
- * - 30 columns (gx from -14 to +15, col 1..30)
- * - Top power rails: gz = -8 (rail+ red), gz = -7 (rail- blue) — 25 holes (5 groups of 5, skipping every 6th)
- * - Upper main strips A-E: gz = -5, -4, -3, -2, -1 (each column's 5 holes shorted together!)
- * - Center DIP channel: gz = 0 (empty gap, 0.28 spacing lets DIP chips span cleanly across!)
- * - Lower main strips F-J: gz = +1, +2, +3, +4, +5 (each column's 5 holes shorted together!)
- * - Bottom power rails: gz = +7 (rail+ red), gz = +8 (rail- blue)
- */
-function generate400HoleDefs(): BreadboardHoleDef[] {
-  const holes: BreadboardHoleDef[] = [];
+export interface BreadboardSpec {
+  modelId: string;
+  cols: number;
+  railBlocks: number;
+  holes: BreadboardHoleDef[];
+  holeMap: Map<string, BreadboardHoleDef>;
+  gridMap: Map<string, BreadboardHoleDef>;
+  busToHoles: Map<string, BreadboardHoleDef[]>;
+  minGx: number;
+  maxGx: number;
+  minGz: number;
+  maxGz: number;
+}
 
-  // Power rails (5 blocks of 5 holes = 25 holes per rail, all 25 shorted on same rail bus)
+/**
+ * Generate a standard 2.54mm breadboard hole matrix:
+ * - 400-hole half-size (MB-102 half): 30 columns (gx -14..+15) + 4 rails × 25 holes (5 blocks of 5)
+ * - 830-hole full-size (MB-102 full): 63 columns (gx -31..+31) + 4 rails × 50 holes (10 blocks of 5)
+ */
+function buildBreadboardSpec(modelId: string, cols: number, railBlocks: number): BreadboardSpec {
+  const holes: BreadboardHoleDef[] = [];
   const railConfigs: { gz: number; prefix: string; group: BreadboardHoleDef['group'] }[] = [
     { gz: -8, prefix: 'TP', group: 'rail-top-pos' },
     { gz: -7, prefix: 'TN', group: 'rail-top-neg' },
@@ -36,10 +44,15 @@ function generate400HoleDefs(): BreadboardHoleDef[] {
     { gz: 8, prefix: 'BN', group: 'rail-bot-neg' }
   ];
 
+  const is830 = cols >= 60;
   for (const rc of railConfigs) {
     let idx = 1;
-    for (let block = 0; block < 5; block++) {
-      const startGx = -14 + block * 6;
+    for (let block = 0; block < railBlocks; block++) {
+      const startGx = is830
+        ? block < 5
+          ? -29 + block * 6
+          : 1 + (block - 5) * 6
+        : -14 + block * 6;
       for (let k = 0; k < 5; k++) {
         const gx = startGx + k;
         holes.push({
@@ -54,17 +67,17 @@ function generate400HoleDefs(): BreadboardHoleDef[] {
     }
   }
 
-  // Main 30 columns × (A..E on top, F..J on bottom) = 300 holes
   const topRows = ['A', 'B', 'C', 'D', 'E'];
   const botRows = ['F', 'G', 'H', 'I', 'J'];
+  const colOrigin = is830 ? -32 : -15; // 830: col 1..63 -> gx -31..+31; 400: col 1..30 -> gx -14..+15
 
-  for (let col = 1; col <= 30; col++) {
-    const gx = -15 + col; // -14 .. +15
+  for (let col = 1; col <= cols; col++) {
+    const gx = colOrigin + col;
     topRows.forEach((rowLetter, rIdx) => {
       holes.push({
         holeId: `${rowLetter}${col}`,
         gx,
-        gz: -5 + rIdx, // -5..-1
+        gz: -5 + rIdx,
         busId: `bus:TOP_${col}`,
         group: 'strip-top'
       });
@@ -73,46 +86,61 @@ function generate400HoleDefs(): BreadboardHoleDef[] {
       holes.push({
         holeId: `${rowLetter}${col}`,
         gx,
-        gz: 1 + rIdx, // +1..+5
+        gz: 1 + rIdx,
         busId: `bus:BOT_${col}`,
         group: 'strip-bot'
       });
     });
   }
 
-  return holes;
+  const holeMap = new Map<string, BreadboardHoleDef>(holes.map((h) => [h.holeId, h]));
+  const gridMap = new Map<string, BreadboardHoleDef>(holes.map((h) => [`${h.gx},${h.gz}`, h]));
+  const busToHoles = new Map<string, BreadboardHoleDef[]>();
+  let minGx = Infinity;
+  let maxGx = -Infinity;
+  let minGz = Infinity;
+  let maxGz = -Infinity;
+  for (const h of holes) {
+    const list = busToHoles.get(h.busId) ?? [];
+    list.push(h);
+    busToHoles.set(h.busId, list);
+    if (h.gx < minGx) minGx = h.gx;
+    if (h.gx > maxGx) maxGx = h.gx;
+    if (h.gz < minGz) minGz = h.gz;
+    if (h.gz > maxGz) maxGz = h.gz;
+  }
+
+  return { modelId, cols, railBlocks, holes, holeMap, gridMap, busToHoles, minGx, maxGx, minGz, maxGz };
 }
 
-export const BREADBOARD_400_HOLES: BreadboardHoleDef[] = generate400HoleDefs();
-export const BREADBOARD_HOLE_MAP = new Map<string, BreadboardHoleDef>(
-  BREADBOARD_400_HOLES.map((h) => [h.holeId, h])
-);
-const BREADBOARD_GRID_MAP = new Map<string, BreadboardHoleDef>(
-  BREADBOARD_400_HOLES.map((h) => [`${h.gx},${h.gz}`, h])
-);
-const BOARD_MIN_GX = -14;
-const BOARD_MAX_GX = 15;
-const BOARD_MIN_GZ = -8;
-const BOARD_MAX_GZ = 8;
+const BREADBOARD_SPEC_400: BreadboardSpec = buildBreadboardSpec('breadboard-400', 30, 5);
+const BREADBOARD_SPEC_830: BreadboardSpec = buildBreadboardSpec('breadboard-830', 63, 10);
 
-const BUS_TO_HOLES = new Map<string, BreadboardHoleDef[]>();
-for (const h of BREADBOARD_400_HOLES) {
-  const list = BUS_TO_HOLES.get(h.busId) ?? [];
-  list.push(h);
-  BUS_TO_HOLES.set(h.busId, list);
+const BREADBOARD_SPEC_REGISTRY = new Map<string, BreadboardSpec>([
+  ['breadboard-400', BREADBOARD_SPEC_400],
+  ['breadboard-830', BREADBOARD_SPEC_830]
+]);
+
+export function getBreadboardSpec(modelId = 'breadboard-400'): BreadboardSpec {
+  return BREADBOARD_SPEC_REGISTRY.get(modelId) ?? BREADBOARD_SPEC_400;
 }
 
-export function getBusHolesForHole(holeId: string): BreadboardHoleDef[] {
-  const def = BREADBOARD_HOLE_MAP.get(holeId);
+export function getBoardHoleDef(boardModelId: string, holeId: string): BreadboardHoleDef | undefined {
+  return getBreadboardSpec(boardModelId).holeMap.get(holeId);
+}
+
+export function getBusHolesForHole(holeId: string, boardModelId = 'breadboard-400'): BreadboardHoleDef[] {
+  const bSpec = getBreadboardSpec(boardModelId);
+  const def = bSpec.holeMap.get(holeId);
   if (!def) return [];
-  return BUS_TO_HOLES.get(def.busId) ?? [];
+  return bSpec.busToHoles.get(def.busId) ?? [];
 }
 
 export function getHoleWorldPos(
   board: SimComponentInstance,
   holeId: string
 ): { x: number; y: number; z: number } | null {
-  const def = BREADBOARD_HOLE_MAP.get(holeId);
+  const def = getBoardHoleDef(board.modelId, holeId);
   if (!def) return null;
   const [rx, rz] = rotateGridOffset(def.gx, def.gz, board.rotQuarter);
   return {
@@ -154,6 +182,7 @@ export function findNearestBoardHole(
 
   for (const board of boards) {
     if (compY !== undefined && !isCompOnBoardLayer(compY, board)) continue;
+    const bSpec = getBreadboardSpec(board.modelId);
     const dx = wx - board.x;
     const dz = wz - board.z;
     // Transform world delta into breadboard local grid coordinates (inverse of rotateGridOffset)
@@ -161,17 +190,17 @@ export function findNearestBoardHole(
     const gxF = lx / PITCH;
     const gzF = lz / PITCH;
 
-    const minGx = Math.max(BOARD_MIN_GX, Math.floor(gxF - rGrid));
-    const maxGx = Math.min(BOARD_MAX_GX, Math.ceil(gxF + rGrid));
+    const minGx = Math.max(bSpec.minGx, Math.floor(gxF - rGrid));
+    const maxGx = Math.min(bSpec.maxGx, Math.ceil(gxF + rGrid));
     if (minGx > maxGx) continue;
-    const minGz = Math.max(BOARD_MIN_GZ, Math.floor(gzF - rGrid));
-    const maxGz = Math.min(BOARD_MAX_GZ, Math.ceil(gzF + rGrid));
+    const minGz = Math.max(bSpec.minGz, Math.floor(gzF - rGrid));
+    const maxGz = Math.min(bSpec.maxGz, Math.ceil(gzF + rGrid));
     if (minGz > maxGz) continue;
 
     const topY = (board.y ?? 0) + BREADBOARD_TOP_Y;
     for (let gx = minGx; gx <= maxGx; gx++) {
       for (let gz = minGz; gz <= maxGz; gz++) {
-        const h = BREADBOARD_GRID_MAP.get(`${gx},${gz}`);
+        const h = bSpec.gridMap.get(`${gx},${gz}`);
         if (!h) continue;
         const d = Math.hypot((gxF - gx) * PITCH, (gzF - gz) * PITCH);
         if (d <= maxDist && (!best || d < best.dist)) {

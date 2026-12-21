@@ -1,4 +1,4 @@
-import { BREADBOARD_HOLE_MAP } from './breadboard';
+import { getBoardHoleDef } from './breadboard';
 import { CATALOG_MAP } from './catalog';
 import {
   clampCarrierSizeWorld,
@@ -109,7 +109,12 @@ function sanitizeCustomValForKind(kind: string, raw: unknown): number | undefine
     case 'resistor':
       return Math.max(1, Math.min(1e7, raw));
     case 'potentiometer':
+    case 'ldr':
       return Math.max(0, Math.min(100, Math.round(raw)));
+    case 'dpdt':
+      return Math.max(-1, Math.min(1, Math.round(raw)));
+    case 'rf_yk04':
+      return Math.round(raw) & 0x0f;
     case 'gear':
       return Math.max(MIN_GEAR_TEETH, Math.min(MAX_GEAR_TEETH, Math.round(raw)));
     case 'axle':
@@ -251,7 +256,7 @@ export function parseAndValidateProject(rawJson: string): ParseProjectResult {
       if (!board) return null;
       const spec = CATALOG_MAP.get(board.modelId);
       if (!spec || spec.kind !== 'breadboard') return null;
-      if (!BREADBOARD_HOLE_MAP.has(ep.holeId)) return null;
+      if (!getBoardHoleDef(board.modelId, ep.holeId)) return null;
       return { type: 'hole', boardUid: mappedUid, holeId: ep.holeId };
     }
     return null;

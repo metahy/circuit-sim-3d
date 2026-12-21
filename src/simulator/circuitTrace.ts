@@ -1,4 +1,4 @@
-import { BREADBOARD_HOLE_MAP, findNearestBoardHole, HOLE_SNAP_RADIUS } from './breadboard';
+import { findNearestBoardHole, getBoardHoleDef, HOLE_SNAP_RADIUS } from './breadboard';
 import { getCatalogItem, getPinWorldXZ } from './catalog';
 import { SimComponentInstance, SimWireInstance, WireEndpoint } from './types';
 
@@ -90,7 +90,7 @@ function pinKey(compUid: string, pinId: string): string {
 
 function buildTopologyIndex(components: SimComponentInstance[], wires: SimWireInstance[]) {
   const boards = components.filter((c) => getCatalogItem(c.modelId).kind === 'breadboard');
-  const boardSet = new Set<string>(boards.map((b) => b.uid));
+  const boardModelMap = new Map<string, string>(boards.map((b) => [b.uid, b.modelId]));
   const compMap = new Map<string, SimComponentInstance>(components.map((c) => [c.uid, c]));
   const wireMap = new Map<string, SimWireInstance>(wires.map((w) => [w.uid, w]));
 
@@ -129,8 +129,9 @@ function buildTopologyIndex(components: SimComponentInstance[], wires: SimWireIn
     for (const end of ['from', 'to'] as const) {
       const ep = wire[end];
       if (ep.type === 'hole') {
-        if (!boardSet.has(ep.boardUid)) continue;
-        const holeDef = BREADBOARD_HOLE_MAP.get(ep.holeId);
+        const bModel = boardModelMap.get(ep.boardUid);
+        if (!bModel) continue;
+        const holeDef = getBoardHoleDef(bModel, ep.holeId);
         if (!holeDef) continue;
         const bk = busKey(ep.boardUid, holeDef.busId);
         const list = busWires.get(bk) ?? [];
@@ -146,7 +147,7 @@ function buildTopologyIndex(components: SimComponentInstance[], wires: SimWireIn
     }
   }
 
-  return { compMap, boardSet, wireMap, pinPlacements, busPins, busWires, pinWires };
+  return { compMap, boardModelMap, wireMap, pinPlacements, busPins, busWires, pinWires };
 }
 
 function addBusHighlightHoles(
@@ -294,7 +295,7 @@ export function computeComponentInspectTrace(
       viaWire?: SimWireInstance,
       pathFirstWireUid?: string
     ) => {
-      if (!idx.boardSet.has(boardUid)) return;
+      if (!idx.boardModelMap.has(boardUid)) return;
       if (triggerHoleId) recordBusHole(boardUid, busId, triggerHoleId);
       const bk = busKey(boardUid, busId);
       if (visitedBuses.has(bk)) return;
@@ -326,7 +327,8 @@ export function computeComponentInspectTrace(
         if (ep.type === 'pin') {
           visitOtherPin(ep.compUid, ep.pinId, w, entry.usedBoard, entry.firstWireUid);
         } else {
-          const holeDef = BREADBOARD_HOLE_MAP.get(ep.holeId);
+          const bModel = idx.boardModelMap.get(ep.boardUid);
+          const holeDef = bModel ? getBoardHoleDef(bModel, ep.holeId) : undefined;
           if (holeDef) visitBus(ep.boardUid, holeDef.busId, ep.holeId, w, entry.firstWireUid);
         }
       }
@@ -498,8 +500,9 @@ export function computeWireInspectTrace(
       if (ep.type === 'pin') {
         enqueuePin(ep.compUid, ep.pinId);
       } else {
-        if (!idx.boardSet.has(ep.boardUid)) continue;
-        const holeDef = BREADBOARD_HOLE_MAP.get(ep.holeId);
+        const bModel = idx.boardModelMap.get(ep.boardUid);
+        if (!bModel) continue;
+        const holeDef = getBoardHoleDef(bModel, ep.holeId);
         if (holeDef) enqueueBus(ep.boardUid, holeDef.busId, ep.holeId);
       }
     }
@@ -555,8 +558,9 @@ export function computeWireInspectTrace(
         addBusHighlightHoles(busHighlightMap, pl.boardUid, pl.busId, stripHoles, WIRE_SINGLE_BUS_COLOR);
       }
     } else {
-      if (!idx.boardSet.has(ep.boardUid)) continue;
-      const holeDef = BREADBOARD_HOLE_MAP.get(ep.holeId);
+      const bModel = idx.boardModelMap.get(ep.boardUid);
+      if (!bModel) continue;
+      const holeDef = getBoardHoleDef(bModel, ep.holeId);
       if (!holeDef) continue;
       const bk = busKey(ep.boardUid, holeDef.busId);
       const stripHoles: string[] = [ep.holeId];

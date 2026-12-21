@@ -127,11 +127,15 @@ export class SimulatorScene3D {
   private workPlaneGroup = new THREE.Group();
   private activeWorkY = 0;
 
-  // Bus highlight markers: GREEN = free strip hole, ORANGE = valid aiming hole, RED = occupied / blocked hole
+  // Bus highlight markers (3 InstancedMeshes = at most 3 draw calls even for 830-hole rails & 16-pin DIP ICs!)
   private busHighlightGroup = new THREE.Group();
-  private busHighlightPool: THREE.Mesh[] = [];
-  private pinHoleHighlightPool: THREE.Mesh[] = [];
-  private blockedHoleHighlightPool: THREE.Mesh[] = [];
+  private busHighlightInst!: THREE.InstancedMesh;
+  private pinHoleHighlightInst!: THREE.InstancedMesh;
+  private blockedHoleHighlightInst!: THREE.InstancedMesh;
+  private readonly busHighlightCap = 128;
+  private readonly pinHoleHighlightCap = 24;
+  private readonly blockedHoleHighlightCap = 128;
+  private readonly instDummy = new THREE.Object3D();
   private busHighlightMat!: THREE.MeshBasicMaterial;
   private pinHoleHighlightMat!: THREE.MeshBasicMaterial;
   private blockedHoleHighlightMat!: THREE.MeshBasicMaterial;
@@ -523,57 +527,37 @@ export class SimulatorScene3D {
   }
 
   private setupOverlayHelpers() {
-    // 64 green bus rings + 16 orange exact pin landing rings
+    // 3 InstancedMeshes (free green / valid orange / blocked red) = max 3 draw calls for 830-hole rails & 16-pin DIP ICs!
     const dotGeo = new THREE.RingGeometry(0.055, 0.105, 16);
     dotGeo.rotateX(-Math.PI / 2);
-    this.busHighlightMat = new THREE.MeshBasicMaterial({
-      color: 0x4ade80,
-      transparent: true,
-      opacity: 0.94,
-      side: THREE.DoubleSide,
-      depthTest: true,
-      depthWrite: false
-    });
-    for (let i = 0; i < 64; i++) {
-      const m = new THREE.Mesh(dotGeo, this.busHighlightMat);
-      m.renderOrder = 22;
-      m.visible = false;
-      this.busHighlightGroup.add(m);
-      this.busHighlightPool.push(m);
-    }
+    const makeRingInst = (color: number, opacity: number, cap: number, renderOrder: number) => {
+      const mat = new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity,
+        side: THREE.DoubleSide,
+        depthTest: true,
+        depthWrite: false
+      });
+      const inst = new THREE.InstancedMesh(dotGeo, mat, cap);
+      inst.count = 0;
+      inst.visible = false;
+      inst.frustumCulled = false;
+      inst.renderOrder = renderOrder;
+      this.busHighlightGroup.add(inst);
+      return { mat, inst };
+    };
+    const freeRing = makeRingInst(0x4ade80, 0.94, this.busHighlightCap, 22);
+    this.busHighlightMat = freeRing.mat;
+    this.busHighlightInst = freeRing.inst;
 
-    this.pinHoleHighlightMat = new THREE.MeshBasicMaterial({
-      color: 0xf97316,
-      transparent: true,
-      opacity: 0.98,
-      side: THREE.DoubleSide,
-      depthTest: true,
-      depthWrite: false
-    });
-    for (let i = 0; i < 16; i++) {
-      const m = new THREE.Mesh(dotGeo, this.pinHoleHighlightMat);
-      m.scale.setScalar(1.14);
-      m.renderOrder = 23;
-      m.visible = false;
-      this.busHighlightGroup.add(m);
-      this.pinHoleHighlightPool.push(m);
-    }
+    const pinRing = makeRingInst(0xf97316, 0.98, this.pinHoleHighlightCap, 23);
+    this.pinHoleHighlightMat = pinRing.mat;
+    this.pinHoleHighlightInst = pinRing.inst;
 
-    this.blockedHoleHighlightMat = new THREE.MeshBasicMaterial({
-      color: 0xf43f5e,
-      transparent: true,
-      opacity: 0.96,
-      side: THREE.DoubleSide,
-      depthTest: true,
-      depthWrite: false
-    });
-    for (let i = 0; i < 64; i++) {
-      const m = new THREE.Mesh(dotGeo, this.blockedHoleHighlightMat);
-      m.renderOrder = 24;
-      m.visible = false;
-      this.busHighlightGroup.add(m);
-      this.blockedHoleHighlightPool.push(m);
-    }
+    const blockedRing = makeRingInst(0xf43f5e, 0.96, this.blockedHoleHighlightCap, 24);
+    this.blockedHoleHighlightMat = blockedRing.mat;
+    this.blockedHoleHighlightInst = blockedRing.inst;
 
     // 3D CAD corner-bracket selection frame (Edit mode)
     const barGeo = new THREE.BoxGeometry(1, 1, 1);
@@ -1590,9 +1574,12 @@ export class SimulatorScene3D {
     targets: { board: SimComponentInstance; holeId: string }[],
     occupiedKeys?: Set<string>
   ) {
-    for (const m of this.busHighlightPool) m.visible = false;
-    for (const m of this.pinHoleHighlightPool) m.visible = false;
-    for (const m of this.blockedHoleHighlightPool) m.visible = false;
+    this.busHighlightInst.count = 0;
+    this.busHighlightInst.visible = false;
+    this.pinHoleHighlightInst.count = 0;
+    this.pinHoleHighlightInst.visible = false;
+    this.blockedHoleHighlightInst.count = 0;
+    this.blockedHoleHighlightInst.visible = false;
     this.activeHighlightKeySet.clear();
     if (targets.length === 0) return;
 
@@ -1601,10 +1588,11 @@ export class SimulatorScene3D {
     let validTargetCursor = 0;
     let blockedCursor = 0;
     const seen = new Set<string>();
+    const dummy = this.instDummy;
 
     for (const t of targets) {
       const boardTopY = (t.board.y ?? 0) + BREADBOARD_TOP_Y;
-      const holes = getBusHolesForHole(t.holeId);
+      const holes = getBusHolesForHole(t.holeId, t.board.modelId);
       for (const h of holes) {
         const key = `${t.board.uid}:${h.holeId}`;
         if (seen.has(key)) continue;
@@ -1617,25 +1605,42 @@ export class SimulatorScene3D {
         this.activeHighlightKeySet.add(this.quantizeHoleXYZ(wx, boardTopY, wz));
 
         if (isOccupied) {
-          if (blockedCursor < this.blockedHoleHighlightPool.length) {
-            const bm = this.blockedHoleHighlightPool[blockedCursor++];
-            bm.position.set(wx, boardTopY + (isExact ? 0.019 : 0.017), wz);
-            bm.scale.setScalar(isExact ? 1.2 : 1.0);
-            bm.visible = true;
+          if (blockedCursor < this.blockedHoleHighlightCap) {
+            dummy.position.set(wx, boardTopY + (isExact ? 0.019 : 0.017), wz);
+            dummy.scale.setScalar(isExact ? 1.2 : 1.0);
+            dummy.updateMatrix();
+            this.blockedHoleHighlightInst.setMatrixAt(blockedCursor++, dummy.matrix);
           }
         } else if (isExact) {
-          if (validTargetCursor < this.pinHoleHighlightPool.length) {
-            const om = this.pinHoleHighlightPool[validTargetCursor++];
-            om.position.set(wx, boardTopY + 0.018, wz);
-            om.scale.setScalar(1.14);
-            om.visible = true;
+          if (validTargetCursor < this.pinHoleHighlightCap) {
+            dummy.position.set(wx, boardTopY + 0.018, wz);
+            dummy.scale.setScalar(1.14);
+            dummy.updateMatrix();
+            this.pinHoleHighlightInst.setMatrixAt(validTargetCursor++, dummy.matrix);
           }
-        } else if (freeStripCursor < this.busHighlightPool.length) {
-          const gm = this.busHighlightPool[freeStripCursor++];
-          gm.position.set(wx, boardTopY + 0.016, wz);
-          gm.visible = true;
+        } else if (freeStripCursor < this.busHighlightCap) {
+          dummy.position.set(wx, boardTopY + 0.016, wz);
+          dummy.scale.setScalar(1.0);
+          dummy.updateMatrix();
+          this.busHighlightInst.setMatrixAt(freeStripCursor++, dummy.matrix);
         }
       }
+    }
+
+    if (freeStripCursor > 0) {
+      this.busHighlightInst.count = freeStripCursor;
+      this.busHighlightInst.visible = true;
+      this.busHighlightInst.instanceMatrix.needsUpdate = true;
+    }
+    if (validTargetCursor > 0) {
+      this.pinHoleHighlightInst.count = validTargetCursor;
+      this.pinHoleHighlightInst.visible = true;
+      this.pinHoleHighlightInst.instanceMatrix.needsUpdate = true;
+    }
+    if (blockedCursor > 0) {
+      this.blockedHoleHighlightInst.count = blockedCursor;
+      this.blockedHoleHighlightInst.visible = true;
+      this.blockedHoleHighlightInst.instanceMatrix.needsUpdate = true;
     }
   }
 
@@ -2145,10 +2150,26 @@ export class SimulatorScene3D {
         rs.draggingCompUid === comp.uid && rs.draggingCompBlocked ? node.baseY + 0.18 : node.baseY;
       node.group.position.y += (targetCompY - node.group.position.y) * Math.min(1, dt * 22);
 
+      const spec = getCatalogItem(comp.modelId);
       if (node.switchActuator) {
-        const closed = comp.switchClosed !== false;
-        node.switchActuator.rotation.z +=
-          ((closed ? 0.22 : -0.22) - node.switchActuator.rotation.z) * Math.min(1, dt * 16);
+        if (spec.kind === 'dpdt') {
+          const pos = Math.round(comp.customValue ?? 0);
+          const targetRot = pos < 0 ? 0.42 : pos > 0 ? -0.42 : 0;
+          node.switchActuator.rotation.z += (targetRot - node.switchActuator.rotation.z) * Math.min(1, dt * 16);
+        } else {
+          const closed = comp.switchClosed !== false;
+          node.switchActuator.rotation.z +=
+            ((closed ? 0.22 : -0.22) - node.switchActuator.rotation.z) * Math.min(1, dt * 16);
+        }
+      }
+      if (node.rfBtnMeshes && node.rfBtnBaseZ !== undefined) {
+        const mask = Math.round(comp.customValue ?? 0) & 0x0f;
+        const baseZ = node.rfBtnBaseZ;
+        for (let ch = 0; ch < node.rfBtnMeshes.length; ch++) {
+          const pressed = ((mask >> ch) & 1) === 1;
+          const targetZ = baseZ - (pressed ? 0.032 : 0);
+          node.rfBtnMeshes[ch].position.z += (targetZ - node.rfBtnMeshes[ch].position.z) * Math.min(1, dt * 26);
+        }
       }
       if (node.buttonPlunger && node.buttonPlungerBaseY !== undefined) {
         const pressed = comp.switchClosed === true;
@@ -2180,12 +2201,30 @@ export class SimulatorScene3D {
           mat.color.setHex(this.studioEnv.theme === 'light' ? 0x0284c7 : 0x38bdf8);
         }
       }
-      const spec = getCatalogItem(comp.modelId);
       const isChassis = spec.kind === 'chassis' || spec.kind === 'deck';
       const trace = !rs.isEditMode ? (rs.inspectTrace ?? null) : null;
       const isTracePrimary = trace !== null && trace.primaryCompUids.has(comp.uid);
       const isTraceNeighbor = trace !== null && !isTracePrimary && trace.neighborCompUids.has(comp.uid);
       const isTraceDimmed = trace !== null && !isTracePrimary && !isTraceNeighbor;
+
+      // Dynamic RGB color mixing for 4-pin common-cathode RGB LED (sRGB-aware, threshold synced to ledVisual!)
+      let liveLedHex = node.ledBaseHex;
+      if (spec.kind === 'rgb_led' && tel.rgbBrightness && tel.health !== 'burned') {
+        const [br, bg, bb] = tel.rgbBrightness;
+        const maxC = Math.max(br, bg, bb);
+        if (maxC > 0.002) {
+          this.scratchColorA.setRGB(
+            Math.min(1, Math.pow(br / maxC, 0.65)),
+            Math.min(1, Math.pow(bg / maxC, 0.65)),
+            Math.min(1, Math.pow(bb / maxC, 0.65)),
+            THREE.SRGBColorSpace
+          );
+          liveLedHex = this.scratchColorA.getHex();
+          if (node.ledLight) node.ledLight.color.setHex(liveLedHex);
+          if (node.ledCoreMat) node.ledCoreMat.color.setHex(liveLedHex).lerp(this.scratchColorB.setHex(0xffffff), 0.14);
+          if (node.ledGlowSprite) (node.ledGlowSprite.material as THREE.SpriteMaterial).color.setHex(liveLedHex);
+        }
+      }
 
       // Unified physical-to-perceptual LED optical response (identical for all LED colors):
       // - `ledFlux`: relative luminous flux (I / I_rated), linearly proportional to forward current
@@ -2331,10 +2370,26 @@ export class SimulatorScene3D {
             rawMat.emissive.copy(tc);
             rawMat.emissiveIntensity = 0.25;
           } else {
-            if (isLedDome && node.ledBaseHex !== undefined && node.ledOffHex !== undefined) {
+            const isRelayLed = rawMat === node.relayLedMat;
+            const isRfVtLed = rawMat === node.rfVtLedMat;
+            if (isLedDome && liveLedHex !== undefined && node.ledOffHex !== undefined) {
               this.scratchColorA.setHex(node.ledOffHex);
-              this.scratchColorB.setHex(node.ledBaseHex);
+              this.scratchColorB.setHex(liveLedHex);
               rawMat.color.copy(this.scratchColorA).lerp(this.scratchColorB, Math.min(1, ledVisual));
+            } else if (isRelayLed) {
+              const on = Boolean(tel.relayClosed);
+              rawMat.color.setHex(on ? 0x22c55e : 0x1e293b);
+              rawMat.emissive.setHex(on ? 0x22c55e : 0x000000);
+              rawMat.emissiveIntensity = on ? 1.4 : 0;
+              continue;
+            } else if (isRfVtLed) {
+              const mask = Math.round(comp.customValue ?? 0) & 0x0f;
+              const powered = sim.running && tel.voltage >= 2.8 && tel.voltage <= 6.3;
+              const on = powered && mask !== 0;
+              rawMat.color.setHex(on ? 0x38bdf8 : powered ? 0x1e3a5f : 0x1e293b);
+              rawMat.emissive.setHex(on ? 0x38bdf8 : 0x000000);
+              rawMat.emissiveIntensity = on ? 1.6 : 0;
+              continue;
             } else {
               const orig = node.originalColors.get(rawMat);
               if (orig !== undefined) rawMat.color.setHex(orig);
@@ -2342,9 +2397,9 @@ export class SimulatorScene3D {
             if (tel.health === 'hot') {
               rawMat.emissive.setHex(0x991b1b);
               rawMat.emissiveIntensity = Math.min(0.85, (tel.temperature - 70) / 80);
-            } else if (isLedDome && node.ledBaseHex !== undefined) {
+            } else if (isLedDome && liveLedHex !== undefined) {
               // Restore LED emissive color after exiting thermalMode or cooling down / repairing!
-              rawMat.emissive.setHex(node.ledBaseHex);
+              rawMat.emissive.setHex(liveLedHex);
             } else {
               rawMat.emissive.setHex(0x000000);
               rawMat.emissiveIntensity = 0;

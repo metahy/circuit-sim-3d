@@ -32,7 +32,7 @@ import {
   WirePaletteItem
 } from './types';
 
-const collapsedCategoryKeys = new Set<string>();
+const collapsedCategoryKeys = new Set<string>(['cat:semiconductor', 'cat:chassis', 'cat:drivetrain']);
 const boundPaletteScrollContainers = new WeakSet<HTMLElement>();
 let paletteTooltipEl: HTMLDivElement | null = null;
 let paletteTooltipSuppressed = false;
@@ -162,6 +162,13 @@ function renderPartTooltipHtml(item: SimPartCatalogItem, catLabel: string, catIc
   `;
 }
 
+function isLightWireColor(hex: number): boolean {
+  const r = (hex >> 16) & 0xff;
+  const g = (hex >> 8) & 0xff;
+  const b = hex & 0xff;
+  return r * 0.299 + g * 0.587 + b * 0.114 > 175;
+}
+
 function renderWireTooltipHtml(w: WirePaletteItem): string {
   return `
     <div class="pal-tip-head">
@@ -169,15 +176,15 @@ function renderWireTooltipHtml(w: WirePaletteItem): string {
         <span class="pal-wire-dot" style="background:${escapeHtml(w.css)}"></span>
         ${escapeHtml(w.name)}
       </div>
-      <span class="pal-tip-cat">🔌 杜邦导线</span>
+      <span class="pal-tip-cat">🔌 连接导线</span>
     </div>
     <div class="pal-tip-specs">
       <span class="pal-tip-pill">${escapeHtml(w.badge)}</span>
       <span class="pal-tip-pill">28AWG</span>
       <span class="pal-tip-pill">耐流 2.8A</span>
     </div>
-    <div class="pal-tip-desc">用于连接面包板孔位或元件针脚，超过 2.8A 持续过流会真实发烫并熔断。</div>
-    <div class="pal-tip-foot">点击选用后依次点两点连续连线 · Esc / 右键退出</div>
+    <div class="pal-tip-desc">插面包板孔位自动出杜邦插头，直连元件引脚自动呈焊点飞线；持续超过 2.8A 会发烫熔断。</div>
+    <div class="pal-tip-foot">单击即选色进入连续连线 · 再点当前色块或 Esc / 右键退出</div>
   `;
 }
 
@@ -259,39 +266,39 @@ export function renderPalettePanel(
   for (const domain of DOMAIN_META) {
     const domainSections: HTMLElement[] = [];
 
-    // Circuit domain includes 🔌 杜邦导线 right at the top (compact 2-column grid!)
+    // Circuit domain includes 🔌 连接导线 right at the top as one compact horizontal 8-swatch strip!
     if (domain.id === 'circuit') {
       const wireMatches = WIRE_PALETTE_ITEMS.filter(
         (w) =>
           !q ||
-          '导线'.includes(q) ||
+          '连接导线'.includes(q) ||
           '杜邦'.includes(q) ||
+          '飞线'.includes(q) ||
+          'wire'.includes(q) ||
           w.name.toLowerCase().includes(q) ||
           w.badge.toLowerCase().includes(q)
       );
       if (wireMatches.length > 0) {
-        const useGrid = wireMatches.length >= 2;
         domainSections.push(
-          buildCollapsibleCategory('wires', '🔌', '杜邦导线', wireMatches.length, useGrid, (wWrap) => {
+          buildCollapsibleCategory('wires', '🔌', '连接导线', wireMatches.length, false, (wWrap) => {
+            const strip = document.createElement('div');
+            strip.className = 'wire-swatch-row';
             for (const w of wireMatches) {
-              const card = document.createElement('div');
+              const btn = document.createElement('button');
+              btn.type = 'button';
               const isSelected = activeWiringColor !== null && activeWiringColor === w.color;
-              const compactName = w.name.replace('杜邦线', '线');
-              card.className = `pal-item pal-wire-item${useGrid ? ' is-compact' : ''}${isSelected ? ' wire-active' : ''}`;
-              card.innerHTML = `
-                <span class="pal-item-top">
-                  <span class="pal-wire-dot" style="background:${escapeHtml(w.css)}"></span>
-                  <span class="pal-name">${escapeHtml(useGrid ? compactName : w.name)}</span>
-                </span>
-                <span class="pal-badge">${escapeHtml(w.badge)}</span>
-              `;
-              attachHoverTip(card, () => renderWireTooltipHtml(w));
-              card.addEventListener('click', () => {
+              btn.className = `wire-swatch${isSelected ? ' is-active' : ''}${isLightWireColor(w.color) ? ' is-light' : ''}`;
+              btn.style.background = w.css;
+              btn.setAttribute('aria-label', `${w.name}（${w.badge}）`);
+              btn.innerHTML = isSelected ? '<span class="wire-swatch-check">✓</span>' : '';
+              attachHoverTip(btn, () => renderWireTooltipHtml(w));
+              btn.addEventListener('click', () => {
                 hidePaletteTooltip();
                 cb.onPickWire(w);
               });
-              wWrap.appendChild(card);
+              strip.appendChild(btn);
             }
+            wWrap.appendChild(strip);
           })
         );
       }
@@ -310,8 +317,8 @@ export function renderPalettePanel(
       );
       if (items.length === 0) continue;
 
-      // Single-item categories (e.g. 400-hole breadboard or 1 search hit) stay full-width; multi-item categories use crisp 2-col cards
-      const useGrid = cat.id !== 'board' && items.length >= 2;
+      // Multi-item categories (including 400 + 830 breadboards!) use crisp 2-col cards; single search hits stay full-width
+      const useGrid = items.length >= 2;
 
       domainSections.push(
         buildCollapsibleCategory(`cat:${cat.id}`, cat.icon, cat.label, items.length, useGrid, (wrap) => {
@@ -357,17 +364,53 @@ export function renderPalettePanel(
   }
 }
 
+function formatLdrMeta(light: number): { icon: string; fmtR: string } {
+  const rLdr = 1000 * Math.pow(100, 1 - light / 100);
+  const fmtR = rLdr >= 1000 ? `${(rLdr / 1000).toFixed(1)}kΩ` : `${Math.round(rLdr)}Ω`;
+  const icon = light < 25 ? '🌑' : light > 75 ? '☀️' : '⛅';
+  return { icon, fmtR };
+}
+
+function formatRfStatusHtml(vSup: number, mask: number, vMax = 6.2): string {
+  const powered = vSup >= 2.8 && vSup <= vMax;
+  const badge = powered
+    ? '<span style="color:#4ade80">5V 正常</span>'
+    : vSup > vMax
+      ? '<span style="color:#f87171">超压危险!</span>'
+      : '<span style="color:#94a3b8">未供电</span>';
+  return `供电：<b>${vSup.toFixed(2)}V</b> · ${badge} ｜ VT：<b>${powered && mask !== 0 ? 'HIGH' : 'LOW'}</b>`;
+}
+
+function formatRelayStateHtml(closed: boolean): string {
+  return `触点状态：<b style="color:${closed ? '#4ade80' : '#94a3b8'}">${closed ? '🟢 已吸合 (COM → NO 导通)' : '⚪ 释放态 (COM → NC 导通)'}</b>`;
+}
+
+function formatL293dStatusHtml(pv?: Record<string, number>): string {
+  const vg = pv?.gnd1 ?? 0;
+  const v1 = (pv?.vcc1 ?? 0) - vg;
+  const v2 = (pv?.vcc2 ?? 0) - vg;
+  const enA = (pv?.en12 ?? 0) - vg >= 2.0;
+  const enB = (pv?.en34 ?? 0) - vg >= 2.0;
+  return `VCC1 逻辑：<b>${v1.toFixed(1)}V</b> ｜ VCC2 电机：<b>${v2.toFixed(1)}V</b><br/>通道A (1,2EN)：<b>${enA ? '使能' : '关断'}</b> ｜ 通道B (3,4EN)：<b>${enB ? '使能' : '关断'}</b>`;
+}
+
+function formatRgbReadoutHtml(rgb?: [number, number, number]): string {
+  const [br, bg, bb] = rgb ?? [0, 0, 0];
+  return `亮度：<span style="color:#f87171">R ${Math.round(Math.min(1, br) * 100)}%</span> · <span style="color:#4ade80">G ${Math.round(Math.min(1, bg) * 100)}%</span> · <span style="color:#60a5fa">B ${Math.round(Math.min(1, bb) * 100)}%</span>`;
+}
+
 export interface InspectorCallbacks {
   getPluggedHoles: (comp: SimComponentInstance) => { pinId: string; holeId: string | null }[];
   onToggleSwitch: (comp: SimComponentInstance) => void;
   onSetButtonPressed?: (comp: SimComponentInstance, pressed: boolean) => void;
   onToggleStall: (comp: SimComponentInstance) => void;
-  onChangeCustomValue: (comp: SimComponentInstance, value: number, recordUndo?: boolean) => void;
+  onChangeCustomValue: (comp: SimComponentInstance, value: number, recordUndo?: boolean, persist?: boolean) => void;
   onChangeCustomSize?: (comp: SimComponentInstance, w: number, d: number) => void;
   onChangeElevation: (comp: SimComponentInstance, targetY: number) => void;
   onRotateSelected: (comp: SimComponentInstance) => void;
   onDeleteSelected: () => void;
   onChangeWireTraceMode?: (mode: 'single' | 'net') => void;
+  onChangeWireColor?: (wire: SimWireInstance, color: number) => void;
   onFocusComp?: (compUid: string) => void;
   onFocusWire?: (wireUid: string) => void;
 }
@@ -445,7 +488,7 @@ export function renderInspectorPanel(
       <div class="insp-header">
         <div>
           <div class="insp-title">连接导线</div>
-          <div class="insp-sub">${escapeHtml(wire.uid)} · 28AWG 杜邦线 (上限 2.8A)</div>
+          <div class="insp-sub">${escapeHtml(wire.uid)} · 28AWG 连接导线 (上限 2.8A)</div>
         </div>
         <span id="m-wire-health" class="health-pill ${wHealth}">${wHealthLabel}</span>
       </div>
@@ -504,12 +547,30 @@ export function renderInspectorPanel(
       ${
         !isReadOnlyView
           ? `<div class="insp-controls">
+              <div class="insp-wire-color-box">
+                <div class="insp-wire-color-head">导线颜色</div>
+                <div class="wire-swatch-row">
+                  ${WIRE_PALETTE_ITEMS.map((item) => {
+                    const active = item.color === wire.color;
+                    const lightCls = isLightWireColor(item.color) ? ' is-light' : '';
+                    return `<button type="button" class="wire-swatch${active ? ' is-active' : ''}${lightCls}" data-wire-color="${item.color}" style="background:${escapeHtml(item.css)}" title="${escapeHtml(`${item.name} · ${item.badge}`)}">${active ? '<span class="wire-swatch-check">✓</span>' : ''}</button>`;
+                  }).join('')}
+                </div>
+              </div>
               <button id="btn-del-sel" class="tb-btn danger-btn" style="justify-content:center">🗑️ 删除这根导线 (Del)</button>
             </div>`
           : ''
       }
     `;
     document.getElementById('btn-del-sel')?.addEventListener('click', cb.onDeleteSelected);
+    inspContent.querySelectorAll<HTMLButtonElement>('[data-wire-color]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextColor = Number(btn.dataset.wireColor);
+        if (Number.isFinite(nextColor) && nextColor !== wire.color) {
+          cb.onChangeWireColor?.(wire, nextColor);
+        }
+      });
+    });
     inspContent.querySelectorAll<HTMLButtonElement>('[data-wire-trace]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.wireTrace as 'single' | 'net';
@@ -552,6 +613,80 @@ export function renderInspectorPanel(
       <button id="btn-toggle-sw" class="tb-btn" style="justify-content:center;width:100%">
         📌 ${pressed ? '解除锁定（恢复常开）' : '锁定按下（方便检查电位）'}
       </button>`;
+  } else if (spec.kind === 'dpdt') {
+    const pos = Math.round(comp.customValue ?? 0);
+    customControlHtml = `
+      <div class="insp-section-title" style="margin-top:0">三档拨动位置 (ON-OFF-ON)</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">
+        <button data-dpdt-pos="-1" class="tb-btn ${pos < 0 ? 'active' : ''}" style="justify-content:center;padding:5px 4px">⬅ 左通</button>
+        <button data-dpdt-pos="0" class="tb-btn ${pos === 0 ? 'active' : ''}" style="justify-content:center;padding:5px 4px">⏹ 断开</button>
+        <button data-dpdt-pos="1" class="tb-btn ${pos > 0 ? 'active' : ''}" style="justify-content:center;padding:5px 4px">右通 ➡</button>
+      </div>`;
+  } else if (spec.kind === 'ldr') {
+    const light =
+      comp.customValue !== undefined && Number.isFinite(comp.customValue)
+        ? Math.max(0, Math.min(100, Math.round(comp.customValue)))
+        : 50;
+    const { icon, fmtR } = formatLdrMeta(light);
+    customControlHtml = `
+      <div class="pot-slider-box">
+        <div class="pot-slider-head">
+          <span>环境光照强度</span>
+          <b id="ldr-pct-val">${icon} ${light}%</b>
+        </div>
+        <input id="inp-ldr-slider" class="pot-slider" type="range" min="0" max="100" step="1" value="${light}" />
+        <div class="pot-slider-sub" id="ldr-res-val">当前等效阻值：${fmtR}（暗态 100kΩ → 强光 1kΩ）</div>
+      </div>`;
+  } else if (spec.kind === 'rf_yk04') {
+    const mask = Math.round(comp.customValue ?? 0) & 0x0f;
+    const vSup = tel?.voltage ?? 0;
+    const keys = [
+      { ch: 0, lbl: 'A · D0', col: '#ef4444' },
+      { ch: 1, lbl: 'B · D1', col: '#f59e0b' },
+      { ch: 2, lbl: 'C · D2', col: '#22c55e' },
+      { ch: 3, lbl: 'D · D3', col: '#38bdf8' }
+    ];
+    customControlHtml = `
+      <div id="m-rf-status" class="insp-pot-meta" data-rf-mask="${mask}" data-rf-vmax="${spec.maxVoltage ?? 6.2}" style="margin-bottom:6px">
+        ${formatRfStatusHtml(vSup, mask, spec.maxVoltage ?? 6.2)}
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
+        ${keys
+          .map((k) => {
+            const on = ((mask >> k.ch) & 1) === 1;
+            return `<button data-rf-ch="${k.ch}" class="tb-btn ${on ? 'run-btn' : ''}" style="justify-content:center;padding:6px 4px;border-color:${on ? k.col : ''}">
+              <span class="pal-wire-dot" style="background:${k.col}"></span>${k.lbl}
+            </button>`;
+          })
+          .join('')}
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;gap:6px">
+        <span class="insp-pot-meta">按住点动触发（点右侧锁存可测组合键）</span>
+        ${mask !== 0 ? '<button id="btn-rf-clear" class="tb-btn" style="padding:2px 7px;font-size:11px">全清</button>' : ''}
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin-top:5px">
+        ${keys
+          .map((k) => {
+            const on = ((mask >> k.ch) & 1) === 1;
+            return `<button data-rf-latch="${k.ch}" class="tb-btn ${on ? 'active' : ''}" style="justify-content:center;padding:3px 2px;font-size:10px" title="锁存/取消键 ${k.lbl}">📌${k.lbl[0]}</button>`;
+          })
+          .join('')}
+      </div>`;
+  } else if (spec.kind === 'relay') {
+    customControlHtml = `
+      <div id="m-relay-state" class="insp-pot-meta">
+        ${formatRelayStateHtml(Boolean(tel?.relayClosed))}
+      </div>`;
+  } else if (spec.kind === 'l293d') {
+    customControlHtml = `
+      <div id="m-l293d-status" class="insp-pot-meta">
+        ${formatL293dStatusHtml(tel?.pinVoltages)}
+      </div>`;
+  } else if (spec.kind === 'rgb_led') {
+    customControlHtml = `
+      <div id="m-rgb-readout" class="insp-pot-meta">
+        ${formatRgbReadoutHtml(tel?.rgbBrightness)}
+      </div>`;
   } else if (spec.kind === 'potentiometer') {
     const pct =
       comp.customValue !== undefined && Number.isFinite(comp.customValue)
@@ -781,6 +916,63 @@ export function renderInspectorPanel(
       potUndoRecorded = false;
     });
   }
+  const ldrSlider = document.getElementById('inp-ldr-slider') as HTMLInputElement | null;
+  if (ldrSlider) {
+    let ldrUndoRecorded = false;
+    ldrSlider.addEventListener('input', () => {
+      const val = Math.max(0, Math.min(100, Math.round(Number(ldrSlider.value))));
+      const { icon, fmtR } = formatLdrMeta(val);
+      const pctEl = document.getElementById('ldr-pct-val');
+      const resEl = document.getElementById('ldr-res-val');
+      if (pctEl) pctEl.textContent = `${icon} ${val}%`;
+      if (resEl) resEl.textContent = `当前等效阻值：${fmtR}（暗态 100kΩ → 强光 1kΩ）`;
+      cb.onChangeCustomValue(comp, val, !ldrUndoRecorded);
+      ldrUndoRecorded = true;
+    });
+    ldrSlider.addEventListener('change', () => {
+      ldrUndoRecorded = false;
+    });
+  }
+  inspContent.querySelectorAll<HTMLButtonElement>('[data-dpdt-pos]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pos = Number(btn.dataset.dpdtPos);
+      if (Number.isFinite(pos)) cb.onChangeCustomValue(comp, pos);
+    });
+  });
+  inspContent.querySelectorAll<HTMLButtonElement>('[data-rf-ch]').forEach((btn) => {
+    const ch = Number(btn.dataset.rfCh);
+    if (!Number.isFinite(ch)) return;
+    const setCh = (pressed: boolean) => {
+      const cur = Math.round(comp.customValue ?? 0) & 0x0f;
+      const next = pressed ? cur | (1 << ch) : cur & ~(1 << ch);
+      if (next !== cur) cb.onChangeCustomValue(comp, next, false, false);
+    };
+    btn.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      setCh(true);
+      const up = () => {
+        setCh(false);
+        window.removeEventListener('pointerup', up);
+        window.removeEventListener('pointercancel', up);
+        window.removeEventListener('blur', up);
+      };
+      window.addEventListener('pointerup', up);
+      window.addEventListener('pointercancel', up);
+      window.addEventListener('blur', up);
+    });
+  });
+  inspContent.querySelectorAll<HTMLButtonElement>('[data-rf-latch]').forEach((btn) => {
+    const ch = Number(btn.dataset.rfLatch);
+    if (!Number.isFinite(ch)) return;
+    btn.addEventListener('click', () => {
+      const cur = Math.round(comp.customValue ?? 0) & 0x0f;
+      cb.onChangeCustomValue(comp, cur ^ (1 << ch), false);
+    });
+  });
+  document.getElementById('btn-rf-clear')?.addEventListener('click', () => {
+    cb.onChangeCustomValue(comp, 0, false);
+  });
   document.getElementById('btn-toggle-stall')?.addEventListener('click', () => cb.onToggleStall(comp));
   document.getElementById('btn-toggle-pinion')?.addEventListener('click', () => {
     const cur = getMotorPinionTeeth(comp);
@@ -923,6 +1115,20 @@ export function updateInspectorLiveNumbers(
     const td = inspContent.querySelector(`[data-pin-v="${pid}"]`);
     if (td) td.textContent = `${v.toFixed(2)} V`;
   });
+
+  // Live updates for dynamic device status readouts (YK04, Relay, L293D, RGB LED)
+  const rfEl = document.getElementById('m-rf-status');
+  if (rfEl) {
+    const mask = Number(rfEl.dataset.rfMask ?? 0);
+    const vMax = Number(rfEl.dataset.rfVmax ?? 6.2);
+    rfEl.innerHTML = formatRfStatusHtml(tel.voltage, mask, vMax);
+  }
+  const relayEl = document.getElementById('m-relay-state');
+  if (relayEl) relayEl.innerHTML = formatRelayStateHtml(Boolean(tel.relayClosed));
+  const l293El = document.getElementById('m-l293d-status');
+  if (l293El) l293El.innerHTML = formatL293dStatusHtml(tel.pinVoltages);
+  const rgbEl = document.getElementById('m-rgb-readout');
+  if (rgbEl) rgbEl.innerHTML = formatRgbReadoutHtml(tel.rgbBrightness);
 }
 
 export function createAlertStackUpdater(alertStack: HTMLElement) {

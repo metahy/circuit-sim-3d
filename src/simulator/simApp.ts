@@ -128,9 +128,10 @@ const redoStack: SimProjectSnapshot[] = [];
 let autosaveTimer: number | null = null;
 let suppressAutosave = false;
 
-// Ephemeral Play-mode physical controls (momentary button hold & rotary pot drag)
+// Ephemeral Play-mode physical controls (momentary button hold, rotary pot/LDR drag & YK04 button hold)
 let activePlayButtonUid: string | null = null;
 let activePlayPotDrag: { compUid: string; startX: number; startPct: number; moved: boolean } | null = null;
+let activePlayRfHold: { compUid: string; ch: number } | null = null;
 
 // Simulation & View Toggles
 let running = false;
@@ -312,7 +313,15 @@ function isEditFamily(): boolean {
 }
 
 function isOperableKind(kind: string): boolean {
-  return kind === 'switch' || kind === 'button' || kind === 'potentiometer' || kind === 'motor';
+  return (
+    kind === 'switch' ||
+    kind === 'dpdt' ||
+    kind === 'button' ||
+    kind === 'potentiometer' ||
+    kind === 'ldr' ||
+    kind === 'rf_yk04' ||
+    kind === 'motor'
+  );
 }
 
 function syncPanelLayout() {
@@ -349,6 +358,14 @@ function releasePlayControls() {
     }
     activePlayButtonUid = null;
   }
+  if (activePlayRfHold) {
+    const rf = components.find((c) => c.uid === activePlayRfHold!.compUid);
+    if (rf) {
+      rf.customValue = (Math.round(rf.customValue ?? 0) & 0x0f) & ~(1 << activePlayRfHold.ch);
+      lastSimResult = solver.step(0.016, running, components, wires);
+    }
+    activePlayRfHold = null;
+  }
   activePlayPotDrag = null;
 }
 
@@ -361,7 +378,7 @@ function setWorkLayer(layerIdx: number) {
     statusModeEl.textContent = `已切换至【${activeWorkLayer + 1}层工作平面】：新摆放或拖拽元件将落在此高度，可与下层元件跨层飞线！`;
   } else {
     statusModeEl.textContent =
-      '✏️ 编辑模式 (E)：拖拽摆放元件 ｜ 点左侧「杜邦导线」连续连线 ｜ 顶栏可切换 1/2/3 层立体搭建';
+      '✏️ 编辑模式 (E)：拖拽摆放元件 ｜ 点左侧「连接导线」色块连线 ｜ 顶栏可切换 1/2/3 层立体搭建';
   }
 }
 
@@ -478,6 +495,10 @@ function syncPaletteUI() {
   renderPalettePanel(paletteList, paletteSearch.value, activeColor, {
     onPickWire: (w: WirePaletteItem) => {
       if (!isEditFamily()) return;
+      if (state.kind === 'wiring' && state.color === w.color) {
+        transitionTo({ kind: 'edit-idle' });
+        return;
+      }
       enterWiringState(w);
     },
     onStartDragPart: (modelId, e) => {
@@ -574,7 +595,7 @@ function syncInspectorUI() {
         scheduleAutosave();
         syncInspectorUI();
       },
-      onChangeCustomValue: (comp, value, recordUndo = true) => {
+      onChangeCustomValue: (comp, value, recordUndo = true, persist = true) => {
         if (recordUndo && isEditFamily()) pushUndo();
         comp.customValue = value;
         const spec = getCatalogItem(comp.modelId);
@@ -582,8 +603,8 @@ function syncInspectorUI() {
           rebuildScene(); // Battery voltage label, parametric spur gear, steel axle length & motor pinion update in 3D
         } else {
           lastSimResult = solver.step(0.016, running, components, wires);
-          scheduleAutosave();
-          if (spec.kind !== 'potentiometer') syncInspectorUI();
+          if (persist) scheduleAutosave();
+          if (spec.kind !== 'potentiometer' && spec.kind !== 'ldr') syncInspectorUI();
         }
       },
       onChangeCustomSize: (comp, w, d) => {
@@ -599,6 +620,12 @@ function syncInspectorUI() {
       onChangeWireTraceMode: (mode) => {
         wireTraceMode = mode;
         syncInspectorUI();
+      },
+      onChangeWireColor: (wire, color) => {
+        if (!isEditFamily()) return;
+        pushUndo();
+        wire.color = color;
+        rebuildScene();
       },
       onFocusComp: (compUid) => {
         selectedCompUid = compUid;
@@ -682,12 +709,12 @@ function transitionTo(next: InteractionState) {
     selectedWireUid = next.wireUid;
     selectedCompUid = null;
     wireTraceMode = 'net';
-    statusModeEl.textContent = '导线聚焦中：可直接拖动两端实色杜邦插头改插（点空白处或按 Esc 退出聚焦）';
+    statusModeEl.textContent = '导线聚焦中：可直接拖动两端端点改接（点空白处或按 Esc 退出聚焦）';
   } else if (next.kind === 'edit-idle') {
     selectedWireUid = null;
     wireTraceMode = 'net';
     statusModeEl.textContent =
-      '✏️ 编辑模式 (E)：拖拽摆放元件 ｜ 点左侧「杜邦导线」连续连线 ｜ 直接拖动杜邦插头改接';
+      '✏️ 编辑模式 (E)：拖拽摆放元件 ｜ 点左侧「连接导线」色块连线 ｜ 拖动导线端点改接';
   } else if (next.kind === 'inspect') {
     wireTraceMode = 'net';
     statusModeEl.textContent =
@@ -708,14 +735,27 @@ function transitionTo(next: InteractionState) {
 }
 
 function enterWiringState(wireItem: WirePaletteItem) {
+  const keepStart = state.kind === 'wiring' ? state.start : null;
   selectedCompUid = null;
   selectedWireUid = null;
-  simScene.setPreviewWire(null, null);
-  setWireTargetUI(null);
-  transitionTo({ kind: 'wiring', color: wireItem.color, label: wireItem.name, start: null });
-  wiringBanner.textContent = `🔌 连续连线【${wireItem.name}】：依次点击起点和终点连线（Esc / 右键 / 点空白处结束）`;
+  transitionTo({ kind: 'wiring', color: wireItem.color, label: wireItem.name, start: keepStart });
+  if (keepStart) {
+    simScene.setPreviewWire(
+      keepStart.worldPos,
+      keepStart.worldPos,
+      wireItem.color,
+      'none',
+      keepStart.endpoint.type === 'hole' ? 'male' : 'female',
+      null
+    );
+    wiringBanner.textContent = `🔌 连续连线【${wireItem.name} · ${wireItem.badge}】：已选起点，请点击终点空孔/针脚完成（Esc / 右键结束）`;
+  } else {
+    simScene.setPreviewWire(null, null);
+    setWireTargetUI(null);
+    wiringBanner.textContent = `🔌 连续连线【${wireItem.name} · ${wireItem.badge}】：依次点击起点和终点连线（Esc / 右键 / 点空白处结束）`;
+  }
   wiringBanner.classList.remove('hidden');
-  statusModeEl.textContent = `已选【${wireItem.name}】：外壳已自动透视，点两个空孔/针脚即可连续连线（Esc / 右键 / 点空白处结束）`;
+  statusModeEl.textContent = `已选【${wireItem.name}】：外壳已自动透视，点两个空孔/针脚即可连续连线（再点色块或 Esc 退出）`;
 }
 
 function rebuildScene() {
@@ -1323,7 +1363,7 @@ function quickPlacePart(modelId: string) {
     z: snapCoord(defaultZ),
     rotQuarter: 0,
     switchClosed: item.kind === 'switch' ? true : item.kind === 'button' ? false : undefined,
-    customValue: item.kind === 'potentiometer' ? 50 : undefined
+    customValue: item.kind === 'potentiometer' || item.kind === 'ldr' ? 50 : undefined
   };
   components.push(inst);
   selectedCompUid = inst.uid;
@@ -1380,6 +1420,11 @@ function setRunning(next: boolean) {
   if (!running) {
     lastSimResult = solver.step(0, false, components, wires);
     updateAlertBanner(lastSimResult);
+  } else {
+    lastSimResult = solver.step(0.016, true, components, wires);
+  }
+  if (selectedCompUid || selectedWireUid) {
+    updateInspectorLiveNumbers(inspContent, selectedCompUid, selectedWireUid, lastSimResult);
   }
   if (state.kind === 'play') {
     statusModeEl.textContent = running
@@ -1882,7 +1927,7 @@ window.addEventListener('pointerup', (e) => {
     z: pos.z,
     rotQuarter: pos.rotQuarter,
     switchClosed: spec.kind === 'switch' ? true : spec.kind === 'button' ? false : undefined,
-    customValue: spec.kind === 'potentiometer' ? 50 : undefined
+    customValue: spec.kind === 'potentiometer' || spec.kind === 'ldr' ? 50 : undefined
   };
   components.push(inst);
   if (pos.liftAxle) {
@@ -1953,7 +1998,7 @@ function startReplugging(
   simScene.controls.enabled = false;
   domEl.style.cursor = 'grabbing';
   wiringBanner.textContent =
-    '🔌 正在拔插改接杜邦插头：拖到或点击目标空孔/针脚完成改插（右键、Esc 或松手空白处自动复原）';
+    '🔌 正在改接导线端点：拖到或点击目标空孔/针脚完成改接（右键、Esc 或松手空白处自动复原）';
   wiringBanner.classList.remove('hidden');
   return true;
 }
@@ -2080,7 +2125,21 @@ domEl.addEventListener('pointerdown', (e) => {
           try { domEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
           return;
         }
-        if (comp && spec?.kind === 'potentiometer') {
+        if (comp && spec?.kind === 'rf_yk04') {
+          const rfCh = hit.compHits[0]?.object.userData.rfChannel as number | undefined;
+          if (rfCh !== undefined && rfCh >= 0 && rfCh <= 3) {
+            activePlayRfHold = { compUid: comp.uid, ch: rfCh };
+            const cur = Math.round(comp.customValue ?? 0) & 0x0f;
+            comp.customValue = cur | (1 << rfCh);
+            lastSimResult = solver.step(0.016, running, components, wires);
+            simScene.controls.enabled = false;
+            domEl.style.cursor = 'pointer';
+            statusHoverEl.textContent = `📡 ${spec.shortName}：按住键 ${['A (D0)', 'B (D1)', 'C (D2)', 'D (D3)'][rfCh]}（松开恢复低电平）`;
+            try { domEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+            return;
+          }
+        }
+        if (comp && (spec?.kind === 'potentiometer' || spec?.kind === 'ldr')) {
           const curPct =
             comp.customValue !== undefined && Number.isFinite(comp.customValue)
               ? Math.max(0, Math.min(100, Math.round(comp.customValue)))
@@ -2118,12 +2177,15 @@ domEl.addEventListener('pointermove', (e) => {
         scheduleAutosave();
       }
       const spec = getCatalogItem(comp.modelId);
-      statusHoverEl.textContent = `${spec.shortName}：旋钮 ${nextPct}%（左右拖动连续调节）`;
+      statusHoverEl.textContent =
+        spec.kind === 'ldr'
+          ? `${spec.shortName}：环境光照 ${nextPct}%（左右拖动调节明暗）`
+          : `${spec.shortName}：旋钮 ${nextPct}%（左右拖动连续调节）`;
     }
     domEl.style.cursor = 'ew-resize';
     return;
   }
-  if (state.kind === 'play' && activePlayButtonUid) {
+  if (state.kind === 'play' && (activePlayButtonUid || activePlayRfHold)) {
     domEl.style.cursor = 'pointer';
     return;
   }
@@ -2298,12 +2360,27 @@ domEl.addEventListener('pointermove', (e) => {
           if (spec.kind === 'switch') {
             statusHoverEl.textContent = `${spec.shortName}（当前 ${comp.switchClosed !== false ? 'ON' : 'OFF'}）· 点击切换通断`;
             domEl.style.cursor = 'pointer';
+          } else if (spec.kind === 'dpdt') {
+            const p = Math.round(comp.customValue ?? 0);
+            statusHoverEl.textContent = `${spec.shortName}（当前 ${p < 0 ? '⬅左通' : p > 0 ? '右通➡' : '⏹断开'}）· 点击切换三档`;
+            domEl.style.cursor = 'pointer';
           } else if (spec.kind === 'button') {
             statusHoverEl.textContent = `${spec.shortName}（常开点动）· 按住接通，松开弹起`;
             domEl.style.cursor = 'pointer';
+          } else if (spec.kind === 'rf_yk04') {
+            const rfCh = hit.compHits[0].object.userData.rfChannel as number | undefined;
+            statusHoverEl.textContent =
+              rfCh !== undefined
+                ? `📡 ${spec.shortName} 键 ${['A (D0)', 'B (D1)', 'C (D2)', 'D (D3)'][rfCh]} · 按住输出高电平`
+                : `📡 ${spec.shortName} · 点击正面 4 颗彩色微动键 (A/B/C/D) 触发无线信号`;
+            domEl.style.cursor = rfCh !== undefined ? 'pointer' : 'grab';
           } else if (spec.kind === 'potentiometer') {
             const pct = Math.round(comp.customValue ?? 50);
             statusHoverEl.textContent = `${spec.shortName}（当前 ${pct}%）· 左右拖动旋钮调节，或点击 +10%`;
+            domEl.style.cursor = 'ew-resize';
+          } else if (spec.kind === 'ldr') {
+            const pct = Math.round(comp.customValue ?? 50);
+            statusHoverEl.textContent = `${spec.shortName}（环境光照 ${pct}%）· 左右拖动调节明暗，或点击 +20%`;
             domEl.style.cursor = 'ew-resize';
           } else if (spec.kind === 'motor') {
             statusHoverEl.textContent = `${spec.shortName}（${comp.stalled ? '堵转中' : '自由转动'}）· 点击${comp.stalled ? '松开恢复' : '模拟堵转'}`;
@@ -2441,7 +2518,7 @@ domEl.addEventListener('pointermove', (e) => {
       const plugHit = hit.handleHits.find((h) => h.object.userData.wireUid === focusWireUid);
       if (plugHit) {
         hoveredPlug = { wireUid: focusWireUid, end: plugHit.object.userData.end as 'from' | 'to' };
-        statusHoverEl.textContent = '按住拖拽此杜邦插头可直接改插到其他空孔或针脚';
+        statusHoverEl.textContent = '按住拖拽此导线端点可直接改接到其他空孔或针脚';
         domEl.style.cursor = 'grab';
       } else if (hit.wireHits.length > 0) {
         hoveredWireUid = hit.wireHits[0].object.userData.wireUid as string;
@@ -2450,7 +2527,7 @@ domEl.addEventListener('pointermove', (e) => {
           wt && running ? `导线电流: ${(Math.abs(wt.current) * 1000).toFixed(1)}mA` : '导线（点击切换聚焦，点空白/Esc 退出）';
         domEl.style.cursor = 'pointer';
       } else {
-        statusHoverEl.textContent = '导线聚焦中：拖动两端实色杜邦插头改接，或点空白处 / 按 Esc 退出';
+        statusHoverEl.textContent = '导线聚焦中：拖动两端导线端点改接，或点空白处 / 按 Esc 退出';
         domEl.style.cursor = 'default';
       }
       return;
@@ -2471,7 +2548,7 @@ domEl.addEventListener('pointermove', (e) => {
         hoveredCompUid = null;
         hoveredWireUid = wireUid;
         simScene.showBreadboardBusHighlights([]);
-        statusHoverEl.textContent = '按住拖拽此杜邦插头可直接改插到其他空孔或针脚';
+        statusHoverEl.textContent = '按住拖拽此导线端点可直接改接到其他空孔或针脚';
         domEl.style.cursor = 'grab';
         return;
       }
@@ -2552,16 +2629,33 @@ domEl.addEventListener('pointerup', (e) => {
     domEl.style.cursor = 'grab';
     return;
   }
+  if (state.kind === 'play' && activePlayRfHold) {
+    const hold = activePlayRfHold;
+    activePlayRfHold = null;
+    const comp = components.find((c) => c.uid === hold.compUid);
+    if (comp) {
+      comp.customValue = (Math.round(comp.customValue ?? 0) & 0x0f) & ~(1 << hold.ch);
+      lastSimResult = solver.step(0.016, running, components, wires);
+      statusHoverEl.textContent = `📡 ${getCatalogItem(comp.modelId).shortName}：已松开键 ${['A', 'B', 'C', 'D'][hold.ch]}`;
+    }
+    domEl.style.cursor = 'grab';
+    return;
+  }
   if (state.kind === 'play' && activePlayPotDrag) {
     const drag = activePlayPotDrag;
     activePlayPotDrag = null;
     const comp = components.find((c) => c.uid === drag.compUid);
     if (comp && !drag.moved) {
-      const nextPct = (Math.round(comp.customValue ?? 50) + 10) % 110;
+      const sp = getCatalogItem(comp.modelId);
+      const step = sp.kind === 'ldr' ? 20 : 10;
+      const nextPct = (Math.round(comp.customValue ?? 50) + step) % (100 + step);
       comp.customValue = nextPct > 100 ? 0 : nextPct;
       lastSimResult = solver.step(0.016, running, components, wires);
       scheduleAutosave();
-      statusHoverEl.textContent = `${getCatalogItem(comp.modelId).shortName}：旋钮调至 ${comp.customValue}%`;
+      statusHoverEl.textContent =
+        sp.kind === 'ldr'
+          ? `${sp.shortName}：环境光照调至 ${comp.customValue}%`
+          : `${sp.shortName}：旋钮调至 ${comp.customValue}%`;
     }
     domEl.style.cursor = 'grab';
     return;
@@ -2655,7 +2749,7 @@ domEl.addEventListener('pointerup', (e) => {
         transitionTo(nextFocus);
         domEl.style.cursor = 'grab';
         rebuildScene();
-        statusModeEl.textContent = `已将杜邦插头改接到 ${target.labelBody}！（可按 Ctrl+Z 撤销）`;
+        statusModeEl.textContent = `已将导线端点改接到 ${target.labelBody}！（可按 Ctrl+Z 撤销）`;
         return;
       }
     }
@@ -2733,6 +2827,12 @@ domEl.addEventListener('pointerup', (e) => {
             comp.switchClosed = !(comp.switchClosed !== false);
             lastSimResult = solver.step(0.016, running, components, wires);
             statusHoverEl.textContent = `${spec.shortName} 已切换为 ${comp.switchClosed !== false ? '闭合 ON' : '断开 OFF'}`;
+          } else if (spec.kind === 'dpdt') {
+            const cur = Math.round(comp.customValue ?? 0);
+            const next = cur < 0 ? 0 : cur === 0 ? 1 : -1;
+            comp.customValue = next;
+            lastSimResult = solver.step(0.016, running, components, wires);
+            statusHoverEl.textContent = `${spec.shortName} 已拨至 ${next < 0 ? '⬅ 左通' : next > 0 ? '右通 ➡' : '⏹ 中断'}`;
           } else if (spec.kind === 'motor') {
             comp.stalled = !comp.stalled;
             lastSimResult = solver.step(0.016, running, components, wires);
@@ -3219,11 +3319,19 @@ function syncOverlays() {
   }
 }
 
+function getSimActiveWires(): SimWireInstance[] {
+  if (state.kind === 'replugging' && (state.dragStarted || state.awaitingClickDrop)) {
+    const liftedUid = state.wireUid;
+    return wires.filter((w) => w.uid !== liftedUid);
+  }
+  return wires;
+}
+
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
 
-  lastSimResult = solver.step(dt, running, components, wires);
+  lastSimResult = solver.step(dt, running, components, getSimActiveWires());
   if (running && !document.hidden) {
     let maxBuz = 0;
     for (const c of components) {

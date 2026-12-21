@@ -8,6 +8,8 @@ export type SimCategory =
   | 'resistor_diode'
   | 'capacitor'
   | 'indicator'
+  | 'semiconductor'
+  | 'driver'
   | 'motor'
   | 'chassis'
   | 'drivetrain';
@@ -15,14 +17,21 @@ export type SimCategory =
 export type SimPartKind =
   | 'battery'
   | 'switch'
+  | 'dpdt'
   | 'button'
   | 'regulator'
   | 'resistor'
   | 'potentiometer'
+  | 'ldr'
   | 'diode'
   | 'capacitor'
   | 'led'
+  | 'rgb_led'
   | 'buzzer'
+  | 'npn'
+  | 'relay'
+  | 'rf_yk04'
+  | 'l293d'
   | 'motor'
   | 'breadboard'
   | 'chassis'
@@ -118,6 +127,8 @@ export interface SimComponentTelemetry {
   burnReason?: string;
   /** Extra live state for visuals */
   ledBrightness?: number; // 0..1
+  rgbBrightness?: [number, number, number]; // R, G, B 0..1 for 4-pin RGB LED
+  relayClosed?: boolean;  // True when 5V relay coil is energized (COM -> NO)
   buzzerLevel?: number;   // 0..1 audible intensity
   motorRpm?: number;      // signed RPM
   capChargeV?: number;    // capacitor stored voltage

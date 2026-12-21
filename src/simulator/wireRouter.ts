@@ -247,6 +247,7 @@ function findOverheadEscapePoint(
     const riserTop = new THREE.Vector3(cand.x, travelY, cand.z);
     let hits = 0;
     for (const box of obstacles) {
+      if (isOwnEndpointRiser(box, pin, toward, cand, null)) continue;
       const pXZ = box.isPin ? 0.026 : 0.036;
       const pYBot = box.isPin ? 0.015 : 0.024;
       const pYTop = box.isPin ? 0.015 : 0.06;
@@ -267,6 +268,50 @@ function findOverheadEscapePoint(
   return best;
 }
 
+function isOwnEndpointRiser(
+  box: WireObstacleBox,
+  pA: THREE.Vector3,
+  pB: THREE.Vector3,
+  exitA?: THREE.Vector3 | null,
+  exitB?: THREE.Vector3 | null
+): boolean {
+  if (!box.isPin || !box.uid.startsWith('__riser_')) return false;
+  const cx = (box.minX + box.maxX) * 0.5;
+  const cz = (box.minZ + box.maxZ) * 0.5;
+  const matchesAnchor = (pt: THREE.Vector3) =>
+    Math.hypot(cx - pt.x, cz - pt.z) < 0.035 &&
+    (Math.abs(box.minY - pt.y) < 0.25 || Math.abs(box.maxY - pt.y) < 0.25);
+  return (
+    matchesAnchor(pA) ||
+    matchesAnchor(pB) ||
+    (exitA != null && matchesAnchor(exitA)) ||
+    (exitB != null && matchesAnchor(exitB))
+  );
+}
+
+function appendPlanRiserObstacles(
+  out: WireObstacleBox[],
+  corners: THREE.Vector3[],
+  prefix: string
+) {
+  for (let k = 0; k < corners.length - 1; k++) {
+    const a = corners[k];
+    const b = corners[k + 1];
+    if (Math.hypot(a.x - b.x, a.z - b.z) < 0.01 && Math.abs(a.y - b.y) > 0.05) {
+      out.push({
+        uid: `__riser_${prefix}_${k}`,
+        minX: a.x - 0.028,
+        maxX: a.x + 0.028,
+        minY: Math.min(a.y, b.y) + 0.03,
+        maxY: Math.max(a.y, b.y) - 0.03,
+        minZ: a.z - 0.028,
+        maxZ: a.z + 0.028,
+        isPin: true
+      });
+    }
+  }
+}
+
 function collectHitObstacles(
   corners: THREE.Vector3[],
   obstacles: WireObstacleBox[],
@@ -274,11 +319,14 @@ function collectHitObstacles(
   pB: THREE.Vector3,
   padXZ = 0.036,
   padYBottom = 0.024,
-  padYTop = 0.06
+  padYTop = 0.06,
+  exitA?: THREE.Vector3 | null,
+  exitB?: THREE.Vector3 | null
 ): WireObstacleBox[] {
   const hits: WireObstacleBox[] = [];
   if (obstacles.length === 0) return hits;
   for (const box of obstacles) {
+    if (isOwnEndpointRiser(box, pA, pB, exitA, exitB)) continue;
     const pXZ = box.isPin ? 0.026 : padXZ;
     const pYBot = box.isPin ? 0.015 : padYBottom;
     const pYTop = box.isPin ? 0.015 : padYTop;
@@ -446,7 +494,7 @@ export function computeWireRoutePlan(
     const blockingBoxes: WireObstacleBox[] = [];
     const seenIds = new Set<string>();
     for (const cand of baseList) {
-      const hits = collectHitObstacles(build3DCornersFrom2D(pA, pB, y, cand, exitA, exitB), obstacles, pA, pB);
+      const hits = collectHitObstacles(build3DCornersFrom2D(pA, pB, y, cand, exitA, exitB), obstacles, pA, pB, 0.036, 0.024, 0.06, exitA, exitB);
       if (hits.length === 0) return [cand];
       for (const h of hits) {
         if (!seenIds.has(h.uid)) {
@@ -502,7 +550,7 @@ export function computeWireRoutePlan(
     const extraBoxes = [...blockingBoxes];
     const startIdx = 3;
     for (let k = startIdx; k < baseList.length; k++) {
-      const hits = collectHitObstacles(build3DCornersFrom2D(pA, pB, y, baseList[k], exitA, exitB), obstacles, pA, pB);
+      const hits = collectHitObstacles(build3DCornersFrom2D(pA, pB, y, baseList[k], exitA, exitB), obstacles, pA, pB, 0.036, 0.024, 0.06, exitA, exitB);
       if (hits.length === 0) return baseList;
       for (const h of hits) {
         if (!seenIds.has(h.uid)) {
@@ -531,7 +579,7 @@ export function computeWireRoutePlan(
     const cands = build2DCandidates(y, sA, sB, exitA, exitB);
     for (const pts2D of cands) {
       const corners = build3DCornersFrom2D(pA, pB, y, pts2D, exitA, exitB);
-      const hits = collectHitObstacles(corners, obstacles, pA, pB);
+      const hits = collectHitObstacles(corners, obstacles, pA, pB, 0.036, 0.024, 0.06, exitA, exitB);
       for (const h of hits) {
         if (!h.isPin && (!isUnderCross || h.maxY < highY - 0.08)) {
           maxHitObsTopY = Math.max(maxHitObsTopY, h.maxY);
@@ -1119,23 +1167,8 @@ function assignWireLayersInternal<
     committedPlans[i] = finalPlan;
 
     // Register vertical riser segments of this committed wire as thin pin-like obstacles so later wires
-    // naturally choose clean non-colliding 2D L-paths instead of piercing vertical risers or dropping layers!
-    for (let k = 0; k < finalPlan.corners.length - 1; k++) {
-      const a = finalPlan.corners[k];
-      const b = finalPlan.corners[k + 1];
-      if (Math.hypot(a.x - b.x, a.z - b.z) < 0.01 && Math.abs(a.y - b.y) > 0.05) {
-        committedRiserObs.push({
-          uid: `__riser_${i}_${k}`,
-          minX: a.x - 0.028,
-          maxX: a.x + 0.028,
-          minY: Math.min(a.y, b.y) + 0.03,
-          maxY: Math.max(a.y, b.y) - 0.03,
-          minZ: a.z - 0.028,
-          maxZ: a.z + 0.028,
-          isPin: true
-        });
-      }
-    }
+    // naturally choose clean non-colliding 2D L-paths instead of piercing unrelated vertical risers!
+    appendPlanRiserObstacles(committedRiserObs, finalPlan.corners, String(i));
   }
 
   const result = new Map<T, { layer: number; plan: WireRoutePlan }>();
@@ -1174,6 +1207,12 @@ export function assignPreviewWireLayer(
   committedWires: { pA: THREE.Vector3; pB: THREE.Vector3; plan: WireRoutePlan }[],
   obstacles: WireObstacleBox[] = []
 ): { layer: number; plan: WireRoutePlan } {
+  const committedRiserObs: WireObstacleBox[] = [];
+  for (let i = 0; i < committedWires.length; i++) {
+    appendPlanRiserObstacles(committedRiserObs, committedWires[i].plan.corners, `p${i}`);
+  }
+  const obsWithRisers = committedRiserObs.length > 0 ? [...obstacles, ...committedRiserObs] : obstacles;
+
   const MAX_SAFE_LAYER = 48;
   let firstDistinctTravel: { layer: number; plan: WireRoutePlan } | null = null;
   for (let cand = 0; cand <= MAX_SAFE_LAYER; cand++) {
@@ -1183,7 +1222,7 @@ export function assignPreviewWireLayer(
       cand,
       Boolean(previewItem.underEntryHigh),
       Boolean(previewItem.directSolder),
-      obstacles
+      obsWithRisers
     );
     let collides3D = false;
     let sharesTravelY = false;
@@ -1217,7 +1256,7 @@ export function assignPreviewWireLayer(
     0,
     Boolean(previewItem.underEntryHigh),
     Boolean(previewItem.directSolder),
-    obstacles
+    obsWithRisers
   );
   return { layer: 0, plan: fallback };
 }

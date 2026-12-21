@@ -16,12 +16,14 @@ export const DOMAIN_META: { id: SimDomain; label: string; icon: string }[] = [
 ];
 
 export const WIRE_PALETTE_ITEMS: WirePaletteItem[] = [
-  { id: 'wire-red', name: '红色杜邦线', badge: '正极 VCC', color: 0xef4444, css: '#ef4444' },
-  { id: 'wire-black', name: '灰黑杜邦线', badge: '负极 GND', color: 0x475569, css: '#64748b' },
-  { id: 'wire-orange', name: '橙色杜邦线', badge: '5V 电源', color: 0xf59e0b, css: '#f59e0b' },
-  { id: 'wire-yellow', name: '黄色杜邦线', badge: '马达 / 信号', color: 0xfacc15, css: '#facc15' },
-  { id: 'wire-green', name: '绿色杜邦线', badge: '信号线', color: 0x22c55e, css: '#22c55e' },
-  { id: 'wire-blue', name: '蓝色杜邦线', badge: '控制线', color: 0x38bdf8, css: '#38bdf8' }
+  { id: 'wire-red', name: '红色导线', badge: '正极 VCC', color: 0xef4444, css: '#ef4444' },
+  { id: 'wire-black', name: '灰黑导线', badge: '负极 GND', color: 0x475569, css: '#475569' },
+  { id: 'wire-orange', name: '橙色导线', badge: '5V / 稳压电源', color: 0xf59e0b, css: '#f59e0b' },
+  { id: 'wire-yellow', name: '黄色导线', badge: '马达 / 动力线', color: 0xfacc15, css: '#facc15' },
+  { id: 'wire-green', name: '绿色导线', badge: '信号线', color: 0x22c55e, css: '#22c55e' },
+  { id: 'wire-blue', name: '蓝色导线', badge: '控制 / 使能线', color: 0x38bdf8, css: '#38bdf8' },
+  { id: 'wire-purple', name: '紫色导线', badge: '多路信号 / 复用', color: 0xa855f7, css: '#a855f7' },
+  { id: 'wire-white', name: '白色导线', badge: '辅助 / 时钟信号', color: 0xe2e8f0, css: '#e2e8f0' }
 ];
 
 export const CATEGORY_META: { id: SimCategory; domain: SimDomain; label: string; icon: string }[] = [
@@ -31,23 +33,36 @@ export const CATEGORY_META: { id: SimCategory; domain: SimDomain; label: string;
   { id: 'resistor_diode', domain: 'circuit', label: '电阻与二极管', icon: '🧱' },
   { id: 'capacitor', domain: 'circuit', label: '电容元件', icon: '🧪' },
   { id: 'indicator', domain: 'circuit', label: '声光指示', icon: '💡' },
+  { id: 'driver', domain: 'circuit', label: '驱动与无线', icon: '📡' },
+  { id: 'semiconductor', domain: 'circuit', label: '半导体与传感', icon: '🧠' },
   { id: 'motor', domain: 'circuit', label: '动力电机', icon: '⚙️' },
   { id: 'chassis', domain: 'mechanical', label: '车身载板', icon: '🏗️' },
   { id: 'drivetrain', domain: 'mechanical', label: '传动与行走', icon: '🛞' }
 ];
 
 export const PART_CATALOG: SimPartCatalogItem[] = [
-  // ========= BREADBOARD =========
+  // ========= BREADBOARDS =========
   {
     modelId: 'breadboard-400',
     kind: 'breadboard',
     category: 'board',
-    name: '400孔标准面包板',
+    name: '400孔标准面包板 (半尺寸)',
     shortName: '400孔面包板',
     specBadge: '30列 · 2.54mm',
-    description: '免焊接原型实验板：上下电源轨整排横向连通，中间 30 列每列 A-E 5孔互连、F-J 5孔互连，中央凹槽隔离。拖拽元件靠近即自动磁吸插孔！',
+    description: '半尺寸免焊接原型实验板：上下 4 条电源轨横向连通，中间 30 列每列 A-E / F-J 各 5 孔互连，中央凹槽隔离。拖拽元件靠近即自动磁吸插孔！',
     pins: [],
     size: { w: 30 * PITCH + 0.5, h: 0.28, d: 18 * PITCH + 0.35 }
+  },
+  {
+    modelId: 'breadboard-830',
+    kind: 'breadboard',
+    category: 'board',
+    name: '830孔全尺寸标准面包板 (MB-102)',
+    shortName: '830孔大面包板',
+    specBadge: '63列 · 双倍空间',
+    description: '实验室最常用的全尺寸 MB-102 面包板：63 列主实验区 + 4 条 50 孔电源轨，可轻松同时容纳 L293D、YK04 无线模块、LM7805 与大量阻容元件！',
+    pins: [],
+    size: { w: 63 * PITCH + 0.56, h: 0.28, d: 18 * PITCH + 0.35 }
   },
 
   // ========= POWER & SWITCH =========
@@ -173,6 +188,26 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
       { id: 'p2', name: 'PIN2', gx: 1, gz: 0, pinY: 0.21 }
     ],
     size: { w: 0.62, h: 0.45, d: 0.44 }
+  },
+  {
+    modelId: 'sw-dpdt',
+    kind: 'dpdt',
+    category: 'control',
+    name: 'DPDT 6脚三档换向开关 (ON-OFF-ON)',
+    shortName: 'DPDT 换向开关',
+    specBadge: '3档 · 正/停/反',
+    description: '双刀双掷三档（左通 / 中断 / 右通）换向开关：跨插面包板中央凹槽，采用交叉接法即可手搭手动 H 桥直接反转马达方向！',
+    maxCurrent: 3.0,
+    bodyColor: 0x1d4ed8,
+    pins: [
+      { id: 'a1', name: '1A (左1)', gx: -1, gz: -1, pinY: 0.16 },
+      { id: 'com1', name: 'COM1 (中1)', gx: 0, gz: -1, pinY: 0.16 },
+      { id: 'b1', name: '1B (右1)', gx: 1, gz: -1, pinY: 0.16 },
+      { id: 'a2', name: '2A (左2)', gx: -1, gz: 1, pinY: 0.16 },
+      { id: 'com2', name: 'COM2 (中2)', gx: 0, gz: 1, pinY: 0.16 },
+      { id: 'b2', name: '2B (右2)', gx: 1, gz: 1, pinY: 0.16 }
+    ],
+    size: { w: 0.86, h: 0.62, d: 0.72 }
   },
   {
     modelId: 'pot-10k',
@@ -377,6 +412,26 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     bodyCenter: { x: 0.5 * PITCH, z: 0 }
   },
   {
+    modelId: 'led-rgb',
+    kind: 'rgb_led',
+    category: 'indicator',
+    name: '5mm 共阴 RGB 三色 LED',
+    shortName: 'RGB 三色灯',
+    specBadge: '4脚共阴 · 混色',
+    description: '内置红/绿/蓝三颗芯片的共阴极三色灯（第2脚为公共负极 GND）：分别串联限流电阻控制三色通断，可混合出黄、青、紫、白等色彩！',
+    forwardVoltage: 2.0,
+    ratedCurrent: 0.02,
+    maxCurrent: 0.035,
+    pins: [
+      { id: 'r', name: 'R 红 (+)', gx: -1, gz: 0, pinY: 0.16, polarity: '+' },
+      { id: 'gnd', name: 'GND 共阴 (-)', gx: 0, gz: 0, pinY: 0.16, polarity: '-' },
+      { id: 'g', name: 'G 绿 (+)', gx: 1, gz: 0, pinY: 0.16, polarity: '+' },
+      { id: 'b', name: 'B 蓝 (+)', gx: 2, gz: 0, pinY: 0.16, polarity: '+' }
+    ],
+    size: { w: 0.52, h: 0.60, d: 0.52 },
+    bodyCenter: { x: 0.5 * PITCH, z: 0 }
+  },
+  {
     modelId: 'buzzer-5v',
     kind: 'buzzer',
     category: 'indicator',
@@ -396,6 +451,118 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
       { id: 'neg', name: '- 负极 (-)', gx: 1, gz: 0, pinY: 0.16, polarity: '-' }
     ],
     size: { w: 0.67, h: 0.42, d: 0.67 }
+  },
+
+  // ========= DRIVERS & WIRELESS =========
+  {
+    modelId: 'rf-yk04',
+    kind: 'rf_yk04',
+    category: 'driver',
+    name: 'YK04 433MHz 四路无线接收模块',
+    shortName: 'YK04 无线接收',
+    specBadge: '5V · 4路 D0-D3',
+    description: '经典 PT2272 四路固定码无线接收板：必须 4.5~5.5V 供电（直连 7.4V/9V 会过压烧毁！）；输出跟随 VCC 且限流约 15mA，需配 L293D 或三极管驱动马达。在预览模式或右侧面板点击 A/B/C/D 触发！',
+    maxVoltage: 6.2,
+    maxCurrent: 0.03,
+    pins: [
+      { id: 'gnd', name: 'GND (负极)', gx: -3, gz: 0, pinY: 0.16, polarity: '-' },
+      { id: 'vcc', name: '+5V (供电)', gx: -2, gz: 0, pinY: 0.16, polarity: '+' },
+      { id: 'd0', name: 'D0 (键A)', gx: -1, gz: 0, pinY: 0.16 },
+      { id: 'd1', name: 'D1 (键B)', gx: 0, gz: 0, pinY: 0.16 },
+      { id: 'd2', name: 'D2 (键C)', gx: 1, gz: 0, pinY: 0.16 },
+      { id: 'd3', name: 'D3 (键D)', gx: 2, gz: 0, pinY: 0.16 },
+      { id: 'vt', name: 'VT (有效)', gx: 3, gz: 0, pinY: 0.16 }
+    ],
+    size: { w: 7 * PITCH + 0.24, h: 1.38, d: 0.40 }
+  },
+  {
+    modelId: 'ic-l293d',
+    kind: 'l293d',
+    category: 'driver',
+    name: 'L293D 双路 H 桥电机驱动芯片',
+    shortName: 'L293D H桥驱动',
+    specBadge: 'DIP-16 · 双路1A',
+    description: '遥控车标配双 H 桥驱动芯片（跨插面包板中央凹槽）：VCC1 接 5V 逻辑电，VCC2 接 5~18V 电机电，1,2EN / 3,4EN 接高电平使能后，用 1A~4A 小信号即可控制两路大电流马达正转、反转与刹车！',
+    maxVoltage: 36,
+    maxCurrent: 1.2,
+    maxPower: 3.5,
+    pins: [
+      { id: 'en12', name: '1: 1,2EN 使能A', gx: -3, gz: 1, pinY: 0.16 },
+      { id: 'in1', name: '2: 1A 输入1', gx: -2, gz: 1, pinY: 0.16 },
+      { id: 'out1', name: '3: 1Y 输出1', gx: -1, gz: 1, pinY: 0.16 },
+      { id: 'gnd1', name: '4: GND 接地', gx: 0, gz: 1, pinY: 0.16, polarity: '-' },
+      { id: 'gnd2', name: '5: GND 接地', gx: 1, gz: 1, pinY: 0.16, polarity: '-' },
+      { id: 'out2', name: '6: 2Y 输出2', gx: 2, gz: 1, pinY: 0.16 },
+      { id: 'in2', name: '7: 2A 输入2', gx: 3, gz: 1, pinY: 0.16 },
+      { id: 'vcc2', name: '8: VCC2 电机+', gx: 4, gz: 1, pinY: 0.16, polarity: '+' },
+      { id: 'en34', name: '9: 3,4EN 使能B', gx: 4, gz: -1, pinY: 0.16 },
+      { id: 'in3', name: '10: 3A 输入3', gx: 3, gz: -1, pinY: 0.16 },
+      { id: 'out3', name: '11: 3Y 输出3', gx: 2, gz: -1, pinY: 0.16 },
+      { id: 'gnd3', name: '12: GND 接地', gx: 1, gz: -1, pinY: 0.16, polarity: '-' },
+      { id: 'gnd4', name: '13: GND 接地', gx: 0, gz: -1, pinY: 0.16, polarity: '-' },
+      { id: 'out4', name: '14: 4Y 输出4', gx: -1, gz: -1, pinY: 0.16 },
+      { id: 'in4', name: '15: 4A 输入4', gx: -2, gz: -1, pinY: 0.16 },
+      { id: 'vcc1', name: '16: VCC1 逻辑5V+', gx: -3, gz: -1, pinY: 0.16, polarity: '+' }
+    ],
+    size: { w: 8 * PITCH + 0.16, h: 0.42, d: 2 * PITCH + 0.18 },
+    bodyCenter: { x: 0.5 * PITCH, z: 0 }
+  },
+
+  // ========= SEMICONDUCTORS & SENSORS =========
+  {
+    modelId: 'trans-s8050',
+    kind: 'npn',
+    category: 'semiconductor',
+    name: 'S8050 NPN 通用三极管 (TO-92)',
+    shortName: 'S8050 三极管',
+    specBadge: 'NPN · β≈100 · 0.8A',
+    description: '电子实验室万金油 NPN 开关/放大三极管（面向平面从左到右为 E-B-C）：基极 B 通入几毫安小电流（Vbe>0.65V），即可在 C-E 间放大百倍驱动蜂鸣器、灯组或直流马达！',
+    maxCurrent: 0.8,
+    maxPower: 0.625,
+    pins: [
+      { id: 'e', name: 'E 发射极', gx: -1, gz: 0, pinY: 0.16 },
+      { id: 'b', name: 'B 基极 (控制)', gx: 0, gz: 0, pinY: 0.16 },
+      { id: 'c', name: 'C 集电极', gx: 1, gz: 0, pinY: 0.16 }
+    ],
+    size: { w: 0.58, h: 0.54, d: 0.34 }
+  },
+  {
+    modelId: 'ldr-gl5528',
+    kind: 'ldr',
+    category: 'semiconductor',
+    name: 'GL5528 光敏电阻 (LDR)',
+    shortName: 'GL5528 光敏',
+    specBadge: '1kΩ~100kΩ · 光控',
+    description: '环境越亮阻值越小（强光 ~1kΩ）、越暗阻值越大（全黑 ~100kΩ）。选中或预览时可调节环境光照，配合 10kΩ 电位器与 S8050 三极管即可搭出“天黑自动亮灯”电路！',
+    resistance: 10000,
+    maxPower: 0.1,
+    pins: [
+      { id: 'a', name: 'LEG1', gx: 0, gz: 0, pinY: 0.28 },
+      { id: 'b', name: 'LEG2', gx: 1, gz: 0, pinY: 0.28 }
+    ],
+    size: { w: 0.44, h: 0.48, d: 0.24 },
+    bodyCenter: { x: 0.5 * PITCH, z: 0 }
+  },
+  {
+    modelId: 'relay-5v',
+    kind: 'relay',
+    category: 'semiconductor',
+    name: '5V 电磁继电器 (SRD-05VDC)',
+    shortName: '5V 电磁继电器',
+    specBadge: '5V线圈 · 10A隔离',
+    description: '经典小蓝块单刀双掷（SPDT）继电器：左侧 5V 线圈通电（≥3.6V）后电磁铁吸合，将公共端 COM 从常闭 NC 切换至常开 NO，实现“弱电安全隔离控制强电大负载”！',
+    maxVoltage: 8.5,
+    maxCurrent: 10.0,
+    maxPower: 1.0,
+    bodyColor: 0x0284c7,
+    pins: [
+      { id: 'coil1', name: 'COIL1 线圈', gx: -2, gz: -1, pinY: 0.16 },
+      { id: 'coil2', name: 'COIL2 线圈', gx: -2, gz: 1, pinY: 0.16 },
+      { id: 'com', name: 'COM 公共端', gx: 0, gz: -1, pinY: 0.16 },
+      { id: 'nc', name: 'NC 常闭触点', gx: 2, gz: -1, pinY: 0.16 },
+      { id: 'no', name: 'NO 常开触点', gx: 2, gz: 1, pinY: 0.16 }
+    ],
+    size: { w: 1.56, h: 1.12, d: 1.14 }
   },
 
   // ========= MOTORS =========
