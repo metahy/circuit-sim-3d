@@ -146,6 +146,13 @@ let topOrbitDrag: {
   radiansPerPixel: number;
   pitchSign: -1 | 0 | 1;
 } | null = null;
+let breadboardPress: { uid: string; pointerId: number; startedAt: number } | null = null;
+let breadboardClick: { uid: string; pointerType: string; x: number; y: number; endedAt: number } | null = null;
+
+function clearBreadboardDragGesture() {
+  breadboardPress = null;
+  breadboardClick = null;
+}
 
 // Circuit Document & Undo/Redo History
 let components: SimComponentInstance[] = [];
@@ -347,10 +354,16 @@ const simPinLabelsEl = document.getElementById('sim-pin-labels')!;
 const wireTargetTagEl = document.getElementById('wire-target-tag')!;
 const probeBadgeEl = document.getElementById('probe-badge')!;
 const viewGizmoEl = document.getElementById('view-gizmo');
+
+function fitCircuitView() {
+  if (simScene.controls.enabled && !palettePointerDrag) simScene.fitCameraToCircuit();
+}
+
 const viewGizmo = viewGizmoEl
   ? new ViewOrientationGizmo(viewGizmoEl, {
       onSelectDirection: (dir) => simScene.animateCameraToDirection(dir),
-      onResetIso: () => simScene.resetCameraToFit(),
+      onHome: () => simScene.resetCameraHome(),
+      onFitCircuit: fitCircuitView,
       onOrbitDelta: (dAz, dPol) => simScene.orbitByDelta(dAz, dPol)
     })
   : null;
@@ -852,6 +865,7 @@ function transitionTo(next: InteractionState) {
   const prevState = state;
   const prevKind = prevState.kind;
   topOrbitDrag = null;
+  clearBreadboardDragGesture();
   releasePlayControls();
   cancelPalettePointerDrag();
   hidePaletteTooltip();
@@ -1796,7 +1810,7 @@ function importProjectJsonText(rawText: string, fileName?: string) {
   setRunning(false);
   transitionTo({ kind: 'edit-idle' });
   rebuildScene();
-  simScene.resetCameraToFit();
+  simScene.fitCameraToCircuit('home');
   const warnSuffix = res.warnings.length > 0 ? `（已自动清理 ${res.warnings.length} 条异常项）` : '';
   statusModeEl.textContent = `📂 已导入${fileName ? `【${fileName}】` : '项目'}：${components.length} 个元器件、${wires.length} 根导线${warnSuffix}`;
 }
@@ -2025,6 +2039,7 @@ function resolveTargetEndpoint(
 const domEl = simScene.renderer.domElement;
 const pointerNDC = new THREE.Vector2();
 const ORBIT_DRAG_THRESHOLD_PX = 6;
+const BREADBOARD_DOUBLE_CLICK_MS = 350;
 let pointerDownScreen = { x: 0, y: 0 };
 
 function updateNDCFromClient(clientX: number, clientY: number) {
@@ -2192,6 +2207,7 @@ window.addEventListener('pointermove', (e) => {
 });
 
 window.addEventListener('pointerdown', (e) => {
+  if (e.target !== domEl) clearBreadboardDragGesture();
   if (palettePointerDrag && e.button === 2) {
     e.preventDefault();
     cancelPalettePointerDrag();
@@ -2334,6 +2350,8 @@ function startReplugging(
 }
 
 domEl.addEventListener('pointerdown', (e) => {
+  const previousBoardClick = breadboardClick;
+  clearBreadboardDragGesture();
   if (e.button === 2) {
     if (state.kind === 'dragging-comp') {
       transitionTo({ kind: 'edit-idle' });
@@ -2354,13 +2372,30 @@ domEl.addEventListener('pointerdown', (e) => {
   updateNDCFromClient(e.clientX, e.clientY);
   const hit = simScene.raycastWorkbench(pointerNDC, components);
   const frontCompHit = pickUnoccludedCompHit(hit, false);
-  const onSelectedBoard =
-    state.kind === 'edit-idle' && hit.boardHits[0]?.object.userData.compUid === selectedCompUid;
+  const boardHit = hit.boardHits[0];
+  const frontDist = Math.min(hit.compHits[0]?.distance ?? Infinity, boardHit?.distance ?? Infinity);
+  const editIdle = state.kind === 'edit-idle';
+  const plugHit = editIdle ? hit.handleHits.find((h) => xrayMode || h.distance <= frontDist + 0.08) : undefined;
+  const frontWire = hit.wireHits[0] && hit.wireHits[0].distance <= frontDist + 0.1;
+  const boardUid = boardHit?.object.userData.compUid as string | undefined;
+  let moveBoardHit: THREE.Intersection | undefined;
+  if (editIdle && boardUid && boardUid === selectedCompUid && !frontCompHit && !plugHit && !frontWire &&
+      e.isPrimary && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+    if (previousBoardClick?.uid === boardUid && previousBoardClick.pointerType === e.pointerType &&
+        e.timeStamp - previousBoardClick.endedAt <= BREADBOARD_DOUBLE_CLICK_MS &&
+        Math.hypot(e.clientX - previousBoardClick.x, e.clientY - previousBoardClick.y) <= ORBIT_DRAG_THRESHOLD_PX) {
+      moveBoardHit = boardHit;
+    } else {
+      breadboardPress = { uid: boardUid, pointerId: e.pointerId, startedAt: e.timeStamp };
+    }
+  }
+
+  const orbitBlockedByWire = editIdle ? plugHit || frontWire : hit.handleHits.length > 0 || hit.wireHits.length > 0;
   if (
     simScene.camera instanceof THREE.OrthographicCamera &&
     simScene.controls.enabled &&
     e.pointerType !== 'touch' &&
-    !frontCompHit && !onSelectedBoard && hit.handleHits.length === 0 && hit.wireHits.length === 0
+    !frontCompHit && !moveBoardHit && !orbitBlockedByWire
   ) {
     topOrbitDrag = {
       pointerId: e.pointerId,
@@ -2386,9 +2421,6 @@ domEl.addEventListener('pointerdown', (e) => {
     }
 
     case 'edit-idle': {
-      const frontDist = Math.min(hit.compHits[0]?.distance ?? Infinity, hit.boardHits[0]?.distance ?? Infinity);
-      const plugHit =
-        hit.handleHits.find((h) => xrayMode || h.distance <= frontDist + 0.08) ?? null;
       if (plugHit) {
         if (
           startReplugging(
@@ -2402,15 +2434,8 @@ domEl.addEventListener('pointerdown', (e) => {
         return;
       }
 
-      const directCompUid = frontCompHit?.object.userData.compUid as string | undefined;
-      // Selected breadboards can be dragged directly from their empty deck surface (unselected boards still orbit freely!)
-      const selectedBoardHit =
-        !directCompUid &&
-        onSelectedBoard &&
-        (hit.wireHits.length === 0 || hit.wireHits[0].distance > hit.boardHits[0].distance + 0.08)
-          ? hit.boardHits[0]
-          : null;
-      const compUid = directCompUid ?? (selectedBoardHit?.object.userData.compUid as string | undefined);
+      const firstHit = frontCompHit ?? moveBoardHit;
+      const compUid = firstHit?.object.userData.compUid as string | undefined;
       if (compUid) {
         const comp = components.find((c) => c.uid === compUid);
         if (comp) {
@@ -2423,7 +2448,6 @@ domEl.addEventListener('pointerdown', (e) => {
           // Lock the drag plane to the exact 3D height of the clicked spot so there is ZERO parallax jump!
           const startOnBoard = !isBreadboard && getComponentPluggedHoles(comp).some((p) => p.holeId !== null);
           const startSurfaceY = cy + (startOnBoard ? BREADBOARD_TOP_Y : 0);
-          const firstHit = frontCompHit ?? selectedBoardHit;
           const grabHitY = firstHit ? Math.max(startSurfaceY, firstHit.point.y) : startSurfaceY;
           const localGrabY = Math.max(0, grabHitY - startSurfaceY);
           const grabPt = simScene.raycastPlaneAtY(pointerNDC, grabHitY);
@@ -2661,6 +2685,10 @@ domEl.addEventListener('pointermove', (e) => {
   }
 
   // Camera gestures reuse the pointer-down pick and skip raycasting while moving.
+  if (breadboardPress?.pointerId === e.pointerId &&
+      Math.hypot(e.clientX - pointerDownScreen.x, e.clientY - pointerDownScreen.y) > ORBIT_DRAG_THRESHOLD_PX) {
+    breadboardPress = null;
+  }
   if ((e.buttons & 2) !== 0 && simScene.controls.enabled) return;
   if ((e.buttons & 1) !== 0 && state.kind !== 'dragging-comp' && state.kind !== 'replugging') {
     const drag = topOrbitDrag;
@@ -2922,7 +2950,9 @@ domEl.addEventListener('pointermove', (e) => {
         hoveredWireUid = hit.wireHits[0].object.userData.wireUid as string;
         const wt = lastSimResult.wires[hoveredWireUid];
         statusHoverEl.textContent =
-          wt && running ? `导线电流: ${(Math.abs(wt.current) * 1000).toFixed(1)}mA` : '导线（点击切换聚焦，点空白/Esc 退出）';
+          simScene.hasWireClearanceConflict(hoveredWireUid)
+            ? '导线间距不足，可拖动端点改接'
+            : wt && running ? `导线电流: ${(Math.abs(wt.current) * 1000).toFixed(1)}mA` : '导线（点击切换聚焦，点空白/Esc 退出）';
         domEl.style.cursor = 'pointer';
       } else {
         statusHoverEl.textContent = '导线聚焦中：拖动两端导线端点改接，或点空白处 / 按 Esc 退出';
@@ -2981,13 +3011,15 @@ domEl.addEventListener('pointermove', (e) => {
         hoveredWireUid = hit.wireHits[0].object.userData.wireUid as string;
         const wt = lastSimResult.wires[hoveredWireUid];
         statusHoverEl.textContent =
-          wt && running ? `导线电流: ${(Math.abs(wt.current) * 1000).toFixed(1)}mA` : '导线（点击聚焦改接或按 Del 删除）';
+          simScene.hasWireClearanceConflict(hoveredWireUid)
+            ? '导线间距不足，点击聚焦后可改接'
+            : wt && running ? `导线电流: ${(Math.abs(wt.current) * 1000).toFixed(1)}mA` : '导线（点击聚焦改接或按 Del 删除）';
         domEl.style.cursor = 'pointer';
       } else if (hit.boardHits.length > 0 && hit.boardHits[0].object.userData.compUid === selectedCompUid) {
         simScene.showBreadboardBusHighlights([]);
         const bComp = components.find((c) => c.uid === selectedCompUid);
         const bName = bComp ? getCatalogItem(bComp.modelId).shortName : '面包板';
-        statusHoverEl.textContent = `已选中【${bName}】· 按住板面拖动整板（含板上元件与导线）/ R 旋转 / 方向键微调`;
+        statusHoverEl.textContent = `已选中【${bName}】· 双击板面，第二下按住拖动整板 / R 旋转 / 方向键微调`;
         domEl.style.cursor = 'grab';
       } else {
         simScene.showBreadboardBusHighlights([]);
@@ -3000,10 +3032,12 @@ domEl.addEventListener('pointermove', (e) => {
 
 domEl.addEventListener('lostpointercapture', (e) => {
   if (topOrbitDrag?.pointerId === e.pointerId) topOrbitDrag = null;
+  if (breadboardPress?.pointerId === e.pointerId) breadboardPress = null;
 });
 
 domEl.addEventListener('pointercancel', (e) => {
   if (topOrbitDrag?.pointerId === e.pointerId) topOrbitDrag = null;
+  clearBreadboardDragGesture();
   try {
     if (domEl.hasPointerCapture(e.pointerId)) domEl.releasePointerCapture(e.pointerId);
   } catch { /* ignore */ }
@@ -3018,6 +3052,8 @@ domEl.addEventListener('pointercancel', (e) => {
 
 domEl.addEventListener('pointerup', (e) => {
   if (palettePointerDrag) return;
+  const boardPress = breadboardPress?.pointerId === e.pointerId ? breadboardPress : null;
+  if (boardPress) breadboardPress = null;
   const topDrag = topOrbitDrag?.pointerId === e.pointerId ? topOrbitDrag : null;
   if (topDrag) topOrbitDrag = null;
   try {
@@ -3310,12 +3346,17 @@ domEl.addEventListener('pointerup', (e) => {
         return;
       }
       if (hit.boardHits.length > 0) {
-        selectedCompUid = hit.boardHits[0].object.userData.compUid as string;
+        const boardUid = hit.boardHits[0].object.userData.compUid as string;
+        if (boardPress?.uid === boardUid && selectedCompUid === boardUid &&
+            e.timeStamp - boardPress.startedAt <= BREADBOARD_DOUBLE_CLICK_MS) {
+          breadboardClick = { uid: boardUid, pointerType: e.pointerType, x: e.clientX, y: e.clientY, endedAt: e.timeStamp };
+        }
+        selectedCompUid = boardUid;
         selectedWireUid = null;
         syncInspectorUI();
         const bComp = components.find((c) => c.uid === selectedCompUid);
         if (bComp) {
-          statusModeEl.textContent = `已选中【${getCatalogItem(bComp.modelId).shortName}】：按住板面可拖动整板，按 R 旋转，方向键微调（点空白处取消）`;
+          statusModeEl.textContent = `已选中【${getCatalogItem(bComp.modelId).shortName}】 · 双击时第二下按住可拖动整板 / R 旋转 / 方向键微调`;
         }
         return;
       }
@@ -3336,6 +3377,7 @@ function endAltPeek() {
 
 window.addEventListener('blur', () => {
   topOrbitDrag = null;
+  clearBreadboardDragGesture();
   endAltPeek();
   releasePlayControls();
   cancelPalettePointerDrag();
@@ -3541,8 +3583,14 @@ window.addEventListener('keydown', (e) => {
       transitionTo({ kind: 'play' });
       return;
     }
+    if (e.code === 'KeyF' && !e.shiftKey) {
+      e.preventDefault();
+      if (!e.repeat) fitCircuitView();
+      return;
+    }
   }
   if (e.code === 'Escape') {
+    clearBreadboardDragGesture();
     if (palettePointerDrag) {
       cancelPalettePointerDrag();
       statusModeEl.textContent = '已取消拖放元件';

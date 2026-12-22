@@ -18,7 +18,8 @@ export const MIN_AXLE_MM = 60;
 export const MAX_AXLE_MM = 220;
 export const DEFAULT_AXLE_MM = 125; // 5.00 world units
 
-export const WHEEL_HUB_Y = 0.89; // Ø65mm tire (h = 1.78) center height
+export const AXLE_RADIUS = (3 * MECH_MM_TO_WORLD) / 2;
+export const WHEEL_HUB_Y = getCatalogItem('wheel-rubber').size.h / 2;
 export const CHASSIS_CLEARANCE_Y = 0.56; // Ground clearance under chassis plate (matches caster-wheel height!)
 export const CHASSIS_PLATE_THICK = 0.16;
 export const CHASSIS_DECK_SURFACE_Y = 0.72; // CHASSIS_CLEARANCE_Y + CHASSIS_PLATE_THICK (exact decimal)
@@ -90,14 +91,14 @@ export interface ChassisLayoutSpec {
 
 /**
  * Single-source geometric layout of a 2WD acrylic RC chassis for any valid (w, d):
- * - Wheel cutouts (2.32 × 0.80) always clear the Ø65mm rubber tire + treads (1.86 × 0.64) with generous margin.
+ * - Wheel cutouts clear the full tire profile, including its tread.
  * - Central drivetrain slot clears spur gears mounted on the rear axle (Y = 0.89) without clipping the plate.
  * - Side bearing lugs align directly with the rear wheel hub height (Y = 0.89).
  */
 export function getChassisLayout(w: number, d: number): ChassisLayoutSpec {
   const hw = w * 0.5;
   const hd = d * 0.5;
-  const slotHalfLen = 1.16; // total wheel cutout length = 2.32 (> 1.86 tire outer dia + treads!)
+  const slotHalfLen = WHEEL_HUB_Y + 0.27;
   const slotDepth = 0.8; // total cutout depth = 0.80 (> 0.64 tire width!)
   const minRearMargin = 0.56;
   const minFrontMargin = 1.6;

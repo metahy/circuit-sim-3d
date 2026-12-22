@@ -10,6 +10,7 @@ import {
   resolveComponentBaseY
 } from './breadboard';
 import { TraceBusHighlight } from './circuitTrace';
+import { CAMERA_FRAME_FILL, perspectiveFrameDistance } from './cameraFraming';
 import {
   getCatalogItem,
   getPinWorldXZ,
@@ -57,13 +58,13 @@ import {
   StudioTheme,
   WireEndpoint
 } from './types';
+import { sampleWirePath, WireTubeGeometry } from './wireGeometry';
 import {
-  assignPreviewWireLayer,
   assignWireLayersWithPlans,
-  buildFilletedPath,
+  buildWirePlanCurve,
+  createPreviewWireRouter,
   WIRE_BASE_CLEARANCE,
-  WireObstacleBox,
-  WireRoutePlan
+  WireObstacleBox
 } from './wireRouter';
 
 interface SmokePuff {
@@ -73,12 +74,42 @@ interface SmokePuff {
   maxLife: number;
 }
 
+type PreviewPlugKind = 'none' | 'male' | 'female';
+
 interface BusPost3D {
   group: THREE.Group;
   mat: THREE.MeshStandardMaterial;
   compUid: string;
   wireUids: Set<string>;
 }
+
+interface WireVisual {
+  key: string;
+  group: THREE.Group;
+  plugHits: THREE.Mesh[];
+}
+
+type CameraAnimation = {
+  startTarget: THREE.Vector3;
+  endTarget: THREE.Vector3;
+  elapsed: number;
+  duration: number;
+  frameBounds?: THREE.Box3;
+} & (
+  | {
+      kind: 'perspective';
+      startSph: THREE.Spherical;
+      endSph: THREE.Spherical;
+      dTheta: number;
+      topViewOnFinish: boolean;
+      startTopMix: number;
+      startTopScale: number;
+    }
+  | { kind: 'top-fit'; startZoom: number; endZoom: number; startDistance: number; endDistance: number }
+);
+
+const HOME_DIRECTION = new THREE.Vector3(0, 9.2, 8.2).normalize();
+const HOME_FRAME = new THREE.Box3(new THREE.Vector3(-12, 0, -8), new THREE.Vector3(12, 0, 8));
 
 export class SimulatorScene3D {
   readonly scene: THREE.Scene;
@@ -106,19 +137,13 @@ export class SimulatorScene3D {
   private fxRoot = new THREE.Group();
 
   private compNodes = new Map<string, Comp3DNode>();
+  private compGeometryKeys = new WeakMap<Comp3DNode, string>();
   private compDataMap = new Map<string, SimComponentInstance>();
   private coupledRpm = new Map<string, number>();
   private wireNodes = new Map<string, Wire3DNode>();
+  private wireVisuals = new Map<string, WireVisual>();
   private busPosts: BusPost3D[] = [];
-  private resolvedWires: {
-    uid: string;
-    pA: THREE.Vector3;
-    pB: THREE.Vector3;
-    underEntryHigh?: boolean;
-    directSolder?: boolean;
-    plan: WireRoutePlan;
-  }[] = [];
-  private wireObstacles: WireObstacleBox[] = [];
+  private previewWireRouter = createPreviewWireRouter([]);
   private raycaster = new THREE.Raycaster();
   private allowPlugGrab = false;
   private replugHiddenWireUid: string | null = null;
@@ -134,18 +159,11 @@ export class SimulatorScene3D {
   private scratchColorB = new THREE.Color();
   private scratchHsl: THREE.HSL = { h: 0, s: 0, l: 0 };
   private studioEnv!: StudioEnvironment;
-  private camAnim: {
-    startSph: THREE.Spherical;
-    endSph: THREE.Spherical;
-    dTheta: number;
-    startTarget: THREE.Vector3;
-    endTarget: THREE.Vector3;
-    elapsed: number;
-    duration: number;
-    topViewOnFinish: boolean;
-  } | null = null;
+  private camAnim: CameraAnimation | null = null;
   private orbitProjection: { zoom: number; elapsed: number } | null = null;
   private cameraAnimationInterrupted = false;
+  private topProjectionMix = 0;
+  private topProjectionZoom = 1;
   private topProjectionScratch = new THREE.Matrix4();
   private scratchSpherical = new THREE.Spherical();
   private scratchOffset = new THREE.Vector3();
@@ -202,8 +220,6 @@ export class SimulatorScene3D {
   private probePulsePhase = 0;
 
   // Live rubber-band preview wire & moving Dupont plugs (male for breadboard holes, female for desk pins!)
-  private previewWireMesh: THREE.Mesh | null = null;
-  private previewWireXrayMesh: THREE.Mesh | null = null;
   private previewWireMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.88 });
   private previewWireXrayMat = new THREE.MeshBasicMaterial({
     color: 0x7dd3fc,
@@ -213,6 +229,21 @@ export class SimulatorScene3D {
     depthFunc: THREE.GreaterDepth,
     depthWrite: false
   });
+  private previewWireGeometry = new WireTubeGeometry(true);
+  private previewWireMesh = new THREE.Mesh(this.previewWireGeometry, this.previewWireMat);
+  private previewWireXrayMesh = new THREE.Mesh(this.previewWireGeometry, this.previewWireXrayMat);
+  private previewWireRequest = {
+    dirty: false,
+    active: false,
+    start: new THREE.Vector3(),
+    end: new THREE.Vector3(),
+    color: 0x38bdf8,
+    movingPlugKind: 'none' as PreviewPlugKind,
+    startPlugKind: 'none' as PreviewPlugKind,
+    ignoreWireUid: null as string | null,
+    isBlocked: false,
+    fixedIsPin: false
+  };
   private previewPlugGroup = new THREE.Group();
   private previewPlugHousingMat = new THREE.MeshStandardMaterial({ color: 0x232e3f, roughness: 0.44, metalness: 0.15 });
   private previewPlugBootMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.38 });
@@ -281,10 +312,11 @@ export class SimulatorScene3D {
     this.perspectiveControls.minDistance = 2.0;
     this.perspectiveControls.maxDistance = 100;
     this.perspectiveControls.maxPolarAngle = Math.PI * 0.96;
-    this.perspectiveControls.addEventListener('start', () => {
+    const interruptCameraAnimation = () => {
       // The canvas pointer-down handler must pick against the frame still on screen.
       this.cameraAnimationInterrupted = this.camAnim !== null || this.orbitProjection !== null;
-    });
+    };
+    this.perspectiveControls.addEventListener('start', interruptCameraAnimation);
     this.perspectiveControls.update();
 
     // OrbitControls uses camera.up to define its orbit axis. Looking down Y with -Z at
@@ -298,6 +330,7 @@ export class SimulatorScene3D {
     this.topControls.minAzimuthAngle = this.topControls.maxAzimuthAngle = 0;
     this.topControls.mouseButtons.LEFT = null;
     this.topControls.touches.ONE = THREE.TOUCH.PAN;
+    this.topControls.addEventListener('start', interruptCameraAnimation);
     this.resize(container.clientWidth, container.clientHeight);
 
     this.assets = createSharedSceneAssets();
@@ -307,6 +340,11 @@ export class SimulatorScene3D {
     this.setupPlacementAidHelpers();
 
     this.scene.add(this.compRoot, this.wireRoot, this.fxRoot, this.busHighlightGroup, this.traceBusGroup);
+    this.previewWireMesh.visible = this.previewWireXrayMesh.visible = false;
+    this.previewWireMesh.frustumCulled = this.previewWireXrayMesh.frustumCulled = false;
+    this.previewWireXrayMesh.renderOrder = 32;
+    this.fxRoot.add(this.previewWireMesh, this.previewWireXrayMesh);
+    this.raycaster.params.Line = { threshold: 0.048 };
 
     // Placement ghost pin highlight frames (real 3D component model is lazily cached per modelId)
     for (let i = 0; i < 16; i++) {
@@ -737,10 +775,27 @@ export class SimulatorScene3D {
     this.topCamera.left = -aspect;
     this.topCamera.right = aspect;
     this.topControls.minZoom = 1 / (1.08 * Math.max(WORKBENCH_HALF_D, WORKBENCH_HALF_W / aspect));
+    const animation = this.cameraAnimationInterrupted ? null : this.camAnim;
+    if (animation?.kind === 'top-fit') {
+      this.topControls.minZoom = Math.min(this.topControls.minZoom, this.topCamera.zoom);
+    }
     this.topControls.maxZoom = 1 / (this.perspectiveControls.minDistance * this.perspectiveHalfSpanPerUnit());
     this.topCamera.zoom = THREE.MathUtils.clamp(this.topCamera.zoom, this.topControls.minZoom, this.topControls.maxZoom);
     this.topCamera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+
+    if (this.isBlendingTopProjection()) {
+      this.blendTopProjection(this.controls.getDistance(), this.topProjectionMix, this.topProjectionZoom);
+    }
+    if (animation?.frameBounds) {
+      const duration = Math.max(0.16, animation.duration - animation.elapsed);
+      if (animation.kind === 'top-fit') {
+        this.frameTopView(animation.frameBounds, animation.endTarget, duration);
+      } else {
+        const direction = new THREE.Vector3().setFromSpherical(animation.endSph).normalize();
+        this.framePerspective(animation.frameBounds, animation.endTarget, direction, duration);
+      }
+    }
   }
 
   private perspectiveHalfSpanPerUnit(): number {
@@ -758,17 +813,15 @@ export class SimulatorScene3D {
 
   private usePerspectiveView() {
     if (!this.topView) return;
-    const dist = THREE.MathUtils.clamp(
-      1 / (this.topCamera.zoom * this.perspectiveHalfSpanPerUnit()),
-      this.perspectiveControls.minDistance,
-      this.perspectiveControls.maxDistance
-    );
+    const dist = 1 / (this.topCamera.zoom * this.perspectiveHalfSpanPerUnit());
+    this.allowPerspectiveDistance(dist);
     const target = this.perspectiveControls.target.copy(this.topControls.target);
     this.perspectiveCamera.position.copy(target).add(this.scratchOffset.set(0, dist, 0));
     this.setTopView(false);
   }
 
   private enterTopView(target: THREE.Vector3, dist: number) {
+    this.allowPerspectiveDistance(dist);
     this.topControls.target.copy(target);
     this.topCamera.position.copy(target).y += dist;
     this.topCamera.zoom = this.topZoomForDistance(dist);
@@ -784,7 +837,7 @@ export class SimulatorScene3D {
     );
   }
 
-  private blendTopProjection(dist: number, progress: number, zoom = this.topZoomForDistance(dist)) {
+  private blendTopProjection(dist: number, mix: number, zoom: number) {
     const camera = this.perspectiveCamera;
     const top = this.topCamera;
     const orthographic = this.topProjectionScratch.makeOrthographic(
@@ -794,18 +847,24 @@ export class SimulatorScene3D {
     // Match the two projections' homogeneous scale at the orbit target before blending.
     camera.updateProjectionMatrix();
     const perspective = camera.projectionMatrix.multiplyScalar(1 / dist);
-    const mix = THREE.MathUtils.smoothstep(progress, 0, 1);
     for (let i = 0; i < perspective.elements.length; i++) {
       perspective.elements[i] = THREE.MathUtils.lerp(perspective.elements[i], orthographic.elements[i], mix);
     }
     camera.projectionMatrixInverse.copy(perspective).invert();
+    this.topProjectionMix = mix;
+    this.topProjectionZoom = zoom;
   }
 
   private stopCameraAnimation() {
-    if (this.camAnim?.topViewOnFinish || this.orbitProjection) this.perspectiveCamera.updateProjectionMatrix();
+    if (this.isBlendingTopProjection()) this.perspectiveCamera.updateProjectionMatrix();
+    this.topProjectionMix = 0;
     this.camAnim = null;
     this.orbitProjection = null;
     this.cameraAnimationInterrupted = false;
+  }
+
+  private isBlendingTopProjection(): boolean {
+    return this.topProjectionMix > 0;
   }
 
   private clearOrbitInertia() {
@@ -822,50 +881,100 @@ export class SimulatorScene3D {
     controls.enableDamping = damping;
   }
 
-  /**
-   * Smoothly reset to the default 3D isometric view, automatically framing the bounding box
-   * of all visible components & wires (falls back to workbench origin when empty).
-   */
-  resetCameraToFit() {
+  resetCameraHome() {
+    const target = new THREE.Vector3(0, WORKBENCH_GRID_OFFSET_Y, 0);
+    this.framePerspective(HOME_FRAME, target, HOME_DIRECTION);
+  }
+
+  fitCameraToCircuit(view: 'current' | 'home' = 'current') {
     const box = new THREE.Box3();
+    this.compRoot.updateMatrixWorld(true);
+    this.wireRoot.updateMatrixWorld(true);
     this.compNodes.forEach((node) => {
       for (const m of node.bodyMeshes) {
         if (m.visible) box.expandByObject(m);
       }
+      for (const pin of node.pinAnchors.values()) {
+        if (pin.mesh.visible) box.expandByObject(pin.mesh);
+      }
     });
     this.wireNodes.forEach((wn) => {
       if (wn.normalMesh.visible) box.expandByObject(wn.normalMesh);
+      if (wn.fromPlug.group.visible) box.expandByObject(wn.fromPlug.group);
+      if (wn.toPlug.group.visible) box.expandByObject(wn.toPlug.group);
     });
-
-    const isoDir = new THREE.Vector3(0, 9.2, 8.2).normalize();
-    // Always aim at the workbench center; zoom out just enough to keep every part in frame
-    const endTarget = new THREE.Vector3(0, WORKBENCH_GRID_OFFSET_Y, 0);
-    let dist = 12.3;
-
-    if (!box.isEmpty()) {
-      const reach = Math.max(
-        Math.hypot(Math.max(Math.abs(box.min.x), Math.abs(box.max.x)), Math.max(Math.abs(box.min.z), Math.abs(box.max.z))),
-        box.max.y
-      );
-      const halfFovRad = THREE.MathUtils.degToRad(this.perspectiveCamera.fov * 0.5);
-      const aspect = this.perspectiveCamera.aspect;
-      const hFovHalf = Math.atan(Math.tan(halfFovRad) * aspect);
-      const limitingSin = Math.sin(Math.min(halfFovRad, hFovHalf));
-      const fitDist = (reach / limitingSin) * 1.18;
-      dist = THREE.MathUtils.clamp(fitDist, 7.2, this.perspectiveControls.maxDistance);
+    for (const post of this.busPosts) {
+      if (post.group.visible) box.expandByObject(post.group);
     }
 
-    const endSph = new THREE.Spherical().setFromVector3(isoDir.multiplyScalar(dist));
-    endSph.phi = THREE.MathUtils.clamp(endSph.phi, 0.04, Math.PI * 0.96);
-    this.startSphericalCamAnim(endSph, endTarget, 0.3);
+    if (box.isEmpty()) {
+      this.resetCameraHome();
+      return;
+    }
+
+    const target = box.getCenter(new THREE.Vector3());
+    if (view === 'current' && this.topView) {
+      this.frameTopView(box, target);
+      return;
+    }
+
+    const direction = view === 'home' ? HOME_DIRECTION : this.camera.getWorldDirection(new THREE.Vector3()).negate();
+    this.framePerspective(box, target, direction);
+  }
+
+  private frameTopView(bounds: THREE.Box3, target: THREE.Vector3, duration = 0.3) {
+    const top = this.topCamera;
+    const width = bounds.max.x - bounds.min.x;
+    const depth = bounds.max.z - bounds.min.z;
+    const zoom = CAMERA_FRAME_FILL / Math.max(width / (top.right - top.left), depth / (top.top - top.bottom));
+    this.topControls.minZoom = Math.min(this.topControls.minZoom, zoom);
+    const startDistance = this.topControls.getDistance();
+    const endDistance = Math.max(startDistance, bounds.max.y - target.y + 1);
+    this.extendCameraFarPlane(top, endDistance + target.y - bounds.min.y + 1);
+    this.stopCameraAnimation();
+    this.camAnim = {
+      kind: 'top-fit',
+      startTarget: this.topControls.target.clone(),
+      endTarget: target,
+      startZoom: top.zoom,
+      endZoom: Math.min(this.topControls.maxZoom, zoom),
+      startDistance,
+      endDistance,
+      elapsed: 0,
+      duration,
+      frameBounds: bounds
+    };
+  }
+
+  private extendCameraFarPlane(camera: THREE.PerspectiveCamera | THREE.OrthographicCamera, far: number) {
+    if (far <= camera.far) return;
+    camera.far = far;
+    if (camera !== this.perspectiveCamera || !this.isBlendingTopProjection()) camera.updateProjectionMatrix();
+  }
+
+  private allowPerspectiveDistance(distance: number, depth = 0) {
+    this.perspectiveControls.maxDistance = Math.max(this.perspectiveControls.maxDistance, distance);
+    const far = distance + depth + 20;
+    this.extendCameraFarPlane(this.perspectiveCamera, far);
+    // The top view also uses the orbit radius as its height, including while the projections blend.
+    this.extendCameraFarPlane(this.topCamera, far);
+  }
+
+  private framePerspective(bounds: THREE.Box3, target: THREE.Vector3, direction: THREE.Vector3, duration = 0.3) {
+    const camera = this.perspectiveCamera;
+    const distance = Math.max(this.perspectiveControls.minDistance, perspectiveFrameDistance(bounds, target, direction, camera));
+    this.allowPerspectiveDistance(distance, bounds.getSize(new THREE.Vector3()).length());
+    const endSph = new THREE.Spherical().setFromVector3(direction.clone().multiplyScalar(distance));
+    this.startSphericalCamAnim(endSph, target, duration, false, bounds);
   }
 
   /** Smoothly animate camera along a spherical orbit arc to a unit viewing direction (never dives through target!) */
   animateCameraToDirection(dir: THREE.Vector3) {
-    this.usePerspectiveView();
     const endTarget = this.controls.target.clone();
-    const curDist = this.camera.position.distanceTo(this.controls.target);
-    const dist = THREE.MathUtils.clamp(curDist, 5.5, this.controls.maxDistance);
+    const curDist = this.topView
+      ? 1 / (this.topCamera.zoom * this.perspectiveHalfSpanPerUnit())
+      : this.controls.getDistance();
+    const dist = Math.max(curDist, 5.5);
     const endSph = new THREE.Spherical().setFromVector3(dir.clone().normalize().multiplyScalar(dist));
     const toTop = dir.y === 1;
     if (toTop) endTarget.set(0, this.activeWorkY + WORKBENCH_GRID_OFFSET_Y, 0);
@@ -877,8 +986,11 @@ export class SimulatorScene3D {
     endSph: THREE.Spherical,
     endTarget: THREE.Vector3,
     duration: number,
-    topViewOnFinish = false
+    topViewOnFinish = false,
+    frameBounds?: THREE.Box3
   ) {
+    const startTopMix = this.topView ? 1 : this.topProjectionMix;
+    const startTopZoom = this.topView ? this.topCamera.zoom : this.topProjectionZoom;
     this.stopCameraAnimation();
     this.usePerspectiveView();
     this.clearOrbitInertia();
@@ -889,6 +1001,7 @@ export class SimulatorScene3D {
     while (dTheta > Math.PI) dTheta -= Math.PI * 2;
     while (dTheta < -Math.PI) dTheta += Math.PI * 2;
     this.camAnim = {
+      kind: 'perspective',
       startSph,
       endSph,
       dTheta,
@@ -896,8 +1009,12 @@ export class SimulatorScene3D {
       endTarget,
       elapsed: 0,
       duration,
-      topViewOnFinish
+      topViewOnFinish,
+      startTopMix,
+      startTopScale: startTopMix > 0 ? startTopZoom * startSph.radius * this.perspectiveHalfSpanPerUnit() : 1,
+      frameBounds
     };
+    if (startTopMix > 0) this.blendTopProjection(startSph.radius, startTopMix, startTopZoom);
   }
 
   /** Orbit around the current target for direct camera gestures. */
@@ -1017,6 +1134,21 @@ export class SimulatorScene3D {
     return new THREE.Vector3(ctr.x, topY, ctr.z);
   }
 
+  private setComponentPose(node: Comp3DNode, comp: SimComponentInstance, baseY: number) {
+    const rotation = -comp.rotQuarter * Math.PI / 2;
+    if (node.group.position.x === comp.x && node.group.position.z === comp.z &&
+        node.baseY === baseY && node.group.rotation.y === rotation) return;
+    const lift = node.group.position.y - node.baseY;
+    node.baseY = baseY;
+    node.group.position.set(comp.x, baseY + lift, comp.z);
+    node.group.rotation.y = rotation;
+    node.group.updateMatrixWorld(true);
+    for (const pin of node.pinAnchors.values()) {
+      pin.worldPos.copy(pin.localPos).applyMatrix4(node.group.matrixWorld);
+      pin.worldPos.y -= lift;
+    }
+  }
+
   /**
    * Move existing meshes during a draft. Full geometry and obstacle routing are
    * rebuilt once when the placement is committed or canceled.
@@ -1046,19 +1178,7 @@ export class SimulatorScene3D {
     for (const comp of components) {
       const node = this.compNodes.get(comp.uid);
       if (!node) continue;
-      const baseY = resolveComponentBaseY(comp, boards);
-      const rotation = -comp.rotQuarter * Math.PI / 2;
-      if (node.group.position.x === comp.x && node.group.position.z === comp.z &&
-          node.baseY === baseY && node.group.rotation.y === rotation) continue;
-      const lift = node.group.position.y - node.baseY;
-      node.baseY = baseY;
-      node.group.position.set(comp.x, baseY + lift, comp.z);
-      node.group.rotation.y = rotation;
-      node.group.updateMatrixWorld(true);
-      for (const pin of node.pinAnchors.values()) {
-        pin.worldPos.copy(pin.localPos).applyMatrix4(node.group.matrixWorld);
-        pin.worldPos.y -= lift;
-      }
+      this.setComponentPose(node, comp, resolveComponentBaseY(comp, boards));
     }
 
     const preview = this.placementWirePreview;
@@ -1141,21 +1261,15 @@ export class SimulatorScene3D {
         liftOffset: Math.max(0, n.group.position.y - n.baseY)
       });
     });
-    const prevWireState = new Map<string, { phase: number; wireOp: number; fromOp: number; toOp: number }>();
-    this.wireNodes.forEach((wn, uid) =>
-      prevWireState.set(uid, {
-        phase: wn.phase,
-        wireOp: wn.normalMat.opacity,
-        fromOp: wn.fromPlug.housingMat.opacity,
-        toOp: wn.toPlug.housingMat.opacity
-      })
-    );
-
-    disposeGroupChildren(this.compRoot, this.assets.sharedSet);
+    const prevCompNodes = this.compNodes;
+    const prevWireNodes = this.wireNodes;
+    const prevWireVisuals = this.wireVisuals;
+    for (const { group } of prevWireVisuals.values()) group.removeFromParent();
     disposeGroupChildren(this.wireRoot, this.assets.sharedSet);
-    this.compNodes.clear();
+    this.compNodes = new Map();
     this.compDataMap.clear();
-    this.wireNodes.clear();
+    this.wireNodes = new Map();
+    this.wireVisuals = new Map();
     this.busPosts = [];
     this.pinHitMeshes = [];
     this.compHitMeshes = [];
@@ -1165,20 +1279,27 @@ export class SimulatorScene3D {
     this.wirePlugHitMeshes = [];
 
     const boards = components.filter((c) => getCatalogItem(c.modelId).kind === 'breadboard');
-    const hitCollectors = {
-      boardHitMeshes: this.boardHitMeshes,
-      compHitMeshes: this.compHitMeshes,
-      pinHitMeshes: this.pinHitMeshes
-    };
-
     for (const comp of components) {
       this.compDataMap.set(comp.uid, comp);
       const spec = getCatalogItem(comp.modelId);
       const baseY = resolveComponentBaseY(comp, boards);
       const isPluggedOnBoard = hasPinPluggedOnBoard(comp, boards);
       const deckPosts = spec.kind === 'deck' ? resolveDeckPostPositions(comp, components) : undefined;
-      const node = buildComponentNode(comp, spec, baseY, isPluggedOnBoard, this.assets, hitCollectors, deckPosts);
-      const prev = prevCompState.get(comp.uid);
+      const geometryKey = JSON.stringify([
+        comp.modelId, isPluggedOnBoard, comp.customValue, comp.customSize, deckPosts,
+        spec.kind === 'gear' ? getGearHubLocalY(getGearTeeth(comp), baseY) : null
+      ]);
+      const oldNode = prevCompNodes.get(comp.uid);
+      const reused = oldNode !== undefined && this.compGeometryKeys.get(oldNode) === geometryKey;
+      const node = reused ? oldNode : buildComponentNode(comp, spec, baseY, isPluggedOnBoard, this.assets, deckPosts);
+      if (reused) {
+        this.setComponentPose(node, comp, baseY);
+        prevCompNodes.delete(comp.uid);
+      } else {
+        this.compGeometryKeys.set(node, geometryKey);
+        this.compRoot.add(node.group);
+      }
+      const prev = !reused && oldNode?.modelId === comp.modelId ? prevCompState.get(comp.uid) : undefined;
       if (prev) {
         if (prev.liftOffset && prev.liftOffset > 1e-4) {
           node.group.position.y = baseY + prev.liftOffset;
@@ -1209,12 +1330,18 @@ export class SimulatorScene3D {
         }
       }
       this.compNodes.set(comp.uid, node);
-      this.compRoot.add(node.group);
+      this.boardHitMeshes.push(...node.hitMeshes.boardHitMeshes);
+      this.compHitMeshes.push(...node.hitMeshes.compHitMeshes);
+      this.pinHitMeshes.push(...node.hitMeshes.pinHitMeshes);
+    }
+    for (const { group } of prevCompNodes.values()) {
+      group.removeFromParent();
+      disposeGroupChildren(group, this.assets.sharedSet);
     }
 
     // Collect accurate 3D world-space AABBs of physical component main bodies (excluding carrier plates & thin leads)
     // PLUS thin vertical pin posts so wires never clip bodies OR slice through unrelated adjacent pins!
-    this.wireObstacles = [];
+    const wireObstacles: WireObstacleBox[] = [];
     const compBox = new THREE.Box3();
     const meshBox = new THREE.Box3();
     for (const comp of components) {
@@ -1228,7 +1355,7 @@ export class SimulatorScene3D {
         for (let i = 0; i < node.obstacleMeshes.length; i++) {
           meshBox.setFromObject(node.obstacleMeshes[i]);
           if (!meshBox.isEmpty()) {
-            this.wireObstacles.push({
+            wireObstacles.push({
               uid: `${comp.uid}__post_${i}`,
               minX: meshBox.min.x,
               maxX: meshBox.max.x,
@@ -1248,7 +1375,7 @@ export class SimulatorScene3D {
           if (!meshBox.isEmpty()) compBox.union(meshBox);
         }
         if (!compBox.isEmpty()) {
-          this.wireObstacles.push({
+          wireObstacles.push({
             uid: comp.uid,
             minX: compBox.min.x,
             maxX: compBox.max.x,
@@ -1276,7 +1403,7 @@ export class SimulatorScene3D {
           const z1 = a.z + dz * trim;
           const x2 = b.x - dx * trim;
           const z2 = b.z - dz * trim;
-          this.wireObstacles.push({
+          wireObstacles.push({
             uid: `${comp.uid}:axialLead`,
             minX: Math.min(x1, x2) - 0.028,
             maxX: Math.max(x1, x2) + 0.028,
@@ -1292,7 +1419,7 @@ export class SimulatorScene3D {
         const pinMinY = isFlatAxialRes
           ? pa.worldPos.y - 0.028
           : Math.min(node.baseY, pa.worldPos.y - 0.14);
-        this.wireObstacles.push({
+        wireObstacles.push({
           uid: `${comp.uid}:pin:${pinId}`,
           minX: pa.worldPos.x - 0.028,
           maxX: pa.worldPos.x + 0.028,
@@ -1370,18 +1497,13 @@ export class SimulatorScene3D {
         directSolder
       });
     }
-    const layerPlanMap = assignWireLayersWithPlans(wireItems, this.wireObstacles);
-    this.resolvedWires = wireItems.map((it) => {
-      const assigned = layerPlanMap.get(it)!;
-      return {
-        uid: it.w.uid,
-        pA: it.pA,
-        pB: it.pB,
-        underEntryHigh: it.underEntryHigh,
-        directSolder: it.directSolder,
-        plan: assigned.plan
-      };
-    });
+    const layerPlanMap = assignWireLayersWithPlans(wireItems, wireObstacles);
+    this.previewWireRouter = createPreviewWireRouter(wireItems.map((it) => ({
+      uid: it.w.uid,
+      pA: it.pA,
+      pB: it.pB,
+      plan: layerPlanMap.get(it)!.plan
+    })), wireObstacles);
 
     // Precompute exact 3D route corners for every wire, then detect shared vertical take-off columns
     // on ANY non-breadboard component pin (battery +/-, resistor, switch, LED, cap, motor, etc.).
@@ -1437,12 +1559,10 @@ export class SimulatorScene3D {
 
     const plannedItems = wireItems.map((it) => {
       const assigned = layerPlanMap.get(it)!;
-      const layer = assigned.layer;
       const plan = assigned.plan;
       return {
         it,
-        layer,
-        corners: plan.corners,
+        plan,
         fromRiser: detectPinRiser(it.w.from, plan.corners, true),
         toRiser: detectPinRiser(it.w.to, plan.corners, false)
       };
@@ -1534,8 +1654,8 @@ export class SimulatorScene3D {
       let inheritedOp: number | undefined;
       grp.wireUids.forEach((wUid) => {
         if (inheritedOp === undefined) {
-          const pw = prevWireState.get(wUid);
-          if (pw) inheritedOp = pw.wireOp;
+        const pw = prevWireNodes.get(wUid);
+        if (pw) inheritedOp = pw.normalMat.opacity;
         }
       });
       if (inheritedOp !== undefined && inheritedOp < 0.99) {
@@ -1547,8 +1667,8 @@ export class SimulatorScene3D {
     });
 
     for (const p of plannedItems) {
-      const { it, layer, fromRiser, toRiser } = p;
-      let corners = p.corners;
+      const { it, fromRiser, toRiser } = p;
+      let corners = p.plan.corners;
       let fromPlugPos = it.pA;
       let toPlugPos = it.pB;
       let fromStack = it.fromStack;
@@ -1571,7 +1691,24 @@ export class SimulatorScene3D {
         }
       }
 
-      const wireCurve = buildFilletedPath(corners, 0.09);
+      const key = JSON.stringify([it.w, corners, fromPlugPos, toPlugPos, fromStack, toStack, p.plan.filletRadius]);
+      const previous = prevWireNodes.get(it.w.uid);
+      const previousVisual = prevWireVisuals.get(it.w.uid);
+      if (previous && previousVisual?.key === key) {
+        previous.spec = it.w;
+        previous.clearanceConflict = Boolean(p.plan.clearanceConflict);
+        this.wireRoot.add(previousVisual.group);
+        this.wireNodes.set(it.w.uid, previous);
+        this.wireVisuals.set(it.w.uid, previousVisual);
+        this.wireHitMeshes.push(previous.hitLine);
+        this.wirePlugHitMeshes.push(...previousVisual.plugHits);
+        prevWireVisuals.delete(it.w.uid);
+        continue;
+      }
+
+      const group = new THREE.Group();
+      const plugHits: THREE.Mesh[] = [];
+      const wireCurve = buildWirePlanCurve(p.plan, corners);
       const curveLen = wireCurve.getLength();
       const sampleT = curveLen > 1e-4 ? Math.min(0.45, 0.065 / curveLen) : 0;
       const fromDir =
@@ -1589,8 +1726,8 @@ export class SimulatorScene3D {
         fromPlugPos,
         it.w.color,
         this.assets,
-        this.wireRoot,
-        this.wirePlugHitMeshes,
+        group,
+        plugHits,
         fromStack,
         fromDir
       );
@@ -1601,34 +1738,21 @@ export class SimulatorScene3D {
         toPlugPos,
         it.w.color,
         this.assets,
-        this.wireRoot,
-        this.wirePlugHitMeshes,
+        group,
+        plugHits,
         toStack,
         toDir
       );
-      const node = buildWireNode(
-        it.w,
-        fromPlugPos,
-        toPlugPos,
-        layer,
-        fromPlug,
-        toPlug,
-        this.assets,
-        this.wireHitMeshes,
-        it.underEntryHigh,
-        it.directSolder,
-        this.wireObstacles,
-        wireCurve
-      );
-      const prevW = prevWireState.get(it.w.uid);
-      if (prevW) {
-        node.phase = prevW.phase;
-        node.normalMat.opacity = prevW.wireOp;
-        node.normalMat.transparent = prevW.wireOp < 0.99;
-        node.normalMat.depthWrite = prevW.wireOp >= 0.55;
+      const node = buildWireNode(it.w, wireCurve, fromPlug, toPlug, this.assets, Boolean(p.plan.clearanceConflict));
+      if (previous) {
+        node.phase = previous.phase;
+        const wireOpacity = previous.normalMat.opacity;
+        node.normalMat.opacity = wireOpacity;
+        node.normalMat.transparent = wireOpacity < 0.99;
+        node.normalMat.depthWrite = wireOpacity >= 0.55;
         for (const [plug, op] of [
-          [fromPlug, prevW.fromOp],
-          [toPlug, prevW.toOp]
+          [fromPlug, previous.fromPlug.housingMat.opacity],
+          [toPlug, previous.toPlug.housingMat.opacity]
         ] as const) {
           for (const m of [plug.housingMat, plug.bootMat]) {
             m.opacity = op;
@@ -1638,9 +1762,16 @@ export class SimulatorScene3D {
         }
       }
       this.wireNodes.set(it.w.uid, node);
-      this.wireRoot.add(node.normalMesh, node.xrayMesh, node.hitMesh);
-      node.particles.forEach((p) => this.wireRoot.add(p));
+      this.wireVisuals.set(it.w.uid, { key, group, plugHits });
+      group.add(node.normalMesh, node.xrayMesh, node.hitLine, ...node.particles);
+      this.wireRoot.add(group);
+      this.wireHitMeshes.push(node.hitLine);
+      this.wirePlugHitMeshes.push(...plugHits);
     }
+    for (const { group } of prevWireVisuals.values()) {
+      disposeGroupChildren(group, this.assets.sharedSet);
+    }
+    if (this.previewWireRequest.active) this.previewWireRequest.dirty = true;
   }
 
   resolveEndpointWorldPos(ep: WireEndpoint, components: SimComponentInstance[]): THREE.Vector3 | null {
@@ -1653,6 +1784,10 @@ export class SimulatorScene3D {
     if (!board) return null;
     const pos = getHoleWorldPos(board, ep.holeId);
     return pos ? new THREE.Vector3(pos.x, pos.y + 0.31, pos.z) : null;
+  }
+
+  hasWireClearanceConflict(uid: string): boolean {
+    return this.wireNodes.get(uid)?.clearanceConflict === true;
   }
 
   private getEndpointAnchor(ep: WireEndpoint, components: ReadonlyMap<string, SimComponentInstance>): THREE.Vector3 | null {
@@ -1932,28 +2067,39 @@ export class SimulatorScene3D {
     startPos: THREE.Vector3 | null,
     endPos: THREE.Vector3 | null,
     color = 0x38bdf8,
-    movingPlugKind: 'none' | 'male' | 'female' = 'none',
-    startPlugKind: 'none' | 'male' | 'female' = 'none',
+    movingPlugKind: PreviewPlugKind = 'none',
+    startPlugKind: PreviewPlugKind = 'none',
     ignoreWireUid: string | null = null,
     isBlocked = false,
     fixedIsPin = false
   ) {
-    if (this.previewWireXrayMesh) {
-      this.fxRoot.remove(this.previewWireXrayMesh);
-      this.previewWireXrayMesh = null;
-    }
-    if (this.previewWireMesh) {
-      this.fxRoot.remove(this.previewWireMesh);
-      this.previewWireMesh.geometry.dispose();
-      this.previewWireMesh = null;
-    }
+    const request = this.previewWireRequest;
     if (!startPos || !endPos) {
+      request.dirty = request.active || request.dirty;
+      request.active = false;
+      return;
+    }
+    if (request.active && request.start.equals(startPos) && request.end.equals(endPos) && request.color === color &&
+        request.movingPlugKind === movingPlugKind && request.startPlugKind === startPlugKind &&
+        request.ignoreWireUid === ignoreWireUid && request.isBlocked === isBlocked && request.fixedIsPin === fixedIsPin) return;
+    Object.assign(request, { dirty: true, active: true, color, movingPlugKind, startPlugKind, ignoreWireUid, isBlocked, fixedIsPin });
+    request.start.copy(startPos);
+    request.end.copy(endPos);
+  }
+
+  private updatePreviewWire() {
+    const request = this.previewWireRequest;
+    if (!request.dirty) return;
+    request.dirty = false;
+    this.previewWireMesh.visible = this.previewWireXrayMesh.visible = false;
+    if (!request.active) {
       this.previewPlugGroup.visible = false;
       this.previewFemalePlugGroup.visible = false;
       this.previewStartPlugGroup.visible = false;
       this.previewStartFemaleGroup.visible = false;
       return;
     }
+    const { start: startPos, end: endPos, color, movingPlugKind, startPlugKind, ignoreWireUid, isBlocked, fixedIsPin } = request;
 
     const startIsPin = startPlugKind === 'female' || fixedIsPin;
     const endIsPin = movingPlugKind === 'female';
@@ -2039,17 +2185,13 @@ export class SimulatorScene3D {
     if (startAttach.distanceTo(endAttach) < 0.05) return;
 
     const previewItem = { pA: startAttach, pB: endAttach, underEntryHigh: isCrossUnder, directSolder };
-    const committed = this.resolvedWires.filter((rw) => rw.uid !== ignoreWireUid);
-    const { plan } = assignPreviewWireLayer(previewItem, committed, this.wireObstacles);
-    const curve = buildFilletedPath(plan.corners, 0.09);
+    const { plan } = this.previewWireRouter(previewItem, ignoreWireUid);
+    const curve = buildWirePlanCurve(plan);
 
-    const previewGeo = new THREE.TubeGeometry(curve, 32, 0.028, 10, false);
+    this.previewWireGeometry.updatePath(sampleWirePath(curve), 0.028);
     this.previewWireMat.color.setHex(color);
-    this.previewWireMesh = new THREE.Mesh(previewGeo, this.previewWireMat);
     liftXrayColor(color, this.previewWireXrayMat.color, 0.64, this.scratchHsl);
-    this.previewWireXrayMesh = new THREE.Mesh(previewGeo, this.previewWireXrayMat);
-    this.previewWireXrayMesh.renderOrder = 32;
-    this.fxRoot.add(this.previewWireMesh, this.previewWireXrayMesh);
+    this.previewWireMesh.visible = this.previewWireXrayMesh.visible = true;
   }
 
   /**
@@ -2082,7 +2224,7 @@ export class SimulatorScene3D {
 
   private setWorkbenchRay(ndc: THREE.Vector2) {
     const camera = this.camera;
-    if (!this.camAnim?.topViewOnFinish && !this.orbitProjection) {
+    if (!this.isBlendingTopProjection()) {
       this.raycaster.setFromCamera(ndc, camera);
       return;
     }
@@ -2109,11 +2251,7 @@ export class SimulatorScene3D {
         switchClosed: spec.kind === 'switch' ? true : spec.kind === 'button' ? false : undefined,
         customValue: spec.kind === 'potentiometer' ? 50 : undefined
       };
-      const node = buildComponentNode(dummyComp, spec, 0, isOnBoard, this.assets, {
-        boardHitMeshes: [],
-        compHitMeshes: [],
-        pinHitMeshes: []
-      });
+      const node = buildComponentNode(dummyComp, spec, 0, isOnBoard, this.assets);
       const root = node.group;
       const bodyMats: THREE.MeshStandardMaterial[] = [];
       const seenMats = new Set<THREE.Material>();
@@ -2302,31 +2440,37 @@ export class SimulatorScene3D {
   }
 
   renderFrame(dt: number, sim: SimFrameResult, components: SimComponentInstance[], rs: SceneRenderState) {
+    this.updatePreviewWire();
     if (this.cameraAnimationInterrupted && this.controls.enabled) this.stopCameraAnimation();
-    if (this.camAnim && !this.cameraAnimationInterrupted) {
-      this.camAnim.elapsed += dt;
-      const rawT = Math.min(1, this.camAnim.elapsed / this.camAnim.duration);
+    const animation = this.camAnim;
+    if (animation && !this.cameraAnimationInterrupted) {
+      animation.elapsed += dt;
+      const rawT = Math.min(1, animation.elapsed / animation.duration);
       const ease = 1 - Math.pow(1 - rawT, 3);
-      this.controls.target.lerpVectors(this.camAnim.startTarget, this.camAnim.endTarget, ease);
-      this.scratchSpherical.radius = THREE.MathUtils.lerp(
-        this.camAnim.startSph.radius,
-        this.camAnim.endSph.radius,
-        ease
-      );
-      this.scratchSpherical.phi = THREE.MathUtils.lerp(
-        this.camAnim.startSph.phi,
-        this.camAnim.endSph.phi,
-        ease
-      );
-      this.scratchSpherical.theta = this.camAnim.startSph.theta + this.camAnim.dTheta * ease;
-      this.scratchOffset.setFromSpherical(this.scratchSpherical);
-      this.camera.position.copy(this.controls.target).add(this.scratchOffset);
-      if (rawT >= 1) {
-        const { topViewOnFinish, endTarget, endSph } = this.camAnim;
-        this.stopCameraAnimation();
-        if (topViewOnFinish) this.enterTopView(endTarget, endSph.radius);
-      } else if (this.camAnim.topViewOnFinish) {
-        this.blendTopProjection(this.scratchSpherical.radius, rawT);
+      this.controls.target.lerpVectors(animation.startTarget, animation.endTarget, ease);
+      if (animation.kind === 'top-fit') {
+        this.topCamera.zoom = THREE.MathUtils.lerp(animation.startZoom, animation.endZoom, ease);
+        this.topCamera.position.copy(this.controls.target).y +=
+          THREE.MathUtils.lerp(animation.startDistance, animation.endDistance, ease);
+        this.topCamera.updateProjectionMatrix();
+        if (rawT >= 1) this.stopCameraAnimation();
+      } else {
+        const { startSph, endSph, dTheta, topViewOnFinish, startTopMix, startTopScale, endTarget } = animation;
+        const radius = THREE.MathUtils.lerp(startSph.radius, endSph.radius, ease);
+        this.scratchSpherical.set(radius, THREE.MathUtils.lerp(startSph.phi, endSph.phi, ease), startSph.theta + dTheta * ease);
+        this.scratchOffset.setFromSpherical(this.scratchSpherical);
+        this.camera.position.copy(this.controls.target).add(this.scratchOffset);
+        if (rawT >= 1) {
+          this.stopCameraAnimation();
+          if (topViewOnFinish) this.enterTopView(endTarget, endSph.radius);
+        } else if (topViewOnFinish || startTopMix > 0) {
+          const t = THREE.MathUtils.smoothstep(rawT, 0, 1);
+          const span = this.perspectiveHalfSpanPerUnit();
+          const endTopScale = topViewOnFinish ? this.topZoomForDistance(endSph.radius) * endSph.radius * span : 1;
+          const topScale = THREE.MathUtils.lerp(startTopScale, endTopScale, t);
+          const mix = THREE.MathUtils.lerp(startTopMix, topViewOnFinish ? 1 : 0, t);
+          if (mix > 0) this.blendTopProjection(radius, mix, topScale / (radius * span));
+        }
       }
     }
     this.controls.update();
@@ -2336,7 +2480,7 @@ export class SimulatorScene3D {
       if (progress >= 1) {
         this.stopCameraAnimation();
       } else {
-        this.blendTopProjection(this.controls.getDistance(), 1 - progress, this.orbitProjection.zoom);
+        this.blendTopProjection(this.controls.getDistance(), 1 - THREE.MathUtils.smoothstep(progress, 0, 1), this.orbitProjection.zoom);
       }
     }
     this.probePulsePhase += dt;
@@ -2461,6 +2605,8 @@ export class SimulatorScene3D {
 
     solveDrivetrainRpm(components, sim, (uid) => this.compNodes.get(uid)?.baseY, this.coupledRpm);
     const coupledRpm = this.coupledRpm;
+    const camera = this.camera;
+    const viewportHeightPx = this.viewportHeight * this.renderer.getPixelRatio();
     let activeLightCount = 0;
 
     for (const comp of components) {
@@ -2472,6 +2618,7 @@ export class SimulatorScene3D {
       const targetCompY =
         rs.draggingCompUid === comp.uid && rs.draggingCompBlocked ? node.baseY + 0.18 : node.baseY;
       node.group.position.y += (targetCompY - node.group.position.y) * Math.min(1, dt * 22);
+      node.breadboardFace?.updateSocketDetail(camera, viewportHeightPx, node.group.position, comp.rotQuarter);
 
       const spec = getCatalogItem(comp.modelId);
       if (node.switchActuator) {
@@ -2654,10 +2801,6 @@ export class SimulatorScene3D {
               ? camY < node.baseY + spec.size.h - 0.16
               : false;
 
-      if (node.breadboardHolesMat) {
-        this.applyFadeOpacity(node.breadboardHolesMat, carrierUnderView ? 0.15 : 1.0, fadeLerp);
-      }
-
       // Deduplicate materials per component so shared materials (cells, springs, lugs, posts) NEVER multi-lerp 2x-5x faster than outer housings!
       const seenMats = this.frameSeenMats;
       seenMats.clear();
@@ -2739,7 +2882,7 @@ export class SimulatorScene3D {
               rawMat.emissiveIntensity = on ? 1.6 : 0;
               continue;
             } else {
-              const orig = node.originalColors.get(rawMat);
+              const orig = node.originalColors.get(m === node.breadboardFace ? node.breadboardFace.baseMaterial : rawMat);
               if (orig !== undefined) rawMat.color.setHex(orig);
             }
             if (tel.health === 'hot') {

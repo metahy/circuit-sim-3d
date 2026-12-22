@@ -619,7 +619,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     name: '2WD 亚克力小车底盘',
     shortName: '小车底盘',
     specBadge: '210×130mm(可调)',
-    description: '架空离地的透明蓝亚克力小车底盘（支持自定义长宽，轮槽与传动窗自动适配 Ø65mm 轮胎）；拖拽电池、马达或二层支架到上方即可自动落盘叠放！',
+    description: '架空离地的透明蓝亚克力小车底盘（支持自定义长宽，轮槽与传动窗自动适配元件库驱动轮）；拖拽电池、马达或二层支架到上方即可自动落盘叠放！',
     pins: [],
     size: { w: 8.4, h: 0.16, d: 5.2 },
     deckSurfaceY: 0.72
@@ -664,9 +664,9 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     modelId: 'wheel-rubber',
     kind: 'wheel',
     category: 'drivetrain',
-    name: '65mm 橡胶驱动轮胎',
+    name: '橡胶驱动轮胎',
     shortName: '橡胶轮胎',
-    specBadge: 'Ø65mm · 胎纹',
+    specBadge: 'Ø44.5mm · 胎纹',
     description: '高抓地力黑色橡胶胎 + 黄色轮毂，装配在马达输出轴或不锈钢车轴附近时，马达通电旋转会自动带动车轮同步转动！',
     pins: [],
     size: { w: 0.64, h: 1.78, d: 1.78 }

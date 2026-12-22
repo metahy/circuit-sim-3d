@@ -1680,9 +1680,8 @@ body,
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
 }
 
-.vg-home-btn {
+.vg-action-btn {
   position: absolute;
-  right: -2px;
   bottom: -2px;
   width: 24px;
   height: 24px;
@@ -1700,25 +1699,33 @@ body,
   transition: opacity 0.16s ease, transform 0.16s ease, background 0.14s ease, color 0.14s ease;
 }
 
-.view-gizmo:hover .vg-home-btn,
-.vg-home-btn:focus-visible {
+.vg-home-btn {
+  right: -2px;
+}
+
+.vg-fit-btn {
+  left: -2px;
+}
+
+.view-gizmo:hover .vg-action-btn,
+.vg-action-btn:focus-visible {
   opacity: 1;
   transform: scale(1);
 }
 
-.vg-home-btn:hover {
+.vg-action-btn:hover {
   background: #0ea5e9;
   border-color: #38bdf8;
   color: #ffffff;
 }
 
-.view-gizmo.is-light .vg-home-btn {
+.view-gizmo.is-light .vg-action-btn {
   background: rgba(255, 255, 255, 0.88);
   color: #334155;
   border-color: rgba(100, 116, 139, 0.35);
 }
 
-.view-gizmo.is-light .vg-home-btn:hover {
+.view-gizmo.is-light .vg-action-btn:hover {
   background: #0284c7;
   color: #ffffff;
 }

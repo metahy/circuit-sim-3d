@@ -26,7 +26,8 @@ const AXIS_MAP = new Map<AxisId, AxisDef>(AXES.map((a) => [a.id, a]));
 
 export interface ViewGizmoCallbacks {
   onSelectDirection: (dir: THREE.Vector3) => void;
-  onResetIso: () => void;
+  onHome: () => void;
+  onFitCircuit: () => void;
   onOrbitDelta: (dAzimuth: number, dPolar: number) => void;
 }
 
@@ -44,7 +45,6 @@ export class ViewOrientationGizmo {
   private svg: SVGSVGElement;
   private depthGroup: SVGGElement;
   private underTag: HTMLDivElement;
-  private homeBtn: HTMLButtonElement;
 
   private items: {
     def: AxisDef;
@@ -130,18 +130,25 @@ export class ViewOrientationGizmo {
 
     this.root.appendChild(this.svg);
 
-    this.homeBtn = document.createElement('button');
-    this.homeBtn.type = 'button';
-    this.homeBtn.className = 'vg-home-btn';
-    this.homeBtn.title = '回到桌面中心并复位 3D 视角（也可双击导航球）';
-    // Inline SVG house icon: geometrically centered (a text glyph like '⌂' sits off-center depending on the font)
-    this.homeBtn.innerHTML =
-      '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M2.5 7.6 8 3l5.5 4.6M4.2 6.5V13h7.6V6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-    this.homeBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      cb.onResetIso();
-    });
-    this.root.appendChild(this.homeBtn);
+    const addAction = (className: string, label: string, title: string, icon: string, activate: () => void) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = `vg-action-btn ${className}`;
+      button.title = title;
+      button.setAttribute('aria-label', label);
+      button.innerHTML = `<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="${icon}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      button.addEventListener('click', (e) => {
+        e.stopPropagation();
+        activate();
+      });
+      this.root.appendChild(button);
+      return button;
+    };
+    addAction('vg-home-btn', '回到桌面中心', '回到桌面中心并复位 3D 视角（也可双击导航球）',
+      'M2.5 7.6 8 3l5.5 4.6M4.2 6.5V13h7.6V6.5', cb.onHome);
+    const fitButton = addAction('vg-fit-btn', '适应电路', '适应电路（F）',
+      'M6 2.5H2.5V6M10 2.5h3.5V6M2.5 10v3.5H6m7.5-3.5v3.5H10', cb.onFitCircuit);
+    fitButton.setAttribute('aria-keyshortcuts', 'F');
 
     this.underTag = document.createElement('div');
     this.underTag.className = 'vg-under-tag hidden';
@@ -215,7 +222,7 @@ export class ViewOrientationGizmo {
     this.svg.addEventListener('pointercancel', (e) => finishPointer(e, false));
     this.svg.addEventListener('dblclick', (e) => {
       e.stopPropagation();
-      cb.onResetIso();
+      cb.onHome();
     });
   }
 

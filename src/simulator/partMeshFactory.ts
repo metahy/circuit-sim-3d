@@ -1,9 +1,11 @@
 import * as THREE from 'three';
 import { mergeGeometries, toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { BREADBOARD_TOP_Y, getBreadboardSpec } from './breadboard';
+import { BreadboardFace, SOCKET_OPENING_WIDTH, SOCKET_RIM_WIDTH } from './breadboardFace';
 import { PITCH } from './catalog';
 import {
   AXLE_HUB_LOCAL_Y,
+  AXLE_RADIUS,
   CHASSIS_CLEARANCE_Y,
   CHASSIS_DECK_SURFACE_Y,
   CHASSIS_PLATE_THICK,
@@ -18,7 +20,7 @@ import {
   WHEEL_HUB_Y
 } from './drivetrain';
 import { SimComponentInstance, SimPartCatalogItem, SimWireInstance, WireEndpoint } from './types';
-import { buildOrthogonalWireCurve, WireObstacleBox } from './wireRouter';
+import { sampleWirePath, WIRE_RADIUS, WireTubeGeometry } from './wireGeometry';
 
 const _xrayHsl: THREE.HSL = { h: 0, s: 0, l: 0 };
 
@@ -37,7 +39,21 @@ export function liftXrayColor(
   return out;
 }
 
-function buildSpurGearGeometry(teeth: number, thick: number): THREE.BufferGeometry {
+const AXLE_BORE_RADIUS = AXLE_RADIUS + 0.008;
+
+function buildAxialRing(radius: number, width: number, segments: number): THREE.BufferGeometry {
+  const half = width * 0.5;
+  const profile = [
+    new THREE.Vector2(AXLE_BORE_RADIUS, -half),
+    new THREE.Vector2(radius, -half),
+    new THREE.Vector2(radius, half),
+    new THREE.Vector2(AXLE_BORE_RADIUS, half),
+    new THREE.Vector2(AXLE_BORE_RADIUS, -half)
+  ];
+  return new THREE.LatheGeometry(profile, segments).rotateZ(Math.PI / 2);
+}
+
+function buildSpurGearGeometry(teeth: number, thick: number, bore = 0): THREE.BufferGeometry {
   const rPitch = getGearPitchRadius(teeth);
   const rTip = rPitch + GEAR_MODULE;
   const rRoot = Math.max(0.08, rPitch - 1.15 * GEAR_MODULE);
@@ -59,6 +75,11 @@ function buildSpurGearGeometry(teeth: number, thick: number): THREE.BufferGeomet
     });
   }
   gs.closePath();
+  if (bore > 0) {
+    const shaftHole = new THREE.Path();
+    shaftHole.absarc(0, 0, bore, 0, 2 * Math.PI, true);
+    gs.holes.push(shaftHole);
+  }
   const g = new THREE.ExtrudeGeometry(gs, { depth: thick, bevelEnabled: false });
   g.translate(0, 0, -thick * 0.5);
   g.rotateY(Math.PI / 2);
@@ -71,7 +92,13 @@ export interface Comp3DNode {
   group: THREE.Group;
   bodyMeshes: THREE.Mesh[];
   obstacleMeshes: THREE.Mesh[];
+  hitMeshes: {
+    boardHitMeshes: THREE.Object3D[];
+    compHitMeshes: THREE.Object3D[];
+    pinHitMeshes: THREE.Object3D[];
+  };
   originalColors: Map<THREE.Material, number>;
+  breadboardFace?: BreadboardFace;
   pinAnchors: Map<
     string,
     {
@@ -97,7 +124,6 @@ export interface Comp3DNode {
   motorShaft?: THREE.Group;
   rotorGroup?: THREE.Group;
   rotorAxis?: 'x' | 'z';
-  breadboardHolesMat?: THREE.MeshStandardMaterial;
   relayLedMat?: THREE.MeshStandardMaterial;
   rfVtLedMat?: THREE.MeshStandardMaterial;
   rfBtnMeshes?: THREE.Mesh[];
@@ -122,6 +148,7 @@ export interface WirePlug3D {
 export interface Wire3DNode {
   uid: string;
   spec: SimWireInstance;
+  clearanceConflict: boolean;
   curve: THREE.CurvePath<THREE.Vector3>;
   curveLength: number;
   fromPlug: WirePlug3D;
@@ -130,14 +157,13 @@ export interface Wire3DNode {
   normalMat: THREE.MeshStandardMaterial;
   xrayMesh: THREE.Mesh;
   xrayMat: THREE.MeshBasicMaterial;
-  hitMesh: THREE.Mesh;
+  hitLine: THREE.Line;
   particles: THREE.Mesh[];
   particleMat: THREE.MeshStandardMaterial;
   phase: number;
 }
 
 export interface SharedSceneAssets {
-  breadboardTopTex: THREE.CanvasTexture;
   probeHaloTex: THREE.CanvasTexture;
   ledGlowTex: THREE.CanvasTexture;
   socketFrameGeo: THREE.BufferGeometry;
@@ -146,7 +172,7 @@ export interface SharedSceneAssets {
   pinElbowGeo: THREE.BufferGeometry;
   pinHitGeo: THREE.BufferGeometry;
   pinHitMat: THREE.Material;
-  wireHitMat: THREE.Material;
+  wireHitMat: THREE.LineBasicMaterial;
   plugHitGeo: THREE.BufferGeometry;
   plugHitMat: THREE.Material;
   arrowGeo: THREE.BufferGeometry;
@@ -157,8 +183,6 @@ export interface SharedSceneAssets {
   solderBeadGeo: THREE.BufferGeometry;
   solderSleeveGeo: THREE.BufferGeometry;
   dupontPinMat: THREE.Material;
-  breadboardHoleGeo: THREE.BufferGeometry;
-  breadboardHoleMat: THREE.Material;
   geoCache: Map<string, THREE.BufferGeometry>;
   texCache: Map<string, THREE.CanvasTexture>;
   sharedSet: Set<THREE.BufferGeometry | THREE.Material | THREE.Texture>;
@@ -842,6 +866,16 @@ function buildMotorCanLatheGeo(r: number, len: number): THREE.BufferGeometry {
   return g;
 }
 
+function flattenMotorCan(geometry: THREE.BufferGeometry): THREE.BufferGeometry {
+  const position = geometry.getAttribute('position');
+  const flatSide = 0.76;
+  for (let i = 0; i < position.count; i++) {
+    position.setY(i, THREE.MathUtils.clamp(position.getY(i), -flatSide, flatSide) / flatSide);
+  }
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
 /** Rounded-shoulder rubber drive tire profile with recessed wheel rim cavity */
 function buildTireLatheGeo(rOuter: number, rRim: number, width: number): THREE.BufferGeometry {
   const hw = width * 0.5;
@@ -920,16 +954,18 @@ function createElectrolyticCapTexture(shortName: string, maxVoltage = 16): THREE
   ctx.closePath();
   ctx.fill();
 
-  // Crisp electrical rating on the opposite face (u=0.5, -Z positive side — never print negative label here!)
+  // Repeat the rating on both flanks, leaving the negative stripe clear.
   const capLabel = shortName.replace(/\s*电容$/, '');
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillStyle = '#fbbf24';
-  ctx.font = 'bold 30px monospace';
-  ctx.fillText(capLabel, w * 0.5, h * 0.36);
-  ctx.fillStyle = '#cbd5e1';
-  ctx.font = '600 18px monospace';
-  ctx.fillText(`${maxVoltage}V 105°C`, w * 0.5, h * 0.68);
+  for (const x of [w * 0.29, w * 0.71]) {
+    ctx.fillStyle = '#fbbf24';
+    ctx.font = 'bold 26px monospace';
+    ctx.fillText(capLabel, x, h * 0.36, w * 0.37);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '600 20px monospace';
+    ctx.fillText(`${maxVoltage}V`, x, h * 0.68);
+  }
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -1025,7 +1061,8 @@ export function createLedGlowTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-export function createBreadboardTopTexture(cols = 30, boardW = 30 * PITCH + 0.5): THREE.CanvasTexture {
+function createBreadboardTopTexture(modelId: string, boardW: number, boardD: number): THREE.CanvasTexture {
+  const { cols, holes } = getBreadboardSpec(modelId);
   const is830 = cols >= 60;
   const texW = is830 ? 2048 : 1024;
   const texH = 640;
@@ -1044,36 +1081,24 @@ export function createBreadboardTopTexture(cols = 30, boardW = 30 * PITCH + 0.5)
   ctx.strokeRect(8, 8, texW - 16, texH - 16);
 
   const railPad = is830 ? 54 : 36;
-  ctx.fillStyle = '#dc2626';
-  ctx.fillRect(railPad, 20, texW - railPad * 2, 6);
-  ctx.fillRect(railPad, 556, texW - railPad * 2, 6);
-
-  ctx.fillStyle = '#2563eb';
-  ctx.fillRect(railPad, 94, texW - railPad * 2, 6);
-  ctx.fillRect(railPad, 616, texW - railPad * 2, 6);
-
-  // Recessed center DIP channel shading (matches actual physical groove)
-  ctx.fillStyle = '#c8c1b0';
-  ctx.fillRect(24, 302, texW - 48, 36);
-  ctx.fillStyle = 'rgba(87, 83, 78, 0.22)';
-  ctx.fillRect(24, 302, texW - 48, 4);
-
   ctx.font = 'bold 26px monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillStyle = '#dc2626';
-  ctx.fillText('+', 20, 44);
-  ctx.fillText('+', texW - 20, 44);
-  ctx.fillText('+', 20, 566);
-  ctx.fillText('+', texW - 20, 566);
-  ctx.fillStyle = '#2563eb';
-  ctx.fillText('−', 20, 86);
-  ctx.fillText('−', texW - 20, 86);
-  ctx.fillText('−', 20, 608);
-  ctx.fillText('−', texW - 20, 608);
+  const railMarks = [
+    { row: -8.56, color: '#dc2626', sign: '+' },
+    { row: -6.47, color: '#2563eb', sign: '−' },
+    { row: 6.47, color: '#dc2626', sign: '+' },
+    { row: 8.56, color: '#2563eb', sign: '−' }
+  ];
+  for (const { row, color, sign } of railMarks) {
+    const y = (0.5 + row * PITCH / boardD) * texH;
+    ctx.fillStyle = color;
+    ctx.fillRect(railPad, y - 2, texW - railPad * 2, 4);
+    ctx.fillText(sign, 20, y);
+    ctx.fillText(sign, texW - 20, y);
+  }
 
   // Row letters a-e / f-j along left & right ends (authentic MB-102 silkscreen)
-  const boardD = 18 * PITCH + 0.35;
   const rowMarks: [string, number][] = [
     ['A', -5], ['B', -4], ['C', -3], ['D', -2], ['E', -1],
     ['F', 1], ['G', 2], ['H', 3], ['I', 4], ['J', 5]
@@ -1086,23 +1111,62 @@ export function createBreadboardTopTexture(cols = 30, boardW = 30 * PITCH + 0.5)
     ctx.fillText(ltr, texW - 18, y);
   }
 
-  // Align column labels 1..cols precisely to actual holes
-  const colOrigin = is830 ? -32 : -15;
+  // The same hole coordinates drive the artwork, picking, and electrical connections.
+  const xScale = texW / boardW;
+  const yScale = texH / boardD;
+  const rimW = SOCKET_RIM_WIDTH * xScale;
+  const rimH = SOCKET_RIM_WIDTH * yScale;
+  const openingW = SOCKET_OPENING_WIDTH * xScale;
+  const openingH = SOCKET_OPENING_WIDTH * yScale;
+  for (const { gx, gz } of holes) {
+    const x = texW * 0.5 + gx * PITCH * xScale;
+    const y = texH * 0.5 + gz * PITCH * yScale;
+    ctx.fillStyle = '#ada798';
+    ctx.fillRect(x - rimW * 0.5, y - rimH * 0.5, rimW, rimH);
+    ctx.fillStyle = '#f4f0e7';
+    ctx.fillRect(x - rimW * 0.5, y + rimH * 0.32, rimW, rimH * 0.18);
+    ctx.fillStyle = '#302f31';
+    ctx.fillRect(x - openingW * 0.5, y - openingH * 0.5, openingW, openingH);
+    ctx.fillStyle = '#746959';
+    ctx.fillRect(x - rimW * 0.16, y + rimH * 0.16, rimW * 0.32, rimH * 0.13);
+  }
+
   ctx.fillStyle = '#57534e';
   ctx.font = 'bold 18px monospace';
-  for (let col = 1; col <= cols; col++) {
-    if (col === 1 || col % 5 === 0) {
-      const gx = colOrigin + col;
-      const x = ((gx * PITCH + boardW * 0.5) / boardW) * texW;
-      ctx.fillText(String(col), x, 121);
-      ctx.fillText(String(col), x, 521);
-    }
+  for (const { holeId, gx } of holes) {
+    if (!holeId.startsWith('A')) continue;
+    const col = Number(holeId.slice(1));
+    if (col !== 1 && col !== cols && col % 5 !== 0) continue;
+    const x = texW * 0.5 + gx * PITCH * xScale;
+    ctx.fillText(String(col), x, 121);
+    ctx.fillText(String(col), x, 521);
   }
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 8;
   return tex;
+}
+
+function buildBreadboardFace(w: number, d: number, depth: number): THREE.BufferGeometry {
+  const outline = new THREE.Shape([
+    new THREE.Vector2(-w / 2, -d / 2), new THREE.Vector2(w / 2, -d / 2),
+    new THREE.Vector2(w / 2, d / 2), new THREE.Vector2(-w / 2, d / 2)
+  ]);
+  const halfSlot = w / 2 - 0.15;
+  const groove = new THREE.Path([
+    new THREE.Vector2(-halfSlot, -0.105), new THREE.Vector2(-halfSlot, 0.105),
+    new THREE.Vector2(halfSlot, 0.105), new THREE.Vector2(halfSlot, -0.105)
+  ]);
+  outline.holes.push(groove);
+  const geometry = new THREE.ExtrudeGeometry(outline, { depth, bevelEnabled: false });
+  const position = geometry.getAttribute('position');
+  const uv = geometry.getAttribute('uv');
+  for (let i = 0; i < position.count; i++) {
+    uv.setXY(i, position.getX(i) / w + 0.5, position.getY(i) / d + 0.5);
+  }
+  geometry.rotateX(-Math.PI / 2);
+  return geometry;
 }
 
 /** Procedural CdS photoresistor (GL5528) top face with authentic dark-red serpentine photo-track */
@@ -1340,7 +1404,6 @@ export function createSocketFrameGeometry(): THREE.BufferGeometry {
 }
 
 export function createSharedSceneAssets(): SharedSceneAssets {
-  const breadboardTopTex = createBreadboardTopTexture();
   const probeHaloTex = createProbeHaloTexture();
   const ledGlowTex = createLedGlowTexture();
   const socketFrameGeo = createSocketFrameGeometry();
@@ -1350,7 +1413,7 @@ export function createSharedSceneAssets(): SharedSceneAssets {
   const pinElbowGeo = new THREE.SphereGeometry(0.028, 8, 8);
   const pinHitGeo = new THREE.BoxGeometry(0.16, 0.28, 0.16);
   const pinHitMat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false });
-  const wireHitMat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false });
+  const wireHitMat = new THREE.LineBasicMaterial();
   const plugHitGeo = new THREE.BoxGeometry(0.18, 0.28, 0.18);
   const plugHitMat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false });
   const arrowGeo = new THREE.ConeGeometry(0.048, 0.14, 8);
@@ -1361,11 +1424,8 @@ export function createSharedSceneAssets(): SharedSceneAssets {
   const solderBeadGeo = new THREE.SphereGeometry(0.048, 12, 10);
   const solderSleeveGeo = new THREE.CylinderGeometry(0.036, 0.036, 0.072, 10);
   const dupontPinMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.22, metalness: 0.92 });
-  const breadboardHoleGeo = new THREE.BoxGeometry(0.115, 0.025, 0.115);
-  const breadboardHoleMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.9 });
 
   const sharedSet = new Set<THREE.BufferGeometry | THREE.Material | THREE.Texture>([
-    breadboardTopTex,
     probeHaloTex,
     ledGlowTex,
     socketFrameGeo,
@@ -1384,13 +1444,10 @@ export function createSharedSceneAssets(): SharedSceneAssets {
     dupontBootGeo,
     solderBeadGeo,
     solderSleeveGeo,
-    dupontPinMat,
-    breadboardHoleGeo,
-    breadboardHoleMat
+    dupontPinMat
   ]);
 
   return {
-    breadboardTopTex,
     probeHaloTex,
     ledGlowTex,
     socketFrameGeo,
@@ -1410,8 +1467,6 @@ export function createSharedSceneAssets(): SharedSceneAssets {
     solderBeadGeo,
     solderSleeveGeo,
     dupontPinMat,
-    breadboardHoleGeo,
-    breadboardHoleMat,
     geoCache: new Map<string, THREE.BufferGeometry>(),
     texCache: new Map<string, THREE.CanvasTexture>(),
     sharedSet
@@ -1431,6 +1486,7 @@ export function disposeGroupChildren(
   const disposedTexs = new Set<THREE.Texture>();
 
   group.traverse((obj) => {
+    if (obj instanceof BreadboardFace) obj.disposeInactiveMaterial();
     // 1. Free InstancedMesh GPU instanceMatrix buffer (e.g. breadboard 400 holes)
     if (obj instanceof THREE.InstancedMesh) {
       obj.dispose();
@@ -1487,11 +1543,6 @@ export function buildComponentNode(
   baseY: number,
   isPluggedOnBoard: boolean,
   assets: SharedSceneAssets,
-  hitCollectors: {
-    boardHitMeshes: THREE.Object3D[];
-    compHitMeshes: THREE.Object3D[];
-    pinHitMeshes: THREE.Object3D[];
-  },
   deckPosts?: { x: number; z: number }[]
 ): Comp3DNode {
   const group = new THREE.Group();
@@ -1500,8 +1551,10 @@ export function buildComponentNode(
 
   const bodyMeshes: THREE.Mesh[] = [];
   const obstacleMeshes: THREE.Mesh[] = [];
+  const hitMeshes: Comp3DNode['hitMeshes'] = { boardHitMeshes: [], compHitMeshes: [], pinHitMeshes: [] };
   const originalColors = new Map<THREE.Material, number>();
   const pinAnchors: Comp3DNode['pinAnchors'] = new Map();
+  let breadboardFace: BreadboardFace | undefined;
 
   const trackBody = (m: THREE.Mesh, isHit = true, isObstacle = isHit) => {
     m.castShadow = true;
@@ -1519,8 +1572,8 @@ export function buildComponentNode(
         hitKind: spec.kind === 'breadboard' ? 'board' : 'comp',
         compUid: comp.uid
       });
-      if (spec.kind === 'breadboard') hitCollectors.boardHitMeshes.push(m);
-      else hitCollectors.compHitMeshes.push(m);
+      if (spec.kind === 'breadboard') hitMeshes.boardHitMeshes.push(m);
+      else hitMeshes.compHitMeshes.push(m);
     }
     group.add(m);
   };
@@ -1541,7 +1594,6 @@ export function buildComponentNode(
   let motorShaft: THREE.Group | undefined;
   let rotorGroup: THREE.Group | undefined;
   let rotorAxis: 'x' | 'z' | undefined;
-  let breadboardHolesMat: THREE.MeshStandardMaterial | undefined;
   let relayLedMat: THREE.MeshStandardMaterial | undefined;
   let rfVtLedMat: THREE.MeshStandardMaterial | undefined;
   let rfBtnMeshes: THREE.Mesh[] | undefined;
@@ -1563,10 +1615,12 @@ export function buildComponentNode(
       metalness: 0.02,
       envMapIntensity: 0.32
     });
-    const topTex =
-      bSpec.cols === 30
-        ? assets.breadboardTopTex
-        : getCachedTex(assets, `bb-top:${bSpec.modelId}`, () => createBreadboardTopTexture(bSpec.cols, w));
+    const faceW = w - 0.025;
+    const faceD = d - 0.025;
+    const grooveDepth = 0.045;
+    const topTex = getCachedTex(assets, `bb-top:${bSpec.modelId}`, () =>
+      createBreadboardTopTexture(bSpec.modelId, faceW, faceD)
+    );
     const topMat = new THREE.MeshStandardMaterial({
       map: topTex,
       roughness: 0.65,
@@ -1575,29 +1629,22 @@ export function buildComponentNode(
     });
 
     // Beveled warm-ivory ABS breadboard shell (1 low-poly draw call) + crisp silkscreen top face
-    const shellGeo = getCachedGeo(assets, `bb-shell:${w.toFixed(2)}:${h.toFixed(2)}:${d.toFixed(2)}`, () =>
-      buildRoundedBoxGeo(w - 0.024, h - 0.024, d - 0.024, 0.06)
+    const shellGeo = getCachedGeo(assets, `bb-shell:${bSpec.modelId}`, () =>
+      buildRoundedBoxGeo(w - 0.024, h - grooveDepth - 0.023, d - 0.024, 0.06)
     );
     const shellMesh = new THREE.Mesh(shellGeo, sideMat);
     trackBody(shellMesh);
 
-    // Top silkscreen face plate seated flush on top bevel
-    const faceGeo = getCachedGeo(assets, `bb-face:${w.toFixed(2)}:${d.toFixed(2)}`, () => {
-      const g = new THREE.PlaneGeometry(w - 0.05, d - 0.05);
-      g.rotateX(-Math.PI / 2);
-      return g;
-    });
-    const faceMesh = new THREE.Mesh(faceGeo, topMat);
-    faceMesh.position.set(0, h + 0.0008, 0);
-    trackBody(faceMesh, false);
+    const faceGeo = getCachedGeo(assets, `bb-face:${bSpec.modelId}`, () =>
+      buildBreadboardFace(faceW, faceD, grooveDepth)
+    );
+    breadboardFace = new BreadboardFace(faceGeo, topMat, bSpec);
+    breadboardFace.position.y = h - grooveDepth;
+    trackBody(breadboardFace, true, false);
 
-    // Subtle recessed center DIP channel trough + authentic MB-102 side dovetail interlocking tabs (merged 1 draw call!)
+    // MB-102 side interlocking tabs (merged in one draw).
     const trimGeo = getCachedGeo(assets, `bb-trim:${w.toFixed(2)}:${h.toFixed(2)}:${d.toFixed(2)}`, () => {
       const parts: THREE.BufferGeometry[] = [];
-      // Center recessed groove walls (darkened visual trough)
-      const groove = new THREE.BoxGeometry(w - 0.32, 0.012, 0.22);
-      groove.translate(0, h - 0.003, 0);
-      parts.push(groove.toNonIndexed());
       // Side dovetail tabs along right (+X) and back (-Z) edges like real MB-102 boards
       const tabPositionsX = bSpec.cols >= 60 ? [-w * 0.32, 0, w * 0.32] : [-w * 0.26, w * 0.26];
       for (const tx of tabPositionsX) {
@@ -1620,17 +1667,6 @@ export function buildComponentNode(
     );
     trackBody(trimMesh, false);
 
-    // All 400 or 830 sockets in ONE InstancedMesh draw call!
-    breadboardHolesMat = assets.breadboardHoleMat.clone() as THREE.MeshStandardMaterial;
-    const inst = new THREE.InstancedMesh(assets.breadboardHoleGeo, breadboardHolesMat, bSpec.holes.length);
-    const dummy = new THREE.Object3D();
-    bSpec.holes.forEach((hole, idx) => {
-      dummy.position.set(hole.gx * PITCH, h + 0.0022, hole.gz * PITCH);
-      dummy.updateMatrix();
-      inst.setMatrixAt(idx, dummy.matrix);
-    });
-    inst.instanceMatrix.needsUpdate = true;
-    group.add(inst);
   } else if (spec.kind === 'battery') {
     const { w, h, d } = spec.size;
     // Center housing at x=0 and fuse protruding red/blue terminal blocks straight from right end wall to pins!
@@ -1952,7 +1988,7 @@ export function buildComponentNode(
       );
       rockerMesh.castShadow = true;
       Object.assign(rockerMesh.userData, { hitKind: 'comp', compUid: comp.uid });
-      hitCollectors.compHitMeshes.push(rockerMesh);
+    hitMeshes.compHitMeshes.push(rockerMesh);
       bodyMeshes.push(rockerMesh);
       obstacleMeshes.push(rockerMesh);
       originalColors.set(rockerMesh.material as THREE.Material, rockerColor);
@@ -2159,7 +2195,7 @@ export function buildComponentNode(
     );
     knobShaft.castShadow = true;
     Object.assign(knobShaft.userData, { hitKind: 'comp', compUid: comp.uid });
-    hitCollectors.compHitMeshes.push(knobShaft);
+    hitMeshes.compHitMeshes.push(knobShaft);
     bodyMeshes.push(knobShaft);
     obstacleMeshes.push(knobShaft);
     originalColors.set(knobShaft.material as THREE.Material, 0xe2e8f0);
@@ -2173,7 +2209,7 @@ export function buildComponentNode(
     ptr.position.set(0, knobH + 0.006, -knobR * 0.36);
     ptr.castShadow = true;
     Object.assign(ptr.userData, { hitKind: 'comp', compUid: comp.uid });
-    hitCollectors.compHitMeshes.push(ptr);
+    hitMeshes.compHitMeshes.push(ptr);
     bodyMeshes.push(ptr);
     obstacleMeshes.push(ptr);
     originalColors.set(ptr.material as THREE.Material, 0xf59e0b);
@@ -2462,7 +2498,7 @@ export function buildComponentNode(
       const rZ = spec.size.d * 0.5;
       const rY = spec.size.h * 0.5;
       const canGeo = getCachedGeo(assets, `m130-can:${canLen.toFixed(3)}`, () =>
-        buildMotorCanLatheGeo(1, canLen)
+        flattenMotorCan(buildMotorCanLatheGeo(1, canLen))
       );
       const can = new THREE.Mesh(canGeo, steelMat);
       can.scale.set(1, rY, rZ);
@@ -2472,7 +2508,7 @@ export function buildComponentNode(
       const ebGeo = getCachedGeo(assets, `m130-eb:${endbellLen.toFixed(3)}`, () => {
         const g = new THREE.CylinderGeometry(0.96, 0.94, endbellLen, 24);
         g.rotateZ(Math.PI / 2);
-        return g;
+        return flattenMotorCan(g);
       });
       const endbell = new THREE.Mesh(ebGeo, endbellMat);
       endbell.scale.set(1, rY, rZ);
@@ -2563,7 +2599,7 @@ export function buildComponentNode(
     group.add(motorShaft);
   } else if (spec.kind === 'chassis') {
     // Elevated parametric 2WD Acrylic RC Car Chassis Deck (bottom Y = 0.56 matching caster-wheel, top Y = 0.72)
-    // Wheel cutouts (2.32 × 0.80) always clear Ø65mm tires + treads; central slot clears rear-axle spur gears!
+    // Wheel cutouts clear the full tire profile; the central slot clears rear-axle spur gears.
     const { w, d } = getCarrierDimensions(comp);
     const lay = getChassisLayout(w, d);
     const { hw, hd, axleX, cutX1, cutX2, cutInZ, gearSlotX1, gearSlotX2, gearSlotHalfZ, bearingZ } = lay;
@@ -2699,7 +2735,7 @@ export function buildComponentNode(
     trackBody(plate, true, false);
 
     // Subtle edge trim frame around the upper deck plate so its elevation reads unmistakably in 3D
-    const trimMat = new THREE.MeshStandardMaterial({ color: 0x7dd3fc, roughness: 0.3, metalness: 0.35 });
+    const trimMat = new THREE.MeshStandardMaterial({ color: 0x3189af, roughness: 0.32, metalness: 0.08 });
     for (const sz of [-1, 1]) {
       const edge = new THREE.Mesh(new THREE.BoxGeometry(w, 0.035, 0.07), trimMat);
       edge.position.set(0, plateY + plateT * 0.45, sz * (d * 0.5 - 0.035));
@@ -2736,7 +2772,7 @@ export function buildComponentNode(
       group.add(screw);
     }
   } else if (spec.kind === 'wheel') {
-    // Refined Ø65mm × 26mm Rubber Drive Tire: curved rounded-shoulder LatheGeometry tire, recessed dish 5-spoke rim & hex hub nut!
+    // The catalog diameter includes the tread, so the rotor can turn at its specified hub height.
     const rOuter = spec.size.h * 0.5;
     const rRim = rOuter * 0.64;
     const tireW = spec.size.w;
@@ -2745,7 +2781,7 @@ export function buildComponentNode(
     rotorAxis = 'x';
 
     const tireGeo = getCachedGeo(assets, `wheel-tire2:${rOuter.toFixed(3)}:${rRim.toFixed(3)}:${tireW.toFixed(3)}`, () =>
-      buildTireLatheGeo(rOuter, rRim, tireW)
+      buildTireLatheGeo(rOuter - 0.029, rRim, tireW)
     );
     const tire = new THREE.Mesh(
       tireGeo,
@@ -2754,17 +2790,15 @@ export function buildComponentNode(
     tire.castShadow = true;
     tire.receiveShadow = true;
     tire.userData = { hitKind: 'comp', compUid: comp.uid };
-    hitCollectors.compHitMeshes.push(tire);
+    hitMeshes.compHitMeshes.push(tire);
     bodyMeshes.push(tire);
     obstacleMeshes.push(tire);
     originalColors.set(tire.material as THREE.Material, 0x262f3d);
     rotorGroup.add(tire);
 
-    const rimGeo = getCachedGeo(assets, `wheel-rim2:${rRim.toFixed(3)}:${tireW.toFixed(3)}`, () => {
-      const g = new THREE.CylinderGeometry(rRim, rRim, tireW * 0.76, 26);
-      g.rotateZ(Math.PI / 2);
-      return g;
-    });
+    const rimGeo = getCachedGeo(assets, `wheel-rim:${rRim}:${tireW}`, () =>
+      buildAxialRing(rRim, tireW * 0.76, 24)
+    );
     const rim = new THREE.Mesh(
       rimGeo,
       new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.3, metalness: 0.16 })
@@ -2782,11 +2816,13 @@ export function buildComponentNode(
         lip.translate(sx * (tireW * 0.42), 0, 0);
         parts.push(lip);
       }
+      const inner = AXLE_BORE_RADIUS + 0.018;
+      const outer = rRim * 0.82;
       for (let k = 0; k < 5; k++) {
         const ang = (k / 5) * Math.PI * 2;
-        const g = new THREE.BoxGeometry(tireW * 0.88, rRim * 0.72, rRim * 0.16);
+        const g = new THREE.BoxGeometry(tireW * 0.88, outer - inner, rRim * 0.16);
         g.rotateX(ang);
-        g.translate(0, Math.cos(ang) * rRim * 0.44, Math.sin(ang) * rRim * 0.44);
+        g.translate(0, Math.cos(ang) * (outer + inner) / 2, Math.sin(ang) * (outer + inner) / 2);
         parts.push(g);
       }
       const merged = mergeGeometries(parts, false)!;
@@ -2797,11 +2833,14 @@ export function buildComponentNode(
 
     const treadsGeo = getCachedGeo(assets, `wheel-treads2:${rOuter.toFixed(3)}:${tireW.toFixed(3)}`, () => {
       const parts: THREE.BufferGeometry[] = [];
+      const depth = 0.040;
+      const width = 0.095;
+      const center = Math.sqrt(rOuter ** 2 - (width / 2) ** 2) - depth / 2;
       for (let k = 0; k < 16; k++) {
         const ang = (k / 16) * Math.PI * 2;
-        const g = new THREE.BoxGeometry(tireW * 0.84, 0.048, 0.095);
+        const g = new THREE.BoxGeometry(tireW * 0.82, depth, width);
         g.rotateX(ang);
-        g.translate(0, Math.cos(ang) * (rOuter + 0.01), Math.sin(ang) * (rOuter + 0.01));
+        g.translate(0, Math.cos(ang) * center, Math.sin(ang) * center);
         parts.push(g);
       }
       const merged = mergeGeometries(parts, false)!;
@@ -2811,22 +2850,19 @@ export function buildComponentNode(
     rotorGroup.add(new THREE.Mesh(treadsGeo, new THREE.MeshStandardMaterial({ color: 0x1f252f, roughness: 0.9 })));
 
     // Gleaming brushed-steel hexagonal axle hub locknut
-    const hubGeo = getCachedGeo(assets, `wheel-hub2:${rOuter.toFixed(3)}:${tireW.toFixed(3)}`, () => {
-      const g = new THREE.CylinderGeometry(rOuter * 0.17, rOuter * 0.17, tireW * 0.94, 6);
-      g.rotateZ(Math.PI / 2);
-      return g;
-    });
-    rotorGroup.add(new THREE.Mesh(hubGeo, new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.92, roughness: 0.18 })));
+    const hubGeo = getCachedGeo(assets, `wheel-hub:${rOuter}:${tireW}`, () =>
+      buildAxialRing(rOuter * 0.17, tireW * 0.94, 6)
+    );
+    rotorGroup.add(new THREE.Mesh(hubGeo, new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.82, roughness: 0.25 })));
     group.add(rotorGroup);
   } else if (spec.kind === 'axle') {
     const rodLen = getAxleWorldLength(comp);
-    const rodR = 0.075;
     rotorGroup = new THREE.Group();
     rotorGroup.position.set(0, AXLE_HUB_LOCAL_Y, 0);
     rotorAxis = 'z';
 
     const rodGeo = getCachedGeo(assets, `axle-rod:${rodLen.toFixed(3)}`, () => {
-      const g = new THREE.CylinderGeometry(rodR, rodR, rodLen, 16);
+      const g = new THREE.CylinderGeometry(AXLE_RADIUS, AXLE_RADIUS, rodLen, 16);
       g.rotateX(Math.PI / 2);
       return g;
     });
@@ -2836,7 +2872,7 @@ export function buildComponentNode(
     );
     rod.castShadow = true;
     rod.userData = { hitKind: 'comp', compUid: comp.uid };
-    hitCollectors.compHitMeshes.push(rod);
+    hitMeshes.compHitMeshes.push(rod);
     bodyMeshes.push(rod);
     obstacleMeshes.push(rod);
     originalColors.set(rod.material as THREE.Material, 0xdbeafe);
@@ -2845,7 +2881,7 @@ export function buildComponentNode(
     const collarsGeo = getCachedGeo(assets, `axle-collars:${rodLen.toFixed(3)}`, () => {
       const parts: THREE.BufferGeometry[] = [];
       for (const cz of [-rodLen * 0.44, 0, rodLen * 0.44]) {
-        const g = new THREE.CylinderGeometry(rodR * 1.6, rodR * 1.6, 0.11, 14);
+        const g = new THREE.CylinderGeometry(AXLE_RADIUS * 1.6, AXLE_RADIUS * 1.6, 0.11, 14);
         g.rotateX(Math.PI / 2);
         g.translate(0, 0, cz);
         parts.push(g);
@@ -2856,7 +2892,7 @@ export function buildComponentNode(
     });
     rotorGroup.add(new THREE.Mesh(collarsGeo, new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.82, roughness: 0.25 })));
     const keyMarker = new THREE.Mesh(
-      new THREE.BoxGeometry(0.05, rodR * 2.4, 0.45),
+      new THREE.BoxGeometry(0.05, AXLE_RADIUS * 2.4, 0.45),
       new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.3 })
     );
     rotorGroup.add(keyMarker);
@@ -2872,7 +2908,7 @@ export function buildComponentNode(
     rotorAxis = 'x';
 
     const gearGeo = getCachedGeo(assets, `spur-gear:${teeth}:${(thick * 0.78).toFixed(3)}`, () =>
-      buildSpurGearGeometry(teeth, thick * 0.78)
+      buildSpurGearGeometry(teeth, thick * 0.78, AXLE_BORE_RADIUS)
     );
 
     const gearMesh = new THREE.Mesh(
@@ -2881,25 +2917,27 @@ export function buildComponentNode(
     );
     gearMesh.castShadow = true;
     gearMesh.userData = { hitKind: 'comp', compUid: comp.uid };
-    hitCollectors.compHitMeshes.push(gearMesh);
+    hitMeshes.compHitMeshes.push(gearMesh);
     bodyMeshes.push(gearMesh);
     obstacleMeshes.push(gearMesh);
     originalColors.set(gearMesh.material as THREE.Material, 0xf1f5f9);
     rotorGroup.add(gearMesh);
 
+    const bossRadius = Math.max(AXLE_BORE_RADIUS + 0.025, Math.min(0.14, rTip * 0.3));
     const boss = new THREE.Mesh(
-      new THREE.CylinderGeometry(Math.min(0.14, rTip * 0.3), Math.min(0.14, rTip * 0.3), thick, 16),
+      getCachedGeo(assets, `spur-boss:${teeth}:${thick}`, () => buildAxialRing(bossRadius, thick, 16)),
       new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.82, roughness: 0.28 })
     );
-    boss.rotation.z = Math.PI / 2;
     rotorGroup.add(boss);
 
     // Subtle radial spoke index bar so gear rotation speed & direction read clearly at a glance
+    const markStart = AXLE_BORE_RADIUS + 0.015;
+    const markEnd = rPitch * 0.78;
     const spokeMark = new THREE.Mesh(
-      new THREE.BoxGeometry(thick * 0.84, rPitch * 0.56, 0.055),
+      new THREE.BoxGeometry(thick * 0.84, markEnd - markStart, 0.055),
       new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.35 })
     );
-    spokeMark.position.set(0, rPitch * 0.38, 0);
+    spokeMark.position.y = (markStart + markEnd) * 0.5;
     rotorGroup.add(spokeMark);
     group.add(rotorGroup);
   } else if (spec.kind === 'caster') {
@@ -3017,7 +3055,7 @@ export function buildComponentNode(
     );
     bat.castShadow = true;
     bat.userData = { hitKind: 'comp', compUid: comp.uid };
-    hitCollectors.compHitMeshes.push(bat);
+    hitMeshes.compHitMeshes.push(bat);
     bodyMeshes.push(bat);
     obstacleMeshes.push(bat);
     originalColors.set(bat.material as THREE.Material, 0xf1f5f9);
@@ -3036,7 +3074,7 @@ export function buildComponentNode(
     const flangeH = 0.065;
     const cylH = Math.max(0.14, spec.size.h - domeBaseY - flangeH - rDome);
     ledBaseHex = 0xffffff;
-    ledOffHex = 0xdbeafe;
+    ledOffHex = 0xa3bfd3;
 
     const domeGeo = getCachedGeo(assets, `rgb-dome:${rFlange.toFixed(3)}:${cylH.toFixed(3)}`, () => {
       const pts: THREE.Vector2[] = [
@@ -3323,7 +3361,7 @@ export function buildComponentNode(
       btn.position.set(bx, pcbBottomY + 0.32, rfBtnBaseZ - (pressed ? 0.032 : 0));
       btn.castShadow = true;
       btn.userData = { hitKind: 'comp', compUid: comp.uid, rfChannel: ch };
-      hitCollectors.compHitMeshes.push(btn);
+    hitMeshes.compHitMeshes.push(btn);
       bodyMeshes.push(btn);
       obstacleMeshes.push(btn);
       originalColors.set(btnMat, btnColors[ch]);
@@ -3527,7 +3565,7 @@ export function buildComponentNode(
     hit.position.set(px, isFlatAxialPart ? pinTopY : Math.max(0.12, pinTopY - 0.08), pz);
     hit.userData = { hitKind: 'pin', compUid: comp.uid, pinId: p.id };
     group.add(hit);
-    hitCollectors.pinHitMeshes.push(hit);
+    hitMeshes.pinHitMeshes.push(hit);
 
     const localPos = new THREE.Vector3(px, pinTopY, pz);
     const worldPos = localPos.clone().applyMatrix4(group.matrixWorld);
@@ -3540,7 +3578,9 @@ export function buildComponentNode(
     group,
     bodyMeshes,
     obstacleMeshes,
+    hitMeshes,
     originalColors,
+    breadboardFace,
     pinAnchors,
     ledDomeMat,
     ledCoreMat,
@@ -3558,7 +3598,6 @@ export function buildComponentNode(
     motorShaft,
     rotorGroup,
     rotorAxis,
-    breadboardHolesMat,
     relayLedMat,
     rfVtLedMat,
     rfBtnMeshes,
@@ -3656,25 +3695,16 @@ export function buildWirePlugNode(
 
 export function buildWireNode(
   w: SimWireInstance,
-  pA: THREE.Vector3,
-  pB: THREE.Vector3,
-  layer: number,
+  curve: THREE.CurvePath<THREE.Vector3>,
   fromPlug: WirePlug3D,
   toPlug: WirePlug3D,
   assets: SharedSceneAssets,
-  wireHitMeshes: THREE.Object3D[],
-  underEntryHigh = false,
-  directSolder = false,
-  obstacles: WireObstacleBox[] = [],
-  precomputedCurve?: THREE.CurvePath<THREE.Vector3>
+  clearanceConflict: boolean
 ): Wire3DNode {
-  const curve =
-    precomputedCurve ??
-    buildOrthogonalWireCurve(pA, pB, layer, 0.09, underEntryHigh, directSolder, obstacles);
   const curveLength = Math.max(0.1, curve.getLength());
-  const segs = Math.max(28, Math.round(curveLength * 18));
-
-  const tubeGeo = new THREE.TubeGeometry(curve, segs, 0.026, 10, false);
+  const points = sampleWirePath(curve);
+  const tubeGeo = new WireTubeGeometry();
+  tubeGeo.updatePath(points, WIRE_RADIUS);
   const normalMat = new THREE.MeshStandardMaterial({
     color: w.color,
     roughness: 0.38,
@@ -3698,13 +3728,9 @@ export function buildWireNode(
   xrayMesh.renderOrder = 32;
   xrayMesh.visible = false;
 
-  const hitMesh = new THREE.Mesh(
-    new THREE.TubeGeometry(curve, Math.max(16, Math.round(curveLength * 8)), 0.048, 6, false),
-    assets.wireHitMat
-  );
-  hitMesh.visible = false;
-  hitMesh.userData = { hitKind: 'wire', wireUid: w.uid };
-  wireHitMeshes.push(hitMesh);
+  const hitLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints(points), assets.wireHitMat);
+  hitLine.visible = false;
+  hitLine.userData = { hitKind: 'wire', wireUid: w.uid };
 
   const particleMat = new THREE.MeshStandardMaterial({
     color: 0xfef08a,
@@ -3723,6 +3749,7 @@ export function buildWireNode(
   return {
     uid: w.uid,
     spec: w,
+    clearanceConflict,
     curve,
     curveLength,
     fromPlug,
@@ -3731,7 +3758,7 @@ export function buildWireNode(
     normalMat,
     xrayMesh,
     xrayMat,
-    hitMesh,
+    hitLine,
     particles,
     particleMat,
     phase: Math.random()

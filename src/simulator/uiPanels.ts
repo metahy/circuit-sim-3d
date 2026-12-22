@@ -814,7 +814,7 @@ export function renderInspectorPanel(
         <span>${isCh ? '底盘宽度' : '载板宽度'} (mm)</span>
         <input id="inp-custom-d" type="number" min="${minD}" max="${maxD}" step="5" value="${dMm}" />
       </div>
-      ${isCh ? '<div class="insp-pot-meta" style="margin-top:2px">轮槽开口、传动窗与离地间隙自动适配 Ø65mm 轮胎</div>' : ''}`;
+      ${isCh ? '<div class="insp-pot-meta" style="margin-top:2px">轮槽开口、传动窗与离地间隙自动适配元件库驱动轮</div>' : ''}`;
   }
 
   const pluggedMap = new Map(cb.getPluggedHoles(comp).map((x) => [x.pinId, x.holeId]));
