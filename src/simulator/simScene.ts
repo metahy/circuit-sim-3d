@@ -10,7 +10,17 @@ import {
   resolveComponentBaseY
 } from './breadboard';
 import { TraceBusHighlight } from './circuitTrace';
-import { getCatalogItem, getPinWorldXZ, PITCH, rotateGridOffset } from './catalog';
+import {
+  getCatalogItem,
+  getPinWorldXZ,
+  LAYER_HEIGHT,
+  PITCH,
+  rotateGridOffset,
+  WORKBENCH_D,
+  WORKBENCH_HALF_D,
+  WORKBENCH_HALF_W,
+  WORKBENCH_W
+} from './catalog';
 import {
   AXLE_HUB_LOCAL_Y,
   CHASSIS_CLEARANCE_Y,
@@ -37,7 +47,7 @@ import {
   Wire3DNode,
   WirePlug3D
 } from './partMeshFactory';
-import { StudioEnvironment } from './studioEnv';
+import { buildWorkbenchGrid, StudioEnvironment } from './studioEnv';
 import {
   PlacementAidState,
   SceneRenderState,
@@ -125,6 +135,9 @@ export class SimulatorScene3D {
 
   private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private workPlaneGroup = new THREE.Group();
+  private workPlaneSheetMat!: THREE.MeshBasicMaterial;
+  private workPlaneGridL2!: THREE.Group;
+  private workPlaneGridL3!: THREE.Group;
   private activeWorkY = 0;
 
   // Bus highlight markers (3 InstancedMeshes = at most 3 draw calls even for 830-hole rails & 16-pin DIP ICs!)
@@ -210,6 +223,12 @@ export class SimulatorScene3D {
   private aidGuideLines: { line: THREE.Line; mat: THREE.LineBasicMaterial }[] = [];
   private aidGearMeshMarker!: THREE.Group;
 
+  // Fixed pool of scene PointLights dynamically assigned to the brightest lit LEDs each frame.
+  // Keeping NUM_POINT_LIGHTS constant from boot completely eliminates WebGL shader recompilation freezes on LED placement!
+  private readonly LED_LIGHT_POOL_SIZE = 6;
+  private ledLightPool: THREE.PointLight[] = [];
+  private ledLightSlots: { x: number; y: number; z: number; hex: number; intensity: number }[] = [];
+
   // Smoke particle system for hot/burned components
   private smokePuffs: SmokePuff[] = [];
   private smokeGeo = new THREE.SphereGeometry(0.08, 8, 8);
@@ -221,7 +240,7 @@ export class SimulatorScene3D {
   constructor(container: HTMLElement) {
     this.scene = new THREE.Scene();
 
-    this.camera = new THREE.PerspectiveCamera(42, container.clientWidth / container.clientHeight, 0.1, 140);
+    this.camera = new THREE.PerspectiveCamera(42, container.clientWidth / container.clientHeight, 0.1, 220);
     this.camera.position.set(-0.6, 9.4, 8.2);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
@@ -235,9 +254,10 @@ export class SimulatorScene3D {
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
-    this.controls.target.set(-0.6, 0.2, 0);
+    this.controls.target.set(0, 0.2, 0);
     this.controls.minDistance = 2.0;
-    this.controls.maxDistance = 36;
+    // Allow zooming far enough out in top-down view to inspect the full 80.64 × 60.48 workbench with margin
+    this.controls.maxDistance = 100;
     // Allow safe turntable rotation nearly straight underneath (~173°) to inspect under-part wiring & solder joints
     this.controls.maxPolarAngle = Math.PI * 0.96;
     this.controls.addEventListener('start', () => {
@@ -272,29 +292,34 @@ export class SimulatorScene3D {
     }
     this.ghostGroup.visible = false;
     this.fxRoot.add(this.ghostGroup);
+
+    for (let i = 0; i < this.LED_LIGHT_POOL_SIZE; i++) {
+      const pt = new THREE.PointLight(0xffffff, 0, 4.5, 1.45);
+      this.fxRoot.add(pt);
+      this.ledLightPool.push(pt);
+      this.ledLightSlots.push({ x: 0, y: 0, z: 0, hex: 0xffffff, intensity: 0 });
+    }
   }
 
   private setupWorkplaneHelper() {
-    // Subtle elevated translucent reference workplane shown when editing on Layer 2 / Layer 3
-    const wpGrid = new THREE.GridHelper(18, 32, 0x38bdf8, 0x0ea5e9);
-    const wpMats = Array.isArray(wpGrid.material) ? wpGrid.material : [wpGrid.material];
-    wpMats.forEach((m) => {
-      m.transparent = true;
-      m.opacity = 0.28;
-      m.depthWrite = false;
+    // Full-workbench elevated translucent reference workplanes for Layer 2 (cyan) & Layer 3 (indigo),
+    // matching Layer 1's 35.84 × 26.88 footprint & 4×PITCH grid 1:1!
+    this.workPlaneGridL2 = buildWorkbenchGrid(0x38bdf8, 0x0ea5e9, 0x38bdf8, 0.28, 0.56);
+    this.workPlaneGridL3 = buildWorkbenchGrid(0xa5b4fc, 0x818cf8, 0x818cf8, 0.3, 0.58);
+    this.workPlaneGridL3.visible = false;
+    this.workPlaneSheetMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.045,
+      side: THREE.DoubleSide,
+      depthWrite: false
     });
     const wpSheet = new THREE.Mesh(
-      new THREE.PlaneGeometry(18, 18),
-      new THREE.MeshBasicMaterial({
-        color: 0x38bdf8,
-        transparent: true,
-        opacity: 0.055,
-        side: THREE.DoubleSide,
-        depthWrite: false
-      })
+      new THREE.PlaneGeometry(WORKBENCH_W, WORKBENCH_D),
+      this.workPlaneSheetMat
     );
     wpSheet.rotation.x = -Math.PI / 2;
-    this.workPlaneGroup.add(wpSheet, wpGrid);
+    this.workPlaneGroup.add(wpSheet, this.workPlaneGridL2, this.workPlaneGridL3);
     this.workPlaneGroup.visible = false;
     this.scene.add(this.workPlaneGroup);
   }
@@ -515,6 +540,10 @@ export class SimulatorScene3D {
     this.groundPlane.constant = -y;
     this.workPlaneGroup.position.y = y;
     this.workPlaneGroup.visible = y > 0.05;
+    const isLayer3 = y >= LAYER_HEIGHT * 1.5;
+    this.workPlaneGridL2.visible = !isLayer3;
+    this.workPlaneGridL3.visible = isLayer3;
+    this.workPlaneSheetMat.color.setHex(isLayer3 ? 0x818cf8 : 0x38bdf8);
   }
 
   /** Temporarily override ONLY the invisible math raycast plane during drag (never flickers the visible grid!) */
@@ -684,21 +713,21 @@ export class SimulatorScene3D {
     });
 
     const isoDir = new THREE.Vector3(0, 9.2, 8.2).normalize();
-    let endTarget = new THREE.Vector3(-0.6, 0.2, 0);
+    // Always aim at the workbench center; zoom out just enough to keep every part in frame
+    const endTarget = new THREE.Vector3(0, 0.2, 0);
     let dist = 12.3;
 
     if (!box.isEmpty()) {
-      const center = new THREE.Vector3();
-      const sphere = new THREE.Sphere();
-      box.getCenter(center);
-      box.getBoundingSphere(sphere);
-      endTarget.copy(center);
+      const reach = Math.max(
+        Math.hypot(Math.max(Math.abs(box.min.x), Math.abs(box.max.x)), Math.max(Math.abs(box.min.z), Math.abs(box.max.z))),
+        box.max.y
+      );
       const halfFovRad = THREE.MathUtils.degToRad(this.camera.fov * 0.5);
       const aspect = Math.max(0.6, this.camera.aspect);
       const hFovHalf = Math.atan(Math.tan(halfFovRad) * aspect);
       const limitingSin = Math.sin(Math.min(halfFovRad, hFovHalf));
-      const fitDist = (sphere.radius / Math.max(0.25, limitingSin)) * 1.18;
-      dist = THREE.MathUtils.clamp(fitDist, 7.2, 24);
+      const fitDist = (reach / Math.max(0.25, limitingSin)) * 1.18;
+      dist = THREE.MathUtils.clamp(fitDist, 7.2, this.controls.maxDistance);
     }
 
     const endSph = new THREE.Spherical().setFromVector3(isoDir.multiplyScalar(dist));
@@ -710,7 +739,7 @@ export class SimulatorScene3D {
   animateCameraToDirection(dir: THREE.Vector3) {
     const endTarget = this.controls.target.clone();
     const curDist = this.camera.position.distanceTo(this.controls.target);
-    const dist = THREE.MathUtils.clamp(curDist, 5.5, 18);
+    const dist = THREE.MathUtils.clamp(curDist, 5.5, this.controls.maxDistance);
     const endSph = new THREE.Spherical().setFromVector3(dir.clone().normalize().multiplyScalar(dist));
     endSph.phi = THREE.MathUtils.clamp(endSph.phi, 0.04, Math.PI * 0.96);
     this.startSphericalCamAnim(endSph, endTarget, 0.28);
@@ -1785,12 +1814,25 @@ export class SimulatorScene3D {
     this.fxRoot.add(this.previewWireMesh, this.previewWireXrayMesh);
   }
 
-  /** Intersect pointer ray with an arbitrary horizontal plane Y = planeY (eliminates height parallax while dragging!) */
-  raycastPlaneAtY(ndc: THREE.Vector2, planeY: number): THREE.Vector3 | null {
-    this.raycaster.setFromCamera(ndc, this.camera);
+  /**
+   * Intersect `ray` with horizontal plane `Y = planeY`, always returning a point clamped onto the workbench.
+   * Near-grazing or above-horizon rays march along their heading to the desk edge instead of
+   * flying to infinity or snapping back to the origin.
+   */
+  private intersectHorizontalPlaneSafe(ray: THREE.Ray, planeY: number, out: THREE.Vector3): THREE.Vector3 {
     this.scratchPlane.constant = -planeY;
-    const out = new THREE.Vector3();
-    return this.raycaster.ray.intersectPlane(this.scratchPlane, out);
+    if (!ray.intersectPlane(this.scratchPlane, out)) {
+      out.set(ray.origin.x + ray.direction.x * 1e3, planeY, ray.origin.z + ray.direction.z * 1e3);
+    }
+    out.x = THREE.MathUtils.clamp(out.x, -WORKBENCH_HALF_W, WORKBENCH_HALF_W);
+    out.z = THREE.MathUtils.clamp(out.z, -WORKBENCH_HALF_D, WORKBENCH_HALF_D);
+    return out;
+  }
+
+  /** Intersect pointer ray with an arbitrary horizontal plane Y = planeY (eliminates height parallax while dragging!) */
+  raycastPlaneAtY(ndc: THREE.Vector2, planeY: number): THREE.Vector3 {
+    this.raycaster.setFromCamera(ndc, this.camera);
+    return this.intersectHorizontalPlaneSafe(this.raycaster.ray, planeY, new THREE.Vector3());
   }
 
   private getOrBuildGhostModel(modelId: string, isOnBoard: boolean) {
@@ -1953,8 +1995,11 @@ export class SimulatorScene3D {
     const compHits = raycaster.intersectObjects(this.compHitMeshes, false);
     const boardHits = raycaster.intersectObjects(this.boardHitMeshes, false);
 
-    const groundPt = new THREE.Vector3();
-    raycaster.ray.intersectPlane(this.groundPlane, groundPt);
+    const groundPt = this.intersectHorizontalPlaneSafe(
+      raycaster.ray,
+      -this.groundPlane.constant,
+      new THREE.Vector3()
+    );
 
     let holeHit: { boardUid: string; holeId: string; worldPos: THREE.Vector3 } | null = null;
     if (boardHits.length > 0) {
@@ -2022,6 +2067,7 @@ export class SimulatorScene3D {
     this.probePulsePhase += dt;
 
     this.studioEnv.updateForCameraY(this.camera.position.y);
+    this.studioEnv.updateShadowFocus(this.controls.target);
     // Hide elevated Layer 2/3 reference workplane grid in Observation mode for a clean distraction-free view!
     this.workPlaneGroup.visible = rs.isEditMode && this.activeWorkY > 0.05;
 
@@ -2139,6 +2185,7 @@ export class SimulatorScene3D {
 
     solveDrivetrainRpm(components, sim, (uid) => this.compNodes.get(uid)?.baseY, this.coupledRpm);
     const coupledRpm = this.coupledRpm;
+    let activeLightCount = 0;
 
     for (const comp of components) {
       const node = this.compNodes.get(comp.uid);
@@ -2220,7 +2267,6 @@ export class SimulatorScene3D {
             THREE.SRGBColorSpace
           );
           liveLedHex = this.scratchColorA.getHex();
-          if (node.ledLight) node.ledLight.color.setHex(liveLedHex);
           if (node.ledCoreMat) node.ledCoreMat.color.setHex(liveLedHex).lerp(this.scratchColorB.setHex(0xffffff), 0.14);
           if (node.ledGlowSprite) (node.ledGlowSprite.material as THREE.SpriteMaterial).color.setHex(liveLedHex);
         }
@@ -2233,9 +2279,35 @@ export class SimulatorScene3D {
       const ledTraceGain = isTraceDimmed ? 0.2 : isTraceNeighbor ? 0.5 : 1.0;
       const ledFlux = tel.health === 'burned' ? 0 : Math.max(0, Math.min(1.25, tel.ledBrightness ?? 0));
       const ledVisual = ledFlux > 0.002 ? Math.pow(ledFlux, 0.48) : 0;
-      if (node.ledDomeMat && node.ledLight) {
+      if (node.ledDomeMat) {
         node.ledDomeMat.emissiveIntensity = ledVisual * 1.55 * (isTraceDimmed ? 0.35 : 1.0);
-        node.ledLight.intensity = ledFlux * 3.8 * ledTraceGain;
+        const lightIntensity = ledFlux * 3.8 * ledTraceGain;
+        if (lightIntensity > 0.005 && node.ledLightLocalPos) {
+          node.group.updateWorldMatrix(true, false);
+          this.scratchPos.copy(node.ledLightLocalPos).applyMatrix4(node.group.matrixWorld);
+          let slotIdx = -1;
+          if (activeLightCount < this.LED_LIGHT_POOL_SIZE) {
+            slotIdx = activeLightCount++;
+          } else {
+            let minIdx = 0;
+            let minInt = this.ledLightSlots[0].intensity;
+            for (let i = 1; i < this.LED_LIGHT_POOL_SIZE; i++) {
+              if (this.ledLightSlots[i].intensity < minInt) {
+                minInt = this.ledLightSlots[i].intensity;
+                minIdx = i;
+              }
+            }
+            if (lightIntensity > minInt) slotIdx = minIdx;
+          }
+          if (slotIdx >= 0) {
+            const slot = this.ledLightSlots[slotIdx];
+            slot.x = this.scratchPos.x;
+            slot.y = this.scratchPos.y;
+            slot.z = this.scratchPos.z;
+            slot.hex = liveLedHex ?? 0xffffff;
+            slot.intensity = lightIntensity;
+          }
+        }
         if (node.ledCoreMesh && node.ledCoreMat) {
           node.ledCoreMesh.visible = ledVisual > 0.02 && !this.thermalMode;
           node.ledCoreMat.opacity = Math.min(0.95, ledVisual * 0.9) * ledTraceGain;
@@ -2424,6 +2496,19 @@ export class SimulatorScene3D {
         );
         this.fxRoot.add(puff);
         this.smokePuffs.push({ mesh: puff, velY: 0.55 + Math.random() * 0.35, life: 0, maxLife: 1.4 });
+      }
+    }
+
+    // Flush pooled PointLights (constant NUM_POINT_LIGHTS across the whole session)
+    for (let i = 0; i < this.LED_LIGHT_POOL_SIZE; i++) {
+      const pt = this.ledLightPool[i];
+      if (i < activeLightCount) {
+        const slot = this.ledLightSlots[i];
+        pt.position.set(slot.x, slot.y, slot.z);
+        pt.color.setHex(slot.hex);
+        pt.intensity = slot.intensity;
+      } else {
+        pt.intensity = 0;
       }
     }
 

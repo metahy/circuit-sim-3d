@@ -86,7 +86,7 @@ export interface Comp3DNode {
   ledGlowSprite?: THREE.Sprite;
   ledBaseHex?: number;
   ledOffHex?: number;
-  ledLight?: THREE.PointLight;
+  ledLightLocalPos?: THREE.Vector3;
   switchActuator?: THREE.Object3D;
   buttonPlunger?: THREE.Object3D;
   buttonPlungerBaseY?: number;
@@ -521,10 +521,11 @@ function buildHeatsinkTabGeo(w: number, h: number, thick: number): THREE.BufferG
     bevelThickness: 0.006,
     bevelSize: 0.006,
     bevelSegments: 1,
-    curveSegments: 10
+    curveSegments: 12
   });
   g.translate(0, 0, -thick * 0.5);
-  return toCreasedNormals(g, Math.PI * 0.38);
+  // Keep 45° chamfered flat plate faces crisp (no diagonal specular warping) while smoothing the 30° circular hole wall
+  return toCreasedNormals(g, Math.PI * 0.21);
 }
 
 /** Laser-etched TO-220 LM7805 front silkscreen texture */
@@ -877,8 +878,8 @@ function buildLedDomeLatheGeo(rFlange: number, rDome: number, flangeH: number, c
   return new THREE.LatheGeometry(pts, 22);
 }
 
-/** Electrolytic capacitor sleeve texture with built-in white negative polarity stripe aligned to +Z (u=0/1)! */
-function createElectrolyticCapTexture(shortName: string): THREE.CanvasTexture {
+/** Electrolytic capacitor sleeve texture with white negative stripe + downward arrows aligned to +Z (u=0/1)! */
+function createElectrolyticCapTexture(shortName: string, maxVoltage = 16): THREE.CanvasTexture {
   const w = 256;
   const h = 128;
   const c = document.createElement('canvas');
@@ -889,28 +890,45 @@ function createElectrolyticCapTexture(shortName: string): THREE.CanvasTexture {
   ctx.fillStyle = '#0f172a';
   ctx.fillRect(0, 0, w, h);
 
-  // White negative stripe centered right at u=0 / u=1 (+Z facing the negative lead!)
-  const stripeHalfW = Math.round(w * 0.055);
-  ctx.fillStyle = '#f8fafc';
+  // White/silver negative polarity stripe centered right at u=0 / u=1 (+Z facing the negative lead!)
+  const stripeHalfW = Math.round(w * 0.072);
+  ctx.fillStyle = '#f1f5f9';
   ctx.fillRect(0, 0, stripeHalfW, h);
   ctx.fillRect(w - stripeHalfW, 0, stripeHalfW, h);
 
-  // Dark minus dashes down the negative stripe seam
+  // Bold dark minus signs + downward arrows pointing straight to the negative lead across the u=0/1 seam
   ctx.fillStyle = '#0f172a';
-  for (const frac of [0.24, 0.5, 0.76]) {
-    ctx.fillRect(0, h * frac - 4, stripeHalfW * 0.55, 8);
-    ctx.fillRect(w - stripeHalfW * 0.55, h * frac - 4, stripeHalfW * 0.55, 8);
+  const dashHalfW = Math.round(stripeHalfW * 0.62);
+  for (const frac of [0.22, 0.52]) {
+    ctx.fillRect(0, h * frac - 4, dashHalfW, 8);
+    ctx.fillRect(w - dashHalfW, h * frac - 4, dashHalfW, 8);
   }
+  const aw = Math.round(stripeHalfW * 0.58);
+  const ayTop = Math.round(h * 0.72);
+  const ayBot = Math.round(h * 0.88);
+  ctx.beginPath();
+  ctx.moveTo(0, ayTop);
+  ctx.lineTo(aw, ayTop);
+  ctx.lineTo(0, ayBot);
+  ctx.closePath();
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(w, ayTop);
+  ctx.lineTo(w - aw, ayTop);
+  ctx.lineTo(w, ayBot);
+  ctx.closePath();
+  ctx.fill();
 
-  // Crisp capacitance label on the opposite face (u=0.5)
+  // Crisp electrical rating on the opposite face (u=0.5, -Z positive side — never print negative label here!)
+  const capLabel = shortName.replace(/\s*电容$/, '');
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#fbbf24';
-  ctx.font = 'bold 28px monospace';
-  ctx.fillText(shortName, w * 0.5, h * 0.38);
+  ctx.font = 'bold 30px monospace';
+  ctx.fillText(capLabel, w * 0.5, h * 0.36);
   ctx.fillStyle = '#cbd5e1';
   ctx.font = '600 18px monospace';
-  ctx.fillText('— 负极', w * 0.5, h * 0.68);
+  ctx.fillText(`${maxVoltage}V 105°C`, w * 0.5, h * 0.68);
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -1515,7 +1533,7 @@ export function buildComponentNode(
   let ledGlowSprite: THREE.Sprite | undefined;
   let ledBaseHex: number | undefined;
   let ledOffHex: number | undefined;
-  let ledLight: THREE.PointLight | undefined;
+  let ledLightLocalPos: THREE.Vector3 | undefined;
   let switchActuator: THREE.Object3D | undefined;
   let buttonPlunger: THREE.Object3D | undefined;
   let buttonPlungerBaseY: number | undefined;
@@ -2305,8 +2323,8 @@ export function buildComponentNode(
       // Refined radial electrolytic can: single-shell LatheGeometry with rolled neck crimp groove + stamped K-vent aluminum top!
       const r = spec.size.w * 0.5;
       const canH = spec.size.h - pinTopY;
-      const capTex = getCachedTex(assets, `ecap-tex:${spec.shortName}`, () =>
-        createElectrolyticCapTexture(spec.shortName)
+      const capTex = getCachedTex(assets, `ecap-tex:${spec.shortName}:${spec.maxVoltage ?? 16}`, () =>
+        createElectrolyticCapTexture(spec.shortName, spec.maxVoltage ?? 16)
       );
       const topTex = getCachedTex(assets, 'ecap-top-vent', createElecCapTopTexture);
       const canGeo = getCachedGeo(assets, `ecap-lathe:${r.toFixed(3)}:${canH.toFixed(3)}`, () =>
@@ -2406,11 +2424,6 @@ export function buildComponentNode(
     );
     cathMark.position.set(bcX + rFlange - 0.015, pinTopY + flangeH * 0.5, bcZ);
     trackBody(cathMark, false);
-
-    // Stronger local PointLight casting a real colored pool onto the white breadboard when lit!
-    ledLight = new THREE.PointLight(ledBaseHex, 0, 4.4, 1.45);
-    ledLight.position.set(bcX, pinTopY + flangeH + cylH + 0.16, bcZ);
-    group.add(ledLight);
   } else if (spec.kind === 'motor') {
     const is280 = spec.modelId === 'motor-280';
     const canLen = is280 ? 1.46 : 1.14;
@@ -2595,7 +2608,8 @@ export function buildComponentNode(
         bevelSegments: 2
       });
       g.rotateX(-Math.PI / 2);
-      return toCreasedNormals(g, Math.PI * 0.38);
+      // Straight-edged acrylic deck with cutouts: keep flat top/bottom faces crisp without diagonal normal blending
+      return g;
     });
     const deck = new THREE.Mesh(
       deckGeo,
@@ -2650,10 +2664,11 @@ export function buildComponentNode(
         bevelThickness: 0.01,
         bevelSize: 0.01,
         bevelSegments: 1,
-        curveSegments: 8
+        curveSegments: 12
       });
       g.translate(0, 0, -thick * 0.5);
-      return toCreasedNormals(g, Math.PI * 0.42);
+      // Smooth 15° outer arc & 30° axle bore while preserving crisp 45° chamfered flat plate faces
+      return toCreasedNormals(g, Math.PI * 0.21);
     });
     for (const sz of [-1, 1]) {
       const lug = new THREE.Mesh(lugGeo, lugMat);
@@ -3085,10 +3100,6 @@ export function buildComponentNode(
       new THREE.Mesh(frameGeo, new THREE.MeshStandardMaterial({ color: 0xdbeafe, metalness: 0.9, roughness: 0.2 })),
       false
     );
-
-    ledLight = new THREE.PointLight(0xffffff, 0, 4.6, 1.45);
-    ledLight.position.set(bcX, domeBaseY + flangeH + cylH + 0.16, bcZ);
-    group.add(ledLight);
   } else if (spec.kind === 'npn') {
     // Authentic TO-92 D-shaped black epoxy S8050 NPN transistor with crisp laser-etched E-B-C front face!
     const pinTopY = spec.pins[0]?.pinY ?? 0.16;
@@ -3437,6 +3448,9 @@ export function buildComponentNode(
     ledGlowSprite.visible = false;
     ledGlowSprite.renderOrder = 19;
     group.add(ledGlowSprite);
+
+    // Local emitter position consumed by SimScene's fixed PointLight pool (zero shader recompiles when placing LEDs!)
+    ledLightLocalPos = new THREE.Vector3(bcX, domeBaseY + flangeH + cylH + 0.16, bcZ);
   }
 
   // Add acoustic sound-wave ripple rings AFTER bodyMeshes traversal so they stay vivid even in X-Ray
@@ -3535,7 +3549,7 @@ export function buildComponentNode(
     ledGlowSprite,
     ledBaseHex,
     ledOffHex,
-    ledLight,
+    ledLightLocalPos,
     switchActuator,
     buttonPlunger,
     buttonPlungerBaseY,

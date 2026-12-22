@@ -1,6 +1,16 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import {
+  WORKBENCH_COLS,
+  WORKBENCH_D,
+  WORKBENCH_HALF_D,
+  WORKBENCH_HALF_W,
+  WORKBENCH_ROWS,
+  WORKBENCH_W
+} from './catalog';
 import { StudioTheme } from './types';
+
+const KEY_LIGHT_OFFSET = new THREE.Vector3(10, 22, 14);
 
 function createDeskMatTexture(innerHex: string, midHex: string, outerHex: string): THREE.CanvasTexture {
   const c = document.createElement('canvas');
@@ -18,16 +28,70 @@ function createDeskMatTexture(innerHex: string, midHex: string, outerHex: string
   return tex;
 }
 
-function createDeskGrid(centerColor: number, gridColor: number, opacity: number): THREE.GridHelper {
-  const grid = new THREE.GridHelper(64, 80, centerColor, gridColor);
-  grid.position.y = 0.003;
-  const mats = Array.isArray(grid.material) ? grid.material : [grid.material];
-  for (const m of mats) {
-    m.transparent = true;
-    m.opacity = opacity;
-    m.depthWrite = false;
+/**
+ * Build a crisp rectangular grid aligned 1:1 with the workbench bounds (cols × rows) plus an outer perimeter frame.
+ * Used identically for the desk (Layer 1) and elevated workplanes (Layer 2 & Layer 3) so all 3 tiers match vertically!
+ */
+export function buildWorkbenchGrid(
+  centerColor: number,
+  gridColor: number,
+  borderColor: number,
+  opacity: number,
+  borderOpacity = Math.min(0.9, opacity + 0.22)
+): THREE.Group {
+  const hw = WORKBENCH_HALF_W;
+  const hd = WORKBENCH_HALF_D;
+  const stepX = WORKBENCH_W / WORKBENCH_COLS;
+  const stepZ = WORKBENCH_D / WORKBENCH_ROWS;
+  const halfCol = WORKBENCH_COLS / 2;
+  const halfRow = WORKBENCH_ROWS / 2;
+
+  const cCenter = new THREE.Color(centerColor);
+  const cGrid = new THREE.Color(gridColor);
+  const pts: number[] = [];
+  const cols: number[] = [];
+
+  const pushSeg = (x1: number, z1: number, x2: number, z2: number, color: THREE.Color) => {
+    pts.push(x1, 0, z1, x2, 0, z2);
+    cols.push(color.r, color.g, color.b, color.r, color.g, color.b);
+  };
+
+  for (let i = 1; i < WORKBENCH_COLS; i++) {
+    const x = -hw + i * stepX;
+    pushSeg(x, -hd, x, hd, i === halfCol ? cCenter : cGrid);
   }
-  return grid;
+  for (let j = 1; j < WORKBENCH_ROWS; j++) {
+    const z = -hd + j * stepZ;
+    pushSeg(-hw, z, hw, z, j === halfRow ? cCenter : cGrid);
+  }
+
+  const gridGeo = new THREE.BufferGeometry();
+  gridGeo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  gridGeo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+  const gridMat = new THREE.LineBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity,
+    depthWrite: false
+  });
+  const gridLines = new THREE.LineSegments(gridGeo, gridMat);
+
+  const borderGeo = new THREE.BufferGeometry();
+  borderGeo.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute([-hw, 0, -hd, hw, 0, -hd, hw, 0, hd, -hw, 0, hd], 3)
+  );
+  const borderMat = new THREE.LineBasicMaterial({
+    color: borderColor,
+    transparent: true,
+    opacity: borderOpacity,
+    depthWrite: false
+  });
+  const borderLoop = new THREE.LineLoop(borderGeo, borderMat);
+
+  const group = new THREE.Group();
+  group.add(gridLines, borderLoop);
+  return group;
 }
 
 /**
@@ -47,8 +111,8 @@ export class StudioEnvironment {
   private deskMat: THREE.MeshStandardMaterial;
   private deskTexDark: THREE.CanvasTexture;
   private deskTexLight: THREE.CanvasTexture;
-  private deskGridDark: THREE.GridHelper;
-  private deskGridLight: THREE.GridHelper;
+  private deskGridDark: THREE.Group;
+  private deskGridLight: THREE.Group;
 
   private readonly hemiGroundDarkTop = new THREE.Color(0x334155);
   private readonly hemiGroundDarkBottom = new THREE.Color(0xcbd5e1);
@@ -71,21 +135,22 @@ export class StudioEnvironment {
     scene.add(this.hemiLight);
 
     this.keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
-    this.keyLight.position.set(10, 22, 14);
+    this.keyLight.position.copy(KEY_LIGHT_OFFSET);
     this.keyLight.castShadow = true;
     this.keyLight.shadow.mapSize.set(2048, 2048);
+    // Crisp ±24 shadow frustum that follows the orbit target (see updateShadowFocus) instead of stretching over the whole desk
     this.keyLight.shadow.camera.left = -24;
     this.keyLight.shadow.camera.right = 24;
     this.keyLight.shadow.camera.top = 24;
     this.keyLight.shadow.camera.bottom = -24;
     this.keyLight.shadow.bias = -0.0005;
-    scene.add(this.keyLight);
+    scene.add(this.keyLight, this.keyLight.target);
 
     this.fillLight = new THREE.DirectionalLight(0x93c5fd, 0.45);
     this.fillLight.position.set(-12, 11, -10);
     scene.add(this.fillLight);
 
-    // Matte silicone ESD workbench mat (dark) & pearl-gray CAD studio mat (light)
+    // Matte silicone ESD workbench mat (dark) & pearl-gray CAD studio mat (light), sized 1:1 to WORKBENCH_W × WORKBENCH_D
     this.deskTexDark = createDeskMatTexture('#1e2a3b', '#152030', '#111a28');
     this.deskTexLight = createDeskMatTexture('#e6edf5', '#d9e3ef', '#c8d4e3');
     this.deskMat = new THREE.MeshStandardMaterial({
@@ -94,13 +159,15 @@ export class StudioEnvironment {
       metalness: 0.0,
       envMapIntensity: 0.12
     });
-    this.deskMesh = new THREE.Mesh(new THREE.PlaneGeometry(72, 54), this.deskMat);
+    this.deskMesh = new THREE.Mesh(new THREE.PlaneGeometry(WORKBENCH_W, WORKBENCH_D), this.deskMat);
     this.deskMesh.rotation.x = -Math.PI / 2;
     this.deskMesh.receiveShadow = true;
     scene.add(this.deskMesh);
 
-    this.deskGridDark = createDeskGrid(0x2d435f, 0x1e2e44, 0.52);
-    this.deskGridLight = createDeskGrid(0x94a3b8, 0xb8c5d6, 0.65);
+    this.deskGridDark = buildWorkbenchGrid(0x38587a, 0x22344d, 0x38bdf8, 0.54, 0.42);
+    this.deskGridDark.position.y = 0.003;
+    this.deskGridLight = buildWorkbenchGrid(0x64748b, 0x9fb0c5, 0x475569, 0.58, 0.52);
+    this.deskGridLight.position.y = 0.003;
     this.deskGridLight.visible = false;
     scene.add(this.deskGridDark, this.deskGridLight);
 
@@ -112,7 +179,8 @@ export class StudioEnvironment {
     const isLight = theme === 'light';
     const bgHex = isLight ? 0xc8d4e3 : 0x111a28;
     this.scene.background = new THREE.Color(bgHex);
-    this.scene.fog = new THREE.FogExp2(bgHex, isLight ? 0.0095 : 0.011);
+    // Gentle distance fog so zooming out to inspect the entire workbench in top view stays crystal clear!
+    this.scene.fog = new THREE.FogExp2(bgHex, isLight ? 0.0024 : 0.0028);
     this.scene.environmentIntensity = isLight ? 0.65 : 0.42;
     this.renderer.toneMappingExposure = isLight ? 1.0 : 1.02;
 
@@ -136,5 +204,15 @@ export class StudioEnvironment {
     const gBot = this.theme === 'light' ? this.hemiGroundLightBottom : this.hemiGroundDarkBottom;
     this.hemiLight.groundColor.copy(gTop).lerp(gBot, underT);
     this.hemiLight.intensity = (this.theme === 'light' ? 0.85 : 0.62) + underT * 0.35;
+  }
+
+  /** Re-center the key-light shadow frustum on the orbit target (snapped to 1 unit so shadows never shimmer) */
+  updateShadowFocus(target: THREE.Vector3) {
+    const fx = Math.round(target.x);
+    const fz = Math.round(target.z);
+    const lt = this.keyLight.target.position;
+    if (lt.x === fx && lt.z === fz) return;
+    lt.set(fx, 0, fz);
+    this.keyLight.position.set(fx + KEY_LIGHT_OFFSET.x, KEY_LIGHT_OFFSET.y, fz + KEY_LIGHT_OFFSET.z);
   }
 }

@@ -317,20 +317,55 @@ export function renderPalettePanel(
       );
       if (items.length === 0) continue;
 
+      const monoLeds = cat.id === 'indicator' ? items.filter((item) => item.kind === 'led') : [];
+      const regularItems = monoLeds.length > 0 ? items.filter((item) => item.kind !== 'led') : items;
       // Multi-item categories (including 400 + 830 breadboards!) use crisp 2-col cards; single search hits stay full-width
-      const useGrid = items.length >= 2;
+      const useGrid = regularItems.length >= 2;
 
       domainSections.push(
         buildCollapsibleCategory(`cat:${cat.id}`, cat.icon, cat.label, items.length, useGrid, (wrap) => {
-          for (const item of items) {
+          if (monoLeds.length > 0) {
+            const strip = document.createElement('div');
+            strip.className = 'pal-led-strip';
+            strip.innerHTML = `
+              <span class="pal-led-strip-meta">
+                <span class="pal-name">5mm LED</span>
+                <span class="pal-badge">拖色块放置</span>
+              </span>
+              <div class="pal-led-swatches"></div>
+            `;
+            const swWrap = strip.querySelector('.pal-led-swatches') as HTMLElement;
+            const ledSwatchColors: Record<string, string> = {
+              'led-red': '#ef4444',
+              'led-green': '#22c55e',
+              'led-blue': '#3b82f6'
+            };
+            for (const led of monoLeds) {
+              const sw = document.createElement('button');
+              sw.type = 'button';
+              sw.className = 'pal-led-swatch';
+              const hex =
+                ledSwatchColors[led.modelId] ??
+                `#${(led.ledColor ?? 0xef4444).toString(16).padStart(6, '0')}`;
+              sw.style.setProperty('--led-c', hex);
+              sw.setAttribute('aria-label', led.name);
+              attachHoverTip(sw, () => renderPartTooltipHtml(led, cat.label, cat.icon));
+              sw.addEventListener('pointerdown', (e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                hidePaletteTooltip();
+                cb.onStartDragPart(led.modelId, e);
+              });
+              swWrap.appendChild(sw);
+            }
+            wrap.appendChild(strip);
+          }
+
+          for (const item of regularItems) {
             const card = document.createElement('div');
             card.className = `pal-item${useGrid ? ' is-compact' : ''}`;
-            const colorDot =
-              item.kind === 'led' && item.ledColor !== undefined
-                ? `<span class="pal-led-dot" style="background:#${item.ledColor.toString(16).padStart(6, '0')}"></span>`
-                : '';
             card.innerHTML = `
-              <span class="pal-item-top">${colorDot}<span class="pal-name">${escapeHtml(item.shortName)}</span></span>
+              <span class="pal-item-top"><span class="pal-name">${escapeHtml(item.shortName)}</span></span>
               <span class="pal-badge">${escapeHtml(item.specBadge)}</span>
             `;
             attachHoverTip(card, () => renderPartTooltipHtml(item, cat.label, cat.icon));

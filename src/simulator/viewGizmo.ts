@@ -128,7 +128,9 @@ export class ViewOrientationGizmo {
     this.homeBtn.type = 'button';
     this.homeBtn.className = 'vg-home-btn';
     this.homeBtn.title = '复位默认 3D 视角（也可双击导航球）';
-    this.homeBtn.textContent = '⌂';
+    // Inline SVG house icon: geometrically centered (a text glyph like '⌂' sits off-center depending on the font)
+    this.homeBtn.innerHTML =
+      '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M2.5 7.6 8 3l5.5 4.6M4.2 6.5V13h7.6V6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     this.homeBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       cb.onResetIso();

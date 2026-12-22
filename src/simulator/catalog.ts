@@ -9,6 +9,14 @@ import { SimCategory, SimDomain, SimPartCatalogItem, WirePaletteItem } from './t
 export const PITCH = 0.28;
 /** Vertical elevation step between Layer 1 (0), Layer 2 (1.6) and Layer 3 (3.2) */
 export const LAYER_HEIGHT = 1.6;
+/** Unified workbench: 72 × 54 major cells (each 4×PITCH = 1.12 -> 80.64 × 60.48, 4:3), fits 4 × 10 = 40 MB-102 830-hole boards */
+export const WORKBENCH_CELL = PITCH * 4;
+export const WORKBENCH_COLS = 72;
+export const WORKBENCH_ROWS = 54;
+export const WORKBENCH_W = WORKBENCH_COLS * WORKBENCH_CELL;
+export const WORKBENCH_D = WORKBENCH_ROWS * WORKBENCH_CELL;
+export const WORKBENCH_HALF_W = WORKBENCH_W * 0.5;
+export const WORKBENCH_HALF_D = WORKBENCH_D * 0.5;
 
 export const DOMAIN_META: { id: SimDomain; label: string; icon: string }[] = [
   { id: 'circuit', label: '电子电路', icon: '⚡' },
