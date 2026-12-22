@@ -34,7 +34,6 @@ import {
   getCarrierDimensions,
   getChassisLayout,
   getGearHubLocalY,
-  getGearOuterRadius,
   getGearTeeth,
   WHEEL_HUB_Y
 } from './drivetrain';
@@ -42,7 +41,7 @@ import { CircuitMNASolver } from './mnaSolver';
 import { SIM_PRESETS } from './presets';
 import {
   cloneSnapshot,
-  computeNextUidCounter,
+  getMaxUidSuffix,
   loadAutosave,
   parseAndValidateProject,
   saveAutosave,
@@ -50,6 +49,7 @@ import {
 } from './projectStorage';
 import { SimulatorScene3D } from './simScene';
 import { ViewOrientationGizmo } from './viewGizmo';
+import { getCompFootprintXZ, getNewPlacementError, isWithinWorkbench } from './workbench';
 import {
   PlacementAidState,
   PlacementAlignGuide,
@@ -85,7 +85,7 @@ type ResolvedTarget = {
 };
 
 type CarrierRiderSnapshot = {
-  uid: string;
+  component: SimComponentInstance;
   origX: number;
   origY: number;
   origZ: number;
@@ -115,7 +115,8 @@ type InteractionState =
       shiftAnchor: { x: number; z: number } | null;
       downTime: number;
       holdRevealed: boolean;
-      moved: boolean;
+      beforeMove: SimProjectSnapshot | null;
+      geometryDirty: boolean;
       hasConflict: boolean;
       isOverHoleless: boolean;
     }
@@ -138,6 +139,13 @@ type InteractionState =
     };
 
 let state: InteractionState = { kind: 'edit-idle' };
+let topOrbitDrag: {
+  pointerId: number;
+  x: number;
+  y: number;
+  radiansPerPixel: number;
+  pitchSign: -1 | 0 | 1;
+} | null = null;
 
 // Circuit Document & Undo/Redo History
 let components: SimComponentInstance[] = [];
@@ -145,10 +153,13 @@ let wires: SimWireInstance[] = [];
 const undoStack: SimProjectSnapshot[] = [];
 const redoStack: SimProjectSnapshot[] = [];
 let autosaveTimer: number | null = null;
+let pendingAutosave: SimProjectSnapshot | null = null;
 let suppressAutosave = false;
+let projectReader: FileReader | null = null;
 
 // Ephemeral Play-mode physical controls (momentary button hold, rotary pot/LDR drag & YK04 button hold)
 let activePlayButtonUid: string | null = null;
+let activeInspectorButton: { component: SimComponentInstance; previous: boolean | undefined } | null = null;
 let activePlayPotDrag: { compUid: string; startX: number; startPct: number; moved: boolean } | null = null;
 let activePlayRfHold: { compUid: string; ch: number } | null = null;
 
@@ -236,25 +247,53 @@ function applyShiftAxisLock(
 }
 
 let uidCounter = 100;
-const nextUid = (prefix: string) => `${prefix}_${++uidCounter}`;
+function nextUid(prefix: string): string {
+  let uid: string;
+  do {
+    if (uidCounter >= Number.MAX_SAFE_INTEGER) uidCounter = 100;
+    uid = `${prefix}_${++uidCounter}`;
+  } while (components.some((item) => item.uid === uid) || wires.some((item) => item.uid === uid));
+  return uid;
+}
 
 function syncHistoryButtons() {
   const isReadOnly = !isEditFamily();
-  btnUndo.disabled = isReadOnly || undoStack.length === 0;
+  const canCancelDrag = state.kind === 'dragging-comp' && state.beforeMove !== null;
+  btnUndo.disabled = isReadOnly || (undoStack.length === 0 && !canCancelDrag);
   if (btnRedo) btnRedo.disabled = isReadOnly || redoStack.length === 0;
 }
 
-function scheduleAutosave() {
+function scheduleAutosave(customValueChanged?: SimComponentInstance) {
   if (suppressAutosave) return;
   if (autosaveTimer !== null) window.clearTimeout(autosaveTimer);
-  autosaveTimer = window.setTimeout(() => {
-    autosaveTimer = null;
-    saveAutosave({ components, wires });
-  }, 350);
+  const savedComponent = customValueChanged && pendingAutosave?.components.find((item) => item.uid === customValueChanged.uid);
+  if (savedComponent && customValueChanged) {
+    savedComponent.customValue = customValueChanged.customValue;
+  } else {
+    pendingAutosave = cloneSnapshot(getCommittedProject());
+  }
+  autosaveTimer = window.setTimeout(flushAutosave, 350);
 }
 
-function pushUndo() {
-  undoStack.push(cloneSnapshot({ components, wires }));
+function flushAutosave() {
+  if (autosaveTimer !== null) window.clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+  if (pendingAutosave && saveAutosave(pendingAutosave)) pendingAutosave = null;
+}
+
+window.addEventListener('pagehide', flushAutosave);
+
+function getCommittedProject(): SimProjectSnapshot {
+  if (state.kind === 'dragging-comp' && state.beforeMove) return state.beforeMove;
+  if (activeInspectorButton) {
+    const { component, previous } = activeInspectorButton;
+    return { components: components.map((item) => item === component ? { ...item, switchClosed: previous } : item), wires };
+  }
+  return { components, wires };
+}
+
+function pushUndo(snapshot = cloneSnapshot(getCommittedProject())) {
+  undoStack.push(snapshot);
   if (undoStack.length > 40) undoStack.shift();
   redoStack.length = 0;
   syncHistoryButtons();
@@ -369,11 +408,17 @@ function syncPanelLayout() {
 }
 
 function releasePlayControls() {
+  if (activeInspectorButton) {
+    const { component, previous } = activeInspectorButton;
+    activeInspectorButton = null;
+    component.switchClosed = previous;
+    stepSimulation(0.016);
+  }
   if (activePlayButtonUid) {
     const comp = components.find((c) => c.uid === activePlayButtonUid);
     if (comp) {
       comp.switchClosed = false;
-      lastSimResult = solver.step(0.016, running, components, wires);
+      stepSimulation(0.016);
     }
     activePlayButtonUid = null;
   }
@@ -381,7 +426,7 @@ function releasePlayControls() {
     const rf = components.find((c) => c.uid === activePlayRfHold!.compUid);
     if (rf) {
       rf.customValue = (Math.round(rf.customValue ?? 0) & 0x0f) & ~(1 << activePlayRfHold.ch);
-      lastSimResult = solver.step(0.016, running, components, wires);
+      stepSimulation(0.016);
     }
     activePlayRfHold = null;
   }
@@ -482,7 +527,7 @@ function collectCarrierRiders(root: SimComponentInstance): CarrierRiderSnapshot[
         const onOtherBoard = plugged.some((p) => p.board !== null && p.board.uid !== carrier.uid);
         if (onThisBoard && !onOtherBoard) {
           visited.add(c.uid);
-          riders.push({ uid: c.uid, origX: c.x, origY: c.y ?? 0, origZ: c.z, origRotQuarter: c.rotQuarter });
+          riders.push({ component: c, origX: c.x, origY: c.y ?? 0, origZ: c.z, origRotQuarter: c.rotQuarter });
         }
       }
     } else if (cSpec.deckSurfaceY !== undefined) {
@@ -499,7 +544,7 @@ function collectCarrierRiders(root: SimComponentInstance): CarrierRiderSnapshot[
         if (Math.abs((c.y ?? 0) - surfY) > 0.09) continue;
         if (Math.abs(c.x - carrier.x) <= hw && Math.abs(c.z - carrier.z) <= hd) {
           visited.add(c.uid);
-          riders.push({ uid: c.uid, origX: c.x, origY: c.y ?? 0, origZ: c.z, origRotQuarter: c.rotQuarter });
+          riders.push({ component: c, origX: c.x, origY: c.y ?? 0, origZ: c.z, origRotQuarter: c.rotQuarter });
           if (spec.kind === 'breadboard' || spec.deckSurfaceY !== undefined) {
             queue.push(c);
           }
@@ -519,8 +564,7 @@ function applyCarrierRigidTransform(
   if (riders.length === 0) return;
   const dRot = (((newPose.rotQuarter - oldPose.rotQuarter) % 4) + 4) % 4;
   for (const r of riders) {
-    const c = components.find((item) => item.uid === r.uid);
-    if (!c) continue;
+    const c = r.component;
     const dx = r.origX - oldPose.x;
     const dz = r.origZ - oldPose.z;
     const dy = r.origY - oldPose.y;
@@ -532,15 +576,31 @@ function applyCarrierRigidTransform(
   }
 }
 
-function restoreCarrierRiders(riders: CarrierRiderSnapshot[]) {
-  for (const r of riders) {
-    const c = components.find((item) => item.uid === r.uid);
-    if (!c) continue;
-    c.x = r.origX;
-    c.y = r.origY;
-    c.z = r.origZ;
-    c.rotQuarter = r.origRotQuarter;
+function commitComponentPose(
+  comp: SimComponentInstance,
+  pose: { x: number; y: number; z: number; rotQuarter: number },
+  riders: CarrierRiderSnapshot[]
+): boolean {
+  const oldPose = { x: comp.x, y: comp.y, z: comp.z, rotQuarter: comp.rotQuarter };
+  if (oldPose.x === pose.x && (oldPose.y ?? 0) === pose.y && oldPose.z === pose.z &&
+      oldPose.rotQuarter === pose.rotQuarter) return false;
+  const before = cloneSnapshot({ components, wires });
+  const carrier = riders.length > 0 || getCatalogItem(comp.modelId).kind === 'breadboard';
+  Object.assign(comp, pose);
+  applyCarrierRigidTransform(riders, { ...oldPose, y: oldPose.y ?? 0 }, pose);
+  const error = carrier ? getNewPlacementError(before, { components, wires }) : undefined;
+  if (error) {
+    Object.assign(comp, oldPose);
+    for (const rider of riders) {
+      const { component, origX, origY, origZ, origRotQuarter } = rider;
+      Object.assign(component, { x: origX, y: origY, z: origZ, rotQuarter: origRotQuarter });
+    }
+    statusModeEl.textContent = `⛔ ${error}`;
+    return false;
   }
+  pushUndo(before);
+  rebuildScene();
+  return true;
 }
 
 function tryRotateComponent(comp: SimComponentInstance) {
@@ -561,36 +621,23 @@ function tryRotateComponent(comp: SimComponentInstance) {
     statusModeEl.textContent = `⛔ 旋转后无法落脚（${check.conflictMessage}），请先挪到空位再旋转`;
     return;
   }
-  pushUndo();
-  comp.x = clamped.x;
-  comp.z = clamped.z;
-  comp.rotQuarter = nextRot;
-  if (riders.length > 0) {
-    applyCarrierRigidTransform(riders, oldPose, { x: comp.x, y: comp.y ?? 0, z: comp.z, rotQuarter: nextRot });
+  if (commitComponentPose(comp, { x: clamped.x, y: oldPose.y, z: clamped.z, rotQuarter: nextRot }, riders) &&
+      riders.length > 0) {
     statusModeEl.textContent = `已旋转【${getCatalogItem(comp.modelId).shortName}】（已同步旋转 ${riders.length} 个承载元件）`;
   }
-  rebuildScene();
 }
 
 function tryChangeElevation(comp: SimComponentInstance, targetY: number) {
   const clampedY = Math.max(0, Math.min(2 * LAYER_HEIGHT, targetY));
   const riders = collectCarrierRiders(comp);
-  const riderUidSet = riders.length > 0 ? new Set(riders.map((r) => r.uid)) : undefined;
+  const riderUidSet = riders.length > 0 ? new Set(riders.map((r) => r.component.uid)) : undefined;
   const pos = computeSnappedPlacement(comp.modelId, comp.x, comp.z, clampedY, comp.uid, comp.rotQuarter, null, riderUidSet);
   const check = checkCompPinOccupancy(comp.modelId, pos.x, pos.y, pos.z, comp.rotQuarter, comp.uid);
   if (check.hasConflict) {
     statusModeEl.textContent = `⛔ 切换层级后无法落脚（${check.conflictMessage}）`;
     return;
   }
-  const oldPose = { x: comp.x, y: comp.y ?? 0, z: comp.z, rotQuarter: comp.rotQuarter };
-  pushUndo();
-  comp.x = pos.x;
-  comp.y = pos.y;
-  comp.z = pos.z;
-  if (riders.length > 0) {
-    applyCarrierRigidTransform(riders, oldPose, { x: comp.x, y: comp.y ?? 0, z: comp.z, rotQuarter: comp.rotQuarter });
-  }
-  rebuildScene();
+  if (!commitComponentPose(comp, { x: pos.x, y: pos.y, z: pos.z, rotQuarter: comp.rotQuarter }, riders)) return;
   const layerNum = Math.round(pos.y / LAYER_HEIGHT) + 1;
   statusModeEl.textContent = `已将【${getCatalogItem(comp.modelId).shortName}】移至第 ${layerNum} 层（Y=${pos.y.toFixed(2)}）${riders.length > 0 ? `，已同步移动 ${riders.length} 个承载元件` : ''}`;
 }
@@ -706,52 +753,81 @@ function syncInspectorUI() {
     {
       getPluggedHoles: getComponentPluggedHoles,
       onToggleSwitch: (comp) => {
+        if (!isEditFamily() || state.kind === 'dragging-comp') return;
         const isBtn = getCatalogItem(comp.modelId).kind === 'button';
         comp.switchClosed = isBtn ? !(comp.switchClosed === true) : !(comp.switchClosed !== false);
-        lastSimResult = solver.step(0.016, running, components, wires);
+        stepSimulation(0.016);
         scheduleAutosave();
         syncInspectorUI();
       },
       onSetButtonPressed: (comp, pressed) => {
-        buzzerAudio.unlock();
-        comp.switchClosed = pressed;
-        lastSimResult = solver.step(0.016, running, components, wires);
-        syncInspectorUI();
+        if (pressed) {
+          if (!isEditFamily() || state.kind === 'dragging-comp' || activeInspectorButton) return;
+          buzzerAudio.unlock();
+          activeInspectorButton = { component: comp, previous: comp.switchClosed };
+          comp.switchClosed = true;
+        } else {
+          if (activeInspectorButton?.component !== comp) return;
+          comp.switchClosed = activeInspectorButton.previous;
+          activeInspectorButton = null;
+        }
+        stepSimulation(0.016);
       },
       onToggleStall: (comp) => {
+        if (!isEditFamily() || state.kind === 'dragging-comp') return;
         comp.stalled = !comp.stalled;
-        lastSimResult = solver.step(0.016, running, components, wires);
+        stepSimulation(0.016);
         scheduleAutosave();
         syncInspectorUI();
       },
       onChangeCustomValue: (comp, value, recordUndo = true, persist = true) => {
-        if (recordUndo && isEditFamily()) pushUndo();
-        comp.customValue = value;
+        if (persist && (!isEditFamily() || state.kind === 'dragging-comp')) return;
+        if (comp.customValue === value) return;
         const spec = getCatalogItem(comp.modelId);
+        if ((spec.kind === 'gear' || spec.kind === 'axle') && !isWithinWorkbench({ ...comp, customValue: value })) {
+          statusModeEl.textContent = '⛔ 调整尺寸后将超出工作台，请先移动元器件。';
+          syncInspectorUI();
+          return;
+        }
+        if (recordUndo) pushUndo();
+        comp.customValue = value;
         if (spec.kind === 'battery' || spec.kind === 'gear' || spec.kind === 'axle' || spec.kind === 'motor') {
           rebuildScene(); // Battery voltage label, parametric spur gear, steel axle length & motor pinion update in 3D
         } else {
-          lastSimResult = solver.step(0.016, running, components, wires);
-          if (persist) scheduleAutosave();
+          stepSimulation(0.016);
+          if (persist) scheduleAutosave(comp);
           if (spec.kind !== 'potentiometer' && spec.kind !== 'ldr') syncInspectorUI();
         }
       },
       onChangeCustomSize: (comp, w, d) => {
+        if (!isEditFamily() || state.kind === 'dragging-comp') return;
         const spec = getCatalogItem(comp.modelId);
         if (spec.kind !== 'chassis' && spec.kind !== 'deck') return;
-        if (isEditFamily()) pushUndo();
-        comp.customSize = clampCarrierSizeWorld(spec.kind, w, d);
+        const customSize = clampCarrierSizeWorld(spec.kind, w, d);
+        const currentSize = getCarrierDimensions(comp);
+        if (customSize.w === currentSize.w && customSize.d === currentSize.d) return;
+        if (!isWithinWorkbench({ ...comp, customSize })) {
+          statusModeEl.textContent = '⛔ 调整尺寸后将超出工作台，请先移动载板。';
+          syncInspectorUI();
+          return;
+        }
+        pushUndo();
+        comp.customSize = customSize;
         rebuildScene();
       },
-      onChangeElevation: (comp, targetY) => tryChangeElevation(comp, targetY),
-      onRotateSelected: (comp) => tryRotateComponent(comp),
+      onChangeElevation: (comp, targetY) => {
+        if (state.kind === 'edit-idle') tryChangeElevation(comp, targetY);
+      },
+      onRotateSelected: (comp) => {
+        if (state.kind === 'edit-idle') tryRotateComponent(comp);
+      },
       onDeleteSelected: deleteSelected,
       onChangeWireTraceMode: (mode) => {
         wireTraceMode = mode;
         syncInspectorUI();
       },
       onChangeWireColor: (wire, color) => {
-        if (!isEditFamily()) return;
+        if (!isEditFamily() || state.kind === 'dragging-comp') return;
         pushUndo();
         wire.color = color;
         rebuildScene();
@@ -775,35 +851,23 @@ function syncInspectorUI() {
 function transitionTo(next: InteractionState) {
   const prevState = state;
   const prevKind = prevState.kind;
+  topOrbitDrag = null;
   releasePlayControls();
   cancelPalettePointerDrag();
   hidePaletteTooltip();
+  state = next;
 
   // Cleanly roll back an aborted component drag & always clear the temporary drag elevation plane!
   if (prevState.kind === 'dragging-comp' && next.kind !== 'dragging-comp') {
     simScene.setDragPlaneY(null);
-    if (prevState.moved) {
-      const dragged = components.find((c) => c.uid === prevState.compUid);
-      if (dragged) {
-        dragged.x = prevState.origX;
-        dragged.y = prevState.origY;
-        dragged.z = prevState.origZ;
-        dragged.rotQuarter = prevState.origRotQuarter;
-      }
-      restoreCarrierRiders(prevState.carrierRiders);
-      prevState.liftedOrigY.forEach((oldY, uid) => {
-        const c = components.find((item) => item.uid === uid);
-        if (c) c.y = oldY;
-      });
-      undoStack.pop();
+    if (prevState.beforeMove) {
+      components = prevState.beforeMove.components;
+      wires = prevState.beforeMove.wires;
       simScene.syncCircuitGeometry(components, wires);
-      lastSimResult = solver.step(0.016, running, components, wires);
       lastPinTagOwner = null;
     }
     domEl.style.cursor = 'default';
   }
-
-  state = next;
 
   // Always restore controls & clear ephemeral previews unless the new state uses them
   if (next.kind !== 'dragging-comp' && next.kind !== 'replugging') {
@@ -890,10 +954,19 @@ function enterWiringState(wireItem: WirePaletteItem) {
 
 function rebuildScene() {
   simScene.syncCircuitGeometry(components, wires);
-  lastSimResult = solver.step(0.016, running, components, wires);
+  stepSimulation(0.016);
   lastPinTagOwner = null;
   syncInspectorUI();
   scheduleAutosave();
+}
+
+function stepSimulation(dt: number) {
+  const drag = state.kind === 'dragging-comp' ? state : null;
+  // Keep the committed topology stable during previews; detach only the individual lifted part.
+  const simComponents = drag?.beforeMove?.components ?? components;
+  const detachedCompUid = drag?.beforeMove && !drag.isCarrierMove ? drag.compUid : null;
+  const detachedWireUid = state.kind === 'replugging' && state.dragStarted ? state.wireUid : null;
+  lastSimResult = solver.step(dt, running, simComponents, wires, detachedCompUid, detachedWireUid);
 }
 
 /**
@@ -938,35 +1011,6 @@ function liftAxleAndCoaxialGears(
   return true;
 }
 
-function getCompFootprintXZ(
-  modelId: string,
-  comp: Pick<SimComponentInstance, 'modelId' | 'customValue' | 'customSize'> | undefined,
-  x: number,
-  z: number,
-  rotQuarter: number
-): { cx: number; cz: number; w: number; d: number } {
-  const spec = getCatalogItem(modelId);
-  let lw = spec.size.w;
-  let ld = spec.size.d;
-  if (spec.kind === 'axle') {
-    ld = getAxleWorldLength(comp ?? { customValue: undefined });
-  } else if (spec.kind === 'gear') {
-    ld = getGearOuterRadius(getGearTeeth({ uid: '', modelId, x, z, rotQuarter, customValue: comp?.customValue })) * 2;
-  } else if (spec.kind === 'chassis' || spec.kind === 'deck') {
-    const dims = comp ? getCarrierDimensions(comp) : { w: spec.size.w, d: spec.size.d };
-    lw = dims.w;
-    ld = dims.d;
-  }
-  const odd = ((rotQuarter % 2) + 2) % 2 === 1;
-  const [rbx, rbz] = spec.bodyCenter ? rotateGridOffset(spec.bodyCenter.x, spec.bodyCenter.z, rotQuarter) : [0, 0];
-  return {
-    cx: x + rbx,
-    cz: z + rbz,
-    w: odd ? ld : lw,
-    d: odd ? lw : ld
-  };
-}
-
 /**
  * Clamp a component (plus any rigidly carried riders) strictly inside the workbench boundaries.
  * Preserves PITCH grid alignment when clamping to an edge so parts never overhang outside the desk!
@@ -989,8 +1033,7 @@ function clampPlacementToWorkbench(
   if (riders && riders.length > 0 && ridersOrigPose) {
     const dRot = (((rotQuarter - ridersOrigPose.rotQuarter) % 4) + 4) % 4;
     for (const r of riders) {
-      const rc = components.find((item) => item.uid === r.uid);
-      if (!rc) continue;
+      const rc = r.component;
       const [rdx, rdz] = rotateGridOffset(r.origX - ridersOrigPose.x, r.origZ - ridersOrigPose.z, dRot);
       const rfp = getCompFootprintXZ(rc.modelId, rc, rdx, rdz, (r.origRotQuarter + dRot) % 4);
       minRelX = Math.min(minRelX, rfp.cx - rfp.w * 0.5);
@@ -1288,7 +1331,7 @@ function computeSnappedPlacement(
   //    - Motor pinion <-> spur gear external radial meshing (exact pitch-circle separation!)
   let snappedToDrivetrain = false;
   if (!onBoard && !overHolelessBoard && axisLock === null && spec.kind === 'gear') {
-    const gearTeeth = getGearTeeth(selfComp ?? { uid: '', modelId, x, z, rotQuarter: outRotQuarter });
+    const gearTeeth = getGearTeeth({ customValue: selfComp?.customValue });
     const minGearHubY = getGearHubLocalY(gearTeeth, 0);
     for (const other of components) {
       if (other.uid === ignoreCompUid) continue;
@@ -1319,7 +1362,6 @@ function computeSnappedPlacement(
         snappedToDrivetrain = true;
         // Also check if sliding along the axle aligns coaxially with a nearby motor pinion!
         const axleMesh = findAxleGearMeshPoint(
-          modelId,
           selfComp?.customValue,
           x,
           y,
@@ -1585,7 +1627,6 @@ function computeSnappedPlacement(
 function quickPlacePart(modelId: string) {
   if (state.kind !== 'edit-idle') transitionTo({ kind: 'edit-idle' });
   const item = getCatalogItem(modelId);
-  pushUndo();
   const offset = (components.length % 5) * 0.56 - 1.12;
   const isMech = item.pins.length === 0 && item.kind !== 'breadboard';
   const defaultZ =
@@ -1612,7 +1653,7 @@ function quickPlacePart(modelId: string) {
     switchClosed: item.kind === 'switch' ? true : item.kind === 'button' ? false : undefined,
     customValue: item.kind === 'potentiometer' || item.kind === 'ldr' ? 50 : undefined
   };
-  components.push(inst);
+  if (!appendPlacedComponent(inst)) return;
   selectedCompUid = inst.uid;
   selectedWireUid = null;
   rebuildScene();
@@ -1643,9 +1684,11 @@ presetSelect.addEventListener('change', () => {
 function loadPreset(presetId: string, recordUndo = true) {
   const preset = SIM_PRESETS.find((p) => p.id === presetId);
   if (!preset) return;
-  if (recordUndo && (components.length > 0 || wires.length > 0)) {
-    pushUndo();
-  }
+  projectReader?.abort();
+  projectReader = null;
+  if (state.kind === 'dragging-comp') transitionTo({ kind: 'edit-idle' });
+  releasePlayControls();
+  if (recordUndo) pushUndo();
   const snap = preset.build();
   components = snap.components;
   wires = snap.wires;
@@ -1665,10 +1708,10 @@ function setRunning(next: boolean) {
   btnRun.classList.toggle('running', running);
   btnRun.textContent = running ? '⏹ 停止' : '▶ 运行';
   if (!running) {
-    lastSimResult = solver.step(0, false, components, wires);
+    stepSimulation(0);
     updateAlertBanner(lastSimResult);
   } else {
-    lastSimResult = solver.step(0.016, true, components, wires);
+    stepSimulation(0.016);
   }
   if (selectedCompUid || selectedWireUid) {
     updateInspectorLiveNumbers(inspContent, selectedCompUid, selectedWireUid, lastSimResult);
@@ -1682,14 +1725,13 @@ function setRunning(next: boolean) {
 
 function performUndo() {
   if (!isEditFamily()) return;
+  if (state.kind === 'dragging-comp' && state.beforeMove) {
+    transitionTo({ kind: 'edit-idle' });
+    return;
+  }
   const prev = undoStack.pop();
   if (!prev) return;
-  if (state.kind === 'dragging-comp') {
-    // Discard active drag without popping another undo entry
-    state = { kind: 'edit-idle' };
-    simScene.setDragPlaneY(null);
-    simScene.controls.enabled = true;
-  }
+  releasePlayControls();
   redoStack.push(cloneSnapshot({ components, wires }));
   if (redoStack.length > 40) redoStack.shift();
   components = prev.components;
@@ -1703,8 +1745,10 @@ function performUndo() {
 
 function performRedo() {
   if (!isEditFamily()) return;
+  if (state.kind === 'dragging-comp') transitionTo({ kind: 'edit-idle' });
   const nextSnap = redoStack.pop();
   if (!nextSnap) return;
+  releasePlayControls();
   undoStack.push(cloneSnapshot({ components, wires }));
   if (undoStack.length > 40) undoStack.shift();
   components = nextSnap.components;
@@ -1717,7 +1761,8 @@ function performRedo() {
 }
 
 function exportProjectJson() {
-  const json = serializeProject({ components, wires }, 'Circuit Sim 3D Project');
+  const snapshot = getCommittedProject();
+  const json = serializeProject(snapshot, 'Circuit Sim 3D Project');
   const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -1730,7 +1775,7 @@ function exportProjectJson() {
   a.click();
   a.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  statusModeEl.textContent = `💾 已导出电路项目（${components.length} 个元器件，${wires.length} 根导线）`;
+  statusModeEl.textContent = `💾 已导出电路项目（${snapshot.components.length} 个元器件，${snapshot.wires.length} 根导线）`;
 }
 
 function importProjectJsonText(rawText: string, fileName?: string) {
@@ -1739,12 +1784,12 @@ function importProjectJsonText(rawText: string, fileName?: string) {
     statusModeEl.textContent = `⛔ 导入失败：${res.error}`;
     return;
   }
-  if (components.length > 0 || wires.length > 0) {
-    pushUndo();
-  }
+  if (state.kind === 'dragging-comp') transitionTo({ kind: 'edit-idle' });
+  releasePlayControls();
+  pushUndo();
   components = res.snapshot.components;
   wires = res.snapshot.wires;
-  uidCounter = Math.max(uidCounter, computeNextUidCounter(components, wires));
+  uidCounter = Math.max(uidCounter, getMaxUidSuffix(components, wires));
   selectedCompUid = null;
   selectedWireUid = null;
   solver.resetAllStates();
@@ -1757,6 +1802,7 @@ function importProjectJsonText(rawText: string, fileName?: string) {
 }
 
 function deleteSelected() {
+  if (!isEditFamily() || state.kind === 'dragging-comp') return;
   if (selectedWireUid) {
     pushUndo();
     wires = wires.filter((w) => w.uid !== selectedWireUid);
@@ -1793,7 +1839,7 @@ btnToggleRight?.addEventListener('click', () => {
 btnRun.addEventListener('click', () => setRunning(!running));
 btnRepair.addEventListener('click', () => {
   solver.repairBurnedComponents();
-  lastSimResult = solver.step(0.016, running, components, wires);
+  stepSimulation(0.016);
   syncInspectorUI();
   updateAlertBanner(lastSimResult);
   statusModeEl.textContent = '已修复全部烧毁/过热元器件，可重新运行验证！';
@@ -1842,13 +1888,19 @@ btnImport?.addEventListener('click', () => {
 importFileInput?.addEventListener('change', () => {
   const file = importFileInput.files?.[0];
   if (!file) return;
+  projectReader?.abort();
   const reader = new FileReader();
+  projectReader = reader;
   reader.onload = () => {
+    if (projectReader !== reader) return;
+    projectReader = null;
     if (typeof reader.result === 'string') {
       importProjectJsonText(reader.result, file.name);
     }
   };
   reader.onerror = () => {
+    if (projectReader !== reader) return;
+    projectReader = null;
     statusModeEl.textContent = '⛔ 读取项目文件失败，请重试';
   };
   reader.readAsText(file);
@@ -1858,6 +1910,9 @@ document.addEventListener('visibilitychange', () => {
 });
 btnClear.addEventListener('click', () => {
   if (!isEditFamily()) return;
+  projectReader?.abort();
+  projectReader = null;
+  if (state.kind === 'dragging-comp') transitionTo({ kind: 'edit-idle' });
   if (components.length === 0 && wires.length === 0) return;
   pushUndo();
   components = [];
@@ -1969,6 +2024,7 @@ function resolveTargetEndpoint(
 // ============================================================================
 const domEl = simScene.renderer.domElement;
 const pointerNDC = new THREE.Vector2();
+const ORBIT_DRAG_THRESHOLD_PX = 6;
 let pointerDownScreen = { x: 0, y: 0 };
 
 function updateNDCFromClient(clientX: number, clientY: number) {
@@ -2142,6 +2198,17 @@ window.addEventListener('pointerdown', (e) => {
   }
 });
 
+function appendPlacedComponent(component: SimComponentInstance): boolean {
+  const error = getNewPlacementError({ components, wires }, { components: [...components, component], wires });
+  if (error) {
+    statusModeEl.textContent = `⛔ ${error} 请拖到空位后放置。`;
+    return false;
+  }
+  pushUndo();
+  components.push(component);
+  return true;
+}
+
 window.addEventListener('pointerup', (e) => {
   if (!palettePointerDrag) return;
   const drag = palettePointerDrag;
@@ -2183,7 +2250,6 @@ window.addEventListener('pointerup', (e) => {
     return;
   }
 
-  pushUndo();
   const inst: SimComponentInstance = {
     uid: nextUid(spec.kind),
     modelId: drag.modelId,
@@ -2194,7 +2260,7 @@ window.addEventListener('pointerup', (e) => {
     switchClosed: spec.kind === 'switch' ? true : spec.kind === 'button' ? false : undefined,
     customValue: spec.kind === 'potentiometer' || spec.kind === 'ldr' ? 50 : undefined
   };
-  components.push(inst);
+  if (!appendPlacedComponent(inst)) return;
   if (pos.liftAxle) {
     liftAxleAndCoaxialGears(pos.liftAxle.uid, pos.liftAxle.targetHubY);
   }
@@ -2287,6 +2353,23 @@ domEl.addEventListener('pointerdown', (e) => {
   pointerDownScreen = { x: e.clientX, y: e.clientY };
   updateNDCFromClient(e.clientX, e.clientY);
   const hit = simScene.raycastWorkbench(pointerNDC, components);
+  const frontCompHit = pickUnoccludedCompHit(hit, false);
+  const onSelectedBoard =
+    state.kind === 'edit-idle' && hit.boardHits[0]?.object.userData.compUid === selectedCompUid;
+  if (
+    simScene.camera instanceof THREE.OrthographicCamera &&
+    simScene.controls.enabled &&
+    e.pointerType !== 'touch' &&
+    !frontCompHit && !onSelectedBoard && hit.handleHits.length === 0 && hit.wireHits.length === 0
+  ) {
+    topOrbitDrag = {
+      pointerId: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      radiansPerPixel: (2 * Math.PI) / Math.max(1, domEl.clientHeight),
+      pitchSign: 0
+    };
+  }
 
   switch (state.kind) {
     case 'wire-focus': {
@@ -2319,13 +2402,11 @@ domEl.addEventListener('pointerdown', (e) => {
         return;
       }
 
-      const directHit = pickUnoccludedCompHit(hit, false);
-      const directCompUid = directHit?.object.userData.compUid as string | undefined;
+      const directCompUid = frontCompHit?.object.userData.compUid as string | undefined;
       // Selected breadboards can be dragged directly from their empty deck surface (unselected boards still orbit freely!)
       const selectedBoardHit =
         !directCompUid &&
-        hit.boardHits.length > 0 &&
-        hit.boardHits[0].object.userData.compUid === selectedCompUid &&
+        onSelectedBoard &&
         (hit.wireHits.length === 0 || hit.wireHits[0].distance > hit.boardHits[0].distance + 0.08)
           ? hit.boardHits[0]
           : null;
@@ -2342,7 +2423,7 @@ domEl.addEventListener('pointerdown', (e) => {
           // Lock the drag plane to the exact 3D height of the clicked spot so there is ZERO parallax jump!
           const startOnBoard = !isBreadboard && getComponentPluggedHoles(comp).some((p) => p.holeId !== null);
           const startSurfaceY = cy + (startOnBoard ? BREADBOARD_TOP_Y : 0);
-          const firstHit = directHit ?? selectedBoardHit;
+          const firstHit = frontCompHit ?? selectedBoardHit;
           const grabHitY = firstHit ? Math.max(startSurfaceY, firstHit.point.y) : startSurfaceY;
           const localGrabY = Math.max(0, grabHitY - startSurfaceY);
           const grabPt = simScene.raycastPlaneAtY(pointerNDC, grabHitY);
@@ -2354,7 +2435,7 @@ domEl.addEventListener('pointerdown', (e) => {
             compUid,
             isCarrierMove,
             carrierRiders,
-            carrierRiderUidSet: new Set(carrierRiders.map((r) => r.uid)),
+            carrierRiderUidSet: new Set(carrierRiders.map((r) => r.component.uid)),
             origX: comp.x,
             origY: cy,
             origZ: comp.z,
@@ -2367,7 +2448,8 @@ domEl.addEventListener('pointerdown', (e) => {
             shiftAnchor: null,
             downTime: performance.now(),
             holdRevealed: false,
-            moved: false,
+            beforeMove: null,
+            geometryDirty: false,
             hasConflict: false,
             isOverHoleless: false
           };
@@ -2387,15 +2469,14 @@ domEl.addEventListener('pointerdown', (e) => {
 
     case 'play': {
       buzzerAudio.unlock();
-      const clickedHit = pickUnoccludedCompHit(hit, false);
-      const clickedCompUid = clickedHit?.object.userData.compUid as string | undefined;
+      const clickedCompUid = frontCompHit?.object.userData.compUid as string | undefined;
       if (clickedCompUid) {
         const comp = components.find((c) => c.uid === clickedCompUid);
         const spec = comp ? getCatalogItem(comp.modelId) : null;
         if (comp && spec?.kind === 'button') {
           activePlayButtonUid = comp.uid;
           comp.switchClosed = true;
-          lastSimResult = solver.step(0.016, running, components, wires);
+          stepSimulation(0.016);
           simScene.controls.enabled = false;
           domEl.style.cursor = 'pointer';
           statusHoverEl.textContent = `${spec.shortName}：按住接通中（松开自动弹起）`;
@@ -2408,7 +2489,7 @@ domEl.addEventListener('pointerdown', (e) => {
             activePlayRfHold = { compUid: comp.uid, ch: rfCh };
             const cur = Math.round(comp.customValue ?? 0) & 0x0f;
             comp.customValue = cur | (1 << rfCh);
-            lastSimResult = solver.step(0.016, running, components, wires);
+            stepSimulation(0.016);
             simScene.controls.enabled = false;
             domEl.style.cursor = 'pointer';
             statusHoverEl.textContent = `📡 ${spec.shortName}：按住键 ${['A (D0)', 'B (D1)', 'C (D2)', 'D (D3)'][rfCh]}（松开恢复低电平）`;
@@ -2439,6 +2520,118 @@ domEl.addEventListener('pointerdown', (e) => {
   }
 });
 
+function moveDraggedComponent(drag: Extract<InteractionState, { kind: 'dragging-comp' }>, e: PointerEvent) {
+  const moveDist = Math.hypot(e.clientX - pointerDownScreen.x, e.clientY - pointerDownScreen.y);
+  if (moveDist > 5) {
+    if (!drag.beforeMove) {
+      drag.beforeMove = cloneSnapshot(getCommittedProject());
+      drag.holdRevealed = true;
+      syncHistoryButtons();
+    }
+    const draggedUid = drag.compUid;
+    const comp = components.find((c) => c.uid === draggedUid);
+    if (comp) {
+      const spec = getCatalogItem(comp.modelId);
+      // Match drag plane height to breadboard top when dragging a board-mountable part over a reachable external breadboard
+      let targetSurfaceY = drag.dragBaseY;
+      if (!drag.isCarrierMove && isBoardMountableKind(spec.kind)) {
+        const bUid = simScene.pickBoardUid(pointerNDC);
+        if (bUid && !drag.carrierRiderUidSet.has(bUid)) {
+          const b = components.find((c) => c.uid === bUid);
+          if (b && isBoardReachableFromY(b.y ?? 0, drag.dragBaseY)) {
+            targetSurfaceY = (b.y ?? 0) + BREADBOARD_TOP_Y;
+          }
+        }
+      }
+      const dragPt =
+        simScene.raycastPlaneAtY(pointerNDC, targetSurfaceY + drag.localGrabY);
+      const locked = applyShiftAxisLock(
+        dragPt.x + drag.grabOffset.x,
+        dragPt.z + drag.grabOffset.z,
+        e.shiftKey,
+        drag,
+        { x: comp.x, z: comp.z }
+      );
+      const pos = computeSnappedPlacement(
+        comp.modelId,
+        locked.x,
+        locked.z,
+        drag.dragBaseY,
+        comp.uid,
+        drag.origRotQuarter,
+        locked.lock,
+        drag.carrierRiderUidSet,
+        drag.carrierRiders,
+        { x: drag.origX, z: drag.origZ, rotQuarter: drag.origRotQuarter }
+      );
+      const moveThreshold = pos.overHolelessBoard ? 0.025 : 1e-4;
+      let liftedAny = false;
+      if (drag.liftedOrigY.size > 0 && (!pos.matedAxleUid || !drag.liftedOrigY.has(pos.matedAxleUid))) {
+        drag.liftedOrigY.forEach((oldY, uid) => {
+          const c = components.find((item) => item.uid === uid);
+          if (c) c.y = oldY;
+        });
+        drag.liftedOrigY.clear();
+        liftedAny = true;
+      }
+      if (pos.liftAxle) {
+        if (liftAxleAndCoaxialGears(pos.liftAxle.uid, pos.liftAxle.targetHubY, drag.liftedOrigY)) {
+          liftedAny = true;
+        }
+      }
+      if (
+        Math.abs(pos.x - comp.x) > moveThreshold ||
+        Math.abs(pos.z - comp.z) > moveThreshold ||
+        Math.abs(pos.y - (comp.y ?? 0)) > 1e-4 ||
+        pos.rotQuarter !== comp.rotQuarter ||
+        liftedAny
+      ) {
+        comp.x = pos.x;
+        comp.y = pos.y;
+        comp.z = pos.z;
+        comp.rotQuarter = pos.rotQuarter;
+        if (drag.carrierRiders.length > 0) {
+          applyCarrierRigidTransform(
+            drag.carrierRiders,
+            { x: drag.origX, y: drag.origY, z: drag.origZ, rotQuarter: drag.origRotQuarter },
+            { x: comp.x, y: comp.y ?? 0, z: comp.z, rotQuarter: comp.rotQuarter }
+          );
+        }
+        drag.geometryDirty = true;
+      }
+      showPlacementAid(pos.aid);
+      const lockSuffix = locked.lock ? ` · 🔒锁定${locked.lock.toUpperCase()}轴` : '';
+      if (pos.overHolelessBoard) {
+        drag.isOverHoleless = true;
+        drag.hasConflict = false;
+        simScene.showBreadboardBusHighlights([]);
+        statusHoverEl.textContent = '';
+      } else {
+        drag.isOverHoleless = false;
+        const check = checkCompPinOccupancy(comp.modelId, comp.x, comp.y ?? 0, comp.z, comp.rotQuarter, comp.uid);
+        drag.hasConflict = check.hasOccupiedConflict;
+        simScene.showBreadboardBusHighlights(check.busTargets, check.occupiedKeys);
+        if (check.hasOccupiedConflict) {
+          statusHoverEl.textContent = `⛔ 无法落脚：${check.conflictMessage}（松手将回弹原位）`;
+        } else if (drag.isCarrierMove) {
+          const riderNote = drag.carrierRiders.length > 0 ? `（含 ${drag.carrierRiders.length} 个承载元件）` : '';
+          const edgeNote = pos.clampedToDesk ? ' · 已达工作台边缘' : '';
+          statusHoverEl.textContent = `拖动整板【${spec.shortName}】${riderNote}${lockSuffix}${edgeNote} · Shift 锁轴 / Esc 取消`;
+        } else if (pos.clampedToDesk) {
+          statusHoverEl.textContent = `已达工作台边缘（元件不可移出桌面范围）${lockSuffix}`;
+        } else if (pos.snapHint) {
+          statusHoverEl.textContent = `🧲 ${pos.snapHint}${lockSuffix}`;
+        } else if (check.busTargets.length > 0) {
+          statusHoverEl.textContent = `落孔预览: ${check.busTargets.map((p) => p.holeId).join(' / ')}（橙圈落脚，绿圈空闲，红圈已占）`;
+        } else {
+          statusHoverEl.textContent = locked.lock ? `🔒 已锁定 ${locked.lock.toUpperCase()} 轴平移（松开 Shift 恢复自由移动）` : '';
+        }
+      }
+    }
+  }
+  domEl.style.cursor = drag.hasConflict ? 'not-allowed' : 'grabbing';
+}
+
 domEl.addEventListener('pointermove', (e) => {
   if (palettePointerDrag) return;
   // Handle Play-mode horizontal rotary potentiometer dial drag without raycasting!
@@ -2450,8 +2643,8 @@ domEl.addEventListener('pointermove', (e) => {
       const nextPct = Math.max(0, Math.min(100, Math.round(activePlayPotDrag.startPct + dx * 0.5)));
       if (comp.customValue !== nextPct) {
         comp.customValue = nextPct;
-        lastSimResult = solver.step(0.016, running, components, wires);
-        scheduleAutosave();
+        stepSimulation(0.016);
+        scheduleAutosave(comp);
       }
       const spec = getCatalogItem(comp.modelId);
       statusHoverEl.textContent =
@@ -2467,127 +2660,34 @@ domEl.addEventListener('pointermove', (e) => {
     return;
   }
 
-  // Fast exit during camera orbit drags: skip expensive 3D raycasting completely!
+  // Camera gestures reuse the pointer-down pick and skip raycasting while moving.
+  if ((e.buttons & 2) !== 0 && simScene.controls.enabled) return;
   if ((e.buttons & 1) !== 0 && state.kind !== 'dragging-comp' && state.kind !== 'replugging') {
+    const drag = topOrbitDrag;
+    if (drag?.pointerId === e.pointerId) {
+      const dx = e.clientX - drag.x;
+      const dy = e.clientY - drag.y;
+      if (drag.pitchSign === 0 && Math.hypot(dx, dy) > ORBIT_DRAG_THRESHOLD_PX) {
+        // At the top pole either initial vertical drag direction should tilt away from the pole.
+        drag.pitchSign = dy > 0 ? -1 : 1;
+      }
+      if (drag.pitchSign !== 0) {
+        drag.x = e.clientX;
+        drag.y = e.clientY;
+        simScene.orbitByDelta(dx * drag.radiansPerPixel, dy * drag.radiansPerPixel * drag.pitchSign);
+      }
+    }
     domEl.style.cursor = 'grabbing';
     return;
   }
   updateNDCFromClient(e.clientX, e.clientY);
+  if (state.kind === 'dragging-comp') {
+    moveDraggedComponent(state, e);
+    return;
+  }
   const hit = simScene.raycastWorkbench(pointerNDC, components);
 
   switch (state.kind) {
-    case 'dragging-comp': {
-      const moveDist = Math.hypot(e.clientX - pointerDownScreen.x, e.clientY - pointerDownScreen.y);
-      if (moveDist > 5) {
-        if (!state.moved) {
-          pushUndo();
-          state.moved = true;
-          state.holdRevealed = true;
-        }
-        const draggedUid = state.compUid;
-        const comp = components.find((c) => c.uid === draggedUid);
-        if (comp) {
-          const spec = getCatalogItem(comp.modelId);
-          // Match drag plane height to breadboard top when dragging a board-mountable part over a reachable external breadboard
-          let targetSurfaceY = state.dragBaseY;
-          if (!state.isCarrierMove && isBoardMountableKind(spec.kind) && hit.boardHits.length > 0) {
-            const bUid = hit.boardHits[0].object.userData.compUid as string | undefined;
-            if (bUid && !state.carrierRiderUidSet.has(bUid)) {
-              const b = components.find((c) => c.uid === bUid);
-              if (b && isBoardReachableFromY(b.y ?? 0, state.dragBaseY)) {
-                targetSurfaceY = (b.y ?? 0) + BREADBOARD_TOP_Y;
-              }
-            }
-          }
-          const dragPt =
-            simScene.raycastPlaneAtY(pointerNDC, targetSurfaceY + state.localGrabY);
-          const locked = applyShiftAxisLock(
-            dragPt.x + state.grabOffset.x,
-            dragPt.z + state.grabOffset.z,
-            e.shiftKey,
-            state,
-            { x: comp.x, z: comp.z }
-          );
-          const pos = computeSnappedPlacement(
-            comp.modelId,
-            locked.x,
-            locked.z,
-            state.dragBaseY,
-            comp.uid,
-            state.origRotQuarter,
-            locked.lock,
-            state.carrierRiderUidSet,
-            state.carrierRiders,
-            { x: state.origX, z: state.origZ, rotQuarter: state.origRotQuarter }
-          );
-          const moveThreshold = pos.overHolelessBoard ? 0.025 : 1e-4;
-          let liftedAny = false;
-          if (state.liftedOrigY.size > 0 && (!pos.matedAxleUid || !state.liftedOrigY.has(pos.matedAxleUid))) {
-            state.liftedOrigY.forEach((oldY, uid) => {
-              const c = components.find((item) => item.uid === uid);
-              if (c) c.y = oldY;
-            });
-            state.liftedOrigY.clear();
-            liftedAny = true;
-          }
-          if (pos.liftAxle) {
-            if (liftAxleAndCoaxialGears(pos.liftAxle.uid, pos.liftAxle.targetHubY, state.liftedOrigY)) {
-              liftedAny = true;
-            }
-          }
-          if (
-            Math.abs(pos.x - comp.x) > moveThreshold ||
-            Math.abs(pos.z - comp.z) > moveThreshold ||
-            Math.abs(pos.y - (comp.y ?? 0)) > 1e-4 ||
-            pos.rotQuarter !== comp.rotQuarter ||
-            liftedAny
-          ) {
-            comp.x = pos.x;
-            comp.y = pos.y;
-            comp.z = pos.z;
-            comp.rotQuarter = pos.rotQuarter;
-            if (state.carrierRiders.length > 0) {
-              applyCarrierRigidTransform(
-                state.carrierRiders,
-                { x: state.origX, y: state.origY, z: state.origZ, rotQuarter: state.origRotQuarter },
-                { x: comp.x, y: comp.y ?? 0, z: comp.z, rotQuarter: comp.rotQuarter }
-              );
-            }
-            rebuildScene();
-          }
-          showPlacementAid(pos.aid);
-          const lockSuffix = locked.lock ? ` · 🔒锁定${locked.lock.toUpperCase()}轴` : '';
-          if (pos.overHolelessBoard) {
-            state.isOverHoleless = true;
-            state.hasConflict = false;
-            simScene.showBreadboardBusHighlights([]);
-            statusHoverEl.textContent = '';
-          } else {
-            state.isOverHoleless = false;
-            const check = checkCompPinOccupancy(comp.modelId, comp.x, comp.y ?? 0, comp.z, comp.rotQuarter, comp.uid);
-            state.hasConflict = check.hasOccupiedConflict;
-            simScene.showBreadboardBusHighlights(check.busTargets, check.occupiedKeys);
-            if (check.hasOccupiedConflict) {
-              statusHoverEl.textContent = `⛔ 无法落脚：${check.conflictMessage}（松手将回弹原位）`;
-            } else if (state.isCarrierMove) {
-              const riderNote = state.carrierRiders.length > 0 ? `（含 ${state.carrierRiders.length} 个承载元件）` : '';
-              const edgeNote = pos.clampedToDesk ? ' · 已达工作台边缘' : '';
-              statusHoverEl.textContent = `拖动整板【${spec.shortName}】${riderNote}${lockSuffix}${edgeNote} · Shift 锁轴 / Esc 取消`;
-            } else if (pos.clampedToDesk) {
-              statusHoverEl.textContent = `已达工作台边缘（元件不可移出桌面范围）${lockSuffix}`;
-            } else if (pos.snapHint) {
-              statusHoverEl.textContent = `🧲 ${pos.snapHint}${lockSuffix}`;
-            } else if (check.busTargets.length > 0) {
-              statusHoverEl.textContent = `落孔预览: ${check.busTargets.map((p) => p.holeId).join(' / ')}（橙圈落脚，绿圈空闲，红圈已占）`;
-            } else {
-              statusHoverEl.textContent = locked.lock ? `🔒 已锁定 ${locked.lock.toUpperCase()} 轴平移（松开 Shift 恢复自由移动）` : '';
-            }
-          }
-        }
-      }
-      domEl.style.cursor = state.hasConflict ? 'not-allowed' : 'grabbing';
-      return;
-    }
 
     case 'inspect': {
       hoveredCompUid = null;
@@ -2626,9 +2726,9 @@ domEl.addEventListener('pointermove', (e) => {
         const isSelectedButton = spec?.kind === 'button' && selectedCompUid === uid;
         statusHoverEl.textContent = spec
           ? isSelectedSwitch
-            ? `${spec.shortName}（当前 ${comp?.switchClosed !== false ? 'ON' : 'OFF'}）· 再点一次切换通断`
+            ? `${spec.shortName}（当前 ${comp?.switchClosed !== false ? 'ON' : 'OFF'}）`
             : isSelectedButton
-              ? `${spec.shortName}（当前 ${comp?.switchClosed === true ? '按下 ON' : '常开 OFF'}）· 再点一次切换按下/松开`
+              ? `${spec.shortName}（当前 ${comp?.switchClosed === true ? '按下 ON' : '常开 OFF'}）`
               : `${spec.shortName} · 点击检查参数与上下游连接`
           : '';
         domEl.style.cursor = 'pointer';
@@ -2898,7 +2998,12 @@ domEl.addEventListener('pointermove', (e) => {
   }
 });
 
+domEl.addEventListener('lostpointercapture', (e) => {
+  if (topOrbitDrag?.pointerId === e.pointerId) topOrbitDrag = null;
+});
+
 domEl.addEventListener('pointercancel', (e) => {
+  if (topOrbitDrag?.pointerId === e.pointerId) topOrbitDrag = null;
   try {
     if (domEl.hasPointerCapture(e.pointerId)) domEl.releasePointerCapture(e.pointerId);
   } catch { /* ignore */ }
@@ -2913,11 +3018,17 @@ domEl.addEventListener('pointercancel', (e) => {
 
 domEl.addEventListener('pointerup', (e) => {
   if (palettePointerDrag) return;
+  const topDrag = topOrbitDrag?.pointerId === e.pointerId ? topOrbitDrag : null;
+  if (topDrag) topOrbitDrag = null;
   try {
     if (domEl.hasPointerCapture(e.pointerId)) domEl.releasePointerCapture(e.pointerId);
   } catch { /* ignore */ }
   simScene.controls.enabled = true;
   if (e.button !== 0) return;
+  if (topDrag && topDrag.pitchSign !== 0) {
+    domEl.style.cursor = 'grab';
+    return;
+  }
 
   // Release Play-mode momentary tactile button or rotary potentiometer drag cleanly before orbit check
   if (state.kind === 'play' && activePlayButtonUid) {
@@ -2925,7 +3036,7 @@ domEl.addEventListener('pointerup', (e) => {
     activePlayButtonUid = null;
     if (comp) {
       comp.switchClosed = false;
-      lastSimResult = solver.step(0.016, running, components, wires);
+      stepSimulation(0.016);
       statusHoverEl.textContent = `${getCatalogItem(comp.modelId).shortName}：已松开弹起`;
     }
     domEl.style.cursor = 'grab';
@@ -2937,7 +3048,7 @@ domEl.addEventListener('pointerup', (e) => {
     const comp = components.find((c) => c.uid === hold.compUid);
     if (comp) {
       comp.customValue = (Math.round(comp.customValue ?? 0) & 0x0f) & ~(1 << hold.ch);
-      lastSimResult = solver.step(0.016, running, components, wires);
+      stepSimulation(0.016);
       statusHoverEl.textContent = `📡 ${getCatalogItem(comp.modelId).shortName}：已松开键 ${['A', 'B', 'C', 'D'][hold.ch]}`;
     }
     domEl.style.cursor = 'grab';
@@ -2952,7 +3063,7 @@ domEl.addEventListener('pointerup', (e) => {
       const step = sp.kind === 'ldr' ? 20 : 10;
       const nextPct = (Math.round(comp.customValue ?? 50) + step) % (100 + step);
       comp.customValue = nextPct > 100 ? 0 : nextPct;
-      lastSimResult = solver.step(0.016, running, components, wires);
+      stepSimulation(0.016);
       scheduleAutosave();
       statusHoverEl.textContent =
         sp.kind === 'ldr'
@@ -2963,75 +3074,63 @@ domEl.addEventListener('pointerup', (e) => {
     return;
   }
 
-  updateNDCFromClient(e.clientX, e.clientY);
-  const hit = simScene.raycastWorkbench(pointerNDC, components);
-
   // 1) Finish dragging a component (before orbit-drag moveDist check!)
   if (state.kind === 'dragging-comp') {
-    const draggedUid = state.compUid;
-    const carrierRiders = state.carrierRiders;
-    const wasMoved = state.moved;
-    const hadConflict = state.hasConflict;
-    const wasOverHoleless = state.isOverHoleless;
-    const origX = state.origX;
-    const origY = state.origY;
-    const origZ = state.origZ;
-    const origRotQuarter = state.origRotQuarter;
-    const liftedOrigY = state.liftedOrigY;
-    const holdDurationMs = performance.now() - state.downTime;
+    const drag = state;
+    const comp = components.find((c) => c.uid === drag.compUid);
+    const carrierError = drag.beforeMove && drag.isCarrierMove && !drag.hasConflict && !drag.isOverHoleless
+      ? getNewPlacementError(drag.beforeMove, { components, wires })
+      : undefined;
+    if (drag.beforeMove && (drag.hasConflict || drag.isOverHoleless || !comp || carrierError)) {
+      transitionTo({ kind: 'edit-idle' });
+      statusModeEl.textContent = carrierError
+        ? `⛔ ${carrierError} 载板已回到原位。`
+        : drag.hasConflict
+        ? '⛔ 目标插孔已被占用，元件已自动回弹原位'
+        : '未对准有效插孔，元件已自动回弹原位';
+      return;
+    }
     state = { kind: 'edit-idle' };
     simScene.setDragPlaneY(null);
     simScene.showBreadboardBusHighlights([]);
     clearPlacementAid();
     domEl.style.cursor = 'grab';
-    if (wasMoved) {
-      const comp = components.find((c) => c.uid === draggedUid);
-      if (hadConflict || wasOverHoleless) {
-        if (comp) {
-          comp.x = origX;
-          comp.y = origY;
-          comp.z = origZ;
-          comp.rotQuarter = origRotQuarter;
-        }
-        restoreCarrierRiders(carrierRiders);
-        liftedOrigY.forEach((oldY, uid) => {
-          const c = components.find((item) => item.uid === uid);
-          if (c) c.y = oldY;
-        });
-        undoStack.pop(); // Don't pollute Undo history with a rejected placement!
-        rebuildScene();
-        statusModeEl.textContent = hadConflict
-          ? '⛔ 目标插孔已被占用，元件已自动回弹原位'
-          : '未对准有效插孔，元件已自动回弹原位';
-      } else if (
-        comp &&
-        Math.abs(comp.x - origX) < 1e-4 &&
-        Math.abs((comp.y ?? 0) - origY) < 1e-4 &&
-        Math.abs(comp.z - origZ) < 1e-4 &&
-        comp.rotQuarter === origRotQuarter &&
-        liftedOrigY.size === 0
-      ) {
-        // Returned to exact starting coordinates -> pop no-op undo snapshot
-        undoStack.pop();
+    if (drag.beforeMove && comp) {
+      simScene.syncCircuitGeometry(components, wires);
+      const changed =
+        Math.abs(comp.x - drag.origX) >= 1e-4 ||
+        Math.abs((comp.y ?? 0) - drag.origY) >= 1e-4 ||
+        Math.abs(comp.z - drag.origZ) >= 1e-4 ||
+        comp.rotQuarter !== drag.origRotQuarter ||
+        drag.liftedOrigY.size > 0;
+      if (changed) {
+        pushUndo(drag.beforeMove);
+        scheduleAutosave();
       }
       syncHistoryButtons();
+      syncInspectorUI();
       return;
     }
     // Short click (< 260ms): 1st click selects only; clicking an already-selected switch/button toggles ON/OFF!
-    const comp = components.find((c) => c.uid === draggedUid);
     if (comp) {
       const spec = getCatalogItem(comp.modelId);
-      if (holdDurationMs < 260 && (spec.kind === 'switch' || spec.kind === 'button') && selectedCompUid === draggedUid) {
+      const holdDurationMs = performance.now() - drag.downTime;
+      if (holdDurationMs < 260 && (spec.kind === 'switch' || spec.kind === 'button') && selectedCompUid === comp.uid) {
         buzzerAudio.unlock();
+        pushUndo();
         comp.switchClosed = spec.kind === 'button' ? !(comp.switchClosed === true) : !(comp.switchClosed !== false);
-        lastSimResult = solver.step(0.016, running, components, wires);
+        stepSimulation(0.016);
+        scheduleAutosave();
       }
-      selectedCompUid = draggedUid;
+      selectedCompUid = comp.uid;
       selectedWireUid = null;
       syncInspectorUI();
     }
     return;
   }
+
+  updateNDCFromClient(e.clientX, e.clientY);
+  const hit = simScene.raycastWorkbench(pointerNDC, components);
 
   // 2) Finish re-plugging a wire endpoint (drag-only; a plain click simply focuses the wire without unplugging!)
   if (state.kind === 'replugging') {
@@ -3074,7 +3173,7 @@ domEl.addEventListener('pointerup', (e) => {
         : 'default';
 
   const moveDist = Math.hypot(e.clientX - pointerDownScreen.x, e.clientY - pointerDownScreen.y);
-  if (moveDist > 6) return; // Camera orbit drag
+  if (moveDist > ORBIT_DRAG_THRESHOLD_PX) return; // Camera orbit drag
 
   switch (state.kind) {
     case 'inspect': {
@@ -3097,13 +3196,6 @@ domEl.addEventListener('pointerup', (e) => {
         if (clickedCompUid) {
           const comp = components.find((c) => c.uid === clickedCompUid);
           if (comp) {
-            // Unified with Edit mode: 1st click selects to inspect; clicking an already-selected switch/button toggles ON/OFF!
-            const clickedKind = getCatalogItem(comp.modelId).kind;
-            if ((clickedKind === 'switch' || clickedKind === 'button') && selectedCompUid === clickedCompUid) {
-              buzzerAudio.unlock();
-              comp.switchClosed = clickedKind === 'button' ? !(comp.switchClosed === true) : !(comp.switchClosed !== false);
-              lastSimResult = solver.step(0.016, running, components, wires);
-            }
             selectedCompUid = clickedCompUid;
             selectedWireUid = null;
             wireTraceMode = 'net';
@@ -3129,17 +3221,17 @@ domEl.addEventListener('pointerup', (e) => {
           const spec = getCatalogItem(comp.modelId);
           if (spec.kind === 'switch') {
             comp.switchClosed = !(comp.switchClosed !== false);
-            lastSimResult = solver.step(0.016, running, components, wires);
+            stepSimulation(0.016);
             statusHoverEl.textContent = `${spec.shortName} 已切换为 ${comp.switchClosed !== false ? '闭合 ON' : '断开 OFF'}`;
           } else if (spec.kind === 'dpdt') {
             const cur = Math.round(comp.customValue ?? 0);
             const next = cur < 0 ? 0 : cur === 0 ? 1 : -1;
             comp.customValue = next;
-            lastSimResult = solver.step(0.016, running, components, wires);
+            stepSimulation(0.016);
             statusHoverEl.textContent = `${spec.shortName} 已拨至 ${next < 0 ? '⬅ 左通' : next > 0 ? '右通 ➡' : '⏹ 中断'}`;
           } else if (spec.kind === 'motor') {
             comp.stalled = !comp.stalled;
-            lastSimResult = solver.step(0.016, running, components, wires);
+            stepSimulation(0.016);
             statusHoverEl.textContent = `${spec.shortName}：${comp.stalled ? '🧱 已模拟堵转' : '⚙️ 已恢复自由转动'}`;
           }
         }
@@ -3243,6 +3335,7 @@ function endAltPeek() {
 }
 
 window.addEventListener('blur', () => {
+  topOrbitDrag = null;
   endAltPeek();
   releasePlayControls();
   cancelPalettePointerDrag();
@@ -3264,8 +3357,13 @@ function nudgeSelectedComponent(code: string, fineStep = false) {
   const comp = components.find((c) => c.uid === selectedCompUid);
   if (!comp) return;
 
-  // Quantize camera horizontal forward vector to the nearest world cardinal axis so Arrow keys ALWAYS match screen view!
-  simScene.camera.getWorldDirection(_nudgeCamDir);
+  const camera = simScene.camera;
+  // In orthographic top view the direction of the screen's up axis lives in the workplane.
+  if (camera instanceof THREE.OrthographicCamera) {
+    _nudgeCamDir.setFromMatrixColumn(camera.matrixWorld, 1);
+  } else {
+    camera.getWorldDirection(_nudgeCamDir);
+  }
   let fwdX = 0;
   let fwdZ = -1;
   if (Math.abs(_nudgeCamDir.x) >= Math.abs(_nudgeCamDir.z)) {
@@ -3308,7 +3406,7 @@ function nudgeSelectedComponent(code: string, fineStep = false) {
   const basePrefY = onChassisDeck ? 0 : cy;
 
   const riders = collectCarrierRiders(comp);
-  const riderUidSet = riders.length > 0 ? new Set(riders.map((r) => r.uid)) : undefined;
+  const riderUidSet = riders.length > 0 ? new Set(riders.map((r) => r.component.uid)) : undefined;
   const oldPose = { x: comp.x, y: comp.y ?? 0, z: comp.z, rotQuarter: comp.rotQuarter };
   const boundedNudge = clampPlacementToWorkbench(
     comp.modelId,
@@ -3378,14 +3476,7 @@ function nudgeSelectedComponent(code: string, fineStep = false) {
     }
   }
 
-  pushUndo();
-  comp.x = finalNextX;
-  comp.y = nextY;
-  comp.z = finalNextZ;
-  if (riders.length > 0) {
-    applyCarrierRigidTransform(riders, oldPose, { x: comp.x, y: comp.y ?? 0, z: comp.z, rotQuarter: comp.rotQuarter });
-  }
-  rebuildScene();
+  if (!commitComponentPose(comp, { x: finalNextX, y: nextY, z: finalNextZ, rotQuarter: comp.rotQuarter }, riders)) return;
 
   const nowOnBoard = getComponentPluggedHoles(comp).some((p) => p.holeId !== null);
   const fp = getCompFootprintXZ(comp.modelId, comp, finalNextX, finalNextZ, comp.rotQuarter);
@@ -3535,7 +3626,7 @@ let pinTagPool: { pinId: string; compUid: string; el: HTMLDivElement }[] = [];
 function buildSceneRenderState(): SceneRenderState {
   const isWireFocus = state.kind === 'wiring' || state.kind === 'replugging';
   // Reveal translucency AND breadboard bus rings in exact lockstep once held >= 160ms or dragged > 5px
-  if (state.kind === 'dragging-comp' && !state.holdRevealed && (state.moved || performance.now() - state.downTime >= 160)) {
+  if (state.kind === 'dragging-comp' && !state.holdRevealed && performance.now() - state.downTime >= 160) {
     state.holdRevealed = true;
     const compUid = state.compUid;
     const comp = components.find((c) => c.uid === compUid);
@@ -3547,7 +3638,7 @@ function buildSceneRenderState(): SceneRenderState {
   const draggingCompUid =
     state.kind === 'dragging-comp' && state.holdRevealed && !state.isCarrierMove ? state.compUid : null;
   const draggingCompBlocked =
-    state.kind === 'dragging-comp' && state.moved && (state.hasConflict || state.isOverHoleless);
+    state.kind === 'dragging-comp' && state.beforeMove !== null && (state.hasConflict || state.isOverHoleless);
   const replugging =
     state.kind === 'replugging' ? { wireUid: state.wireUid, movingEnd: state.movingEnd } : null;
 
@@ -3668,12 +3759,11 @@ function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
 
-  // While actively dragging a breadboard component or wire endpoint, lift it out of the circuit
-  // so dragging past intermediate live holes/rails never causes accidental mid-transit short circuits!
-  const detachedCompUid =
-    state.kind === 'dragging-comp' && state.moved && !state.isCarrierMove ? state.compUid : null;
-  const detachedWireUid = state.kind === 'replugging' && state.dragStarted ? state.wireUid : null;
-  lastSimResult = solver.step(dt, running, components, wires, detachedCompUid, detachedWireUid);
+  if (running) stepSimulation(dt);
+  if (state.kind === 'dragging-comp' && state.geometryDirty && state.beforeMove) {
+    simScene.previewCircuitPlacement(components, state.beforeMove.components);
+    state.geometryDirty = false;
+  }
   if (running && !document.hidden) {
     let maxBuz = 0;
     for (const c of components) {
@@ -3708,20 +3798,24 @@ if (typeof ResizeObserver !== 'undefined') {
 }
 
 const restoredAutosave = loadAutosave();
-if (restoredAutosave?.ok && (restoredAutosave.snapshot.components.length > 0 || restoredAutosave.snapshot.wires.length > 0)) {
+if (restoredAutosave?.ok) {
   suppressAutosave = true;
   components = restoredAutosave.snapshot.components;
   wires = restoredAutosave.snapshot.wires;
-  uidCounter = Math.max(uidCounter, computeNextUidCounter(components, wires));
+  uidCounter = Math.max(uidCounter, getMaxUidSuffix(components, wires));
   solver.resetAllStates();
   setRunning(false);
   transitionTo({ kind: 'edit-idle' });
   rebuildScene();
   suppressAutosave = false;
-  statusModeEl.textContent = `💾 已自动恢复上次电路（${components.length} 个元器件、${wires.length} 根导线；可随时切换顶栏示例）`;
+  const restoredMessage = `💾 已自动恢复上次电路（${components.length} 个元器件、${wires.length} 根导线）`;
+  statusModeEl.textContent = restoredAutosave.warnings.length > 0
+    ? `${restoredMessage} · ${restoredAutosave.warnings[0]}`
+    : restoredMessage;
 } else {
   suppressAutosave = true;
   loadPreset('breadboard-led', false);
   suppressAutosave = false;
+  if (restoredAutosave) statusModeEl.textContent = `⛔ 恢复上次工程失败：${restoredAutosave.error}`;
 }
 animate();

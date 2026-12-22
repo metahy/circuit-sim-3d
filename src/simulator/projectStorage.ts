@@ -15,6 +15,7 @@ import {
   SimWireInstance,
   WireEndpoint
 } from './types';
+import { getProjectPlacementError } from './workbench';
 
 export const PROJECT_SCHEMA_VERSION = 1;
 export const AUTOSAVE_STORAGE_KEY = 'circuit-sim-3d:autosave:v1';
@@ -129,10 +130,11 @@ function sanitizeCustomValForKind(kind: string, raw: unknown): number | undefine
 }
 
 function sanitizeId(raw: unknown, fallbackPrefix: string, used: Set<string>): string {
-  const base =
+  const normalized =
     typeof raw === 'string' && raw.trim().length > 0
       ? raw.trim().slice(0, 48).replace(/[^\w-]/g, '_')
       : `${fallbackPrefix}_${used.size + 1}`;
+  const base = Object.hasOwn(Object.prototype, normalized) ? `${fallbackPrefix}_${normalized}` : normalized;
   let candidate = base;
   let suffix = 2;
   while (used.has(candidate)) {
@@ -149,7 +151,7 @@ function endpointsMatch(a: WireEndpoint, b: WireEndpoint): boolean {
   return false;
 }
 
-export function parseAndValidateProject(rawJson: string): ParseProjectResult {
+function parseProject(rawJson: string): ParseProjectResult {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);
@@ -292,19 +294,26 @@ export function parseAndValidateProject(rawJson: string): ParseProjectResult {
   };
 }
 
-/** Ensure newly generated UIDs never collide with numeric suffixes in an imported project. */
-export function computeNextUidCounter(components: SimComponentInstance[], wires: SimWireInstance[], minVal = 100): number {
-  let maxId = minVal;
+export function parseAndValidateProject(rawJson: string): ParseProjectResult {
+  const result = parseProject(rawJson);
+  if (!result.ok) return result;
+  const error = getProjectPlacementError(result.snapshot);
+  return error ? { ok: false, error } : result;
+}
+
+/** Find the largest usable numeric suffix before generating another UID. */
+export function getMaxUidSuffix(components: SimComponentInstance[], wires: SimWireInstance[]): number {
+  let maxId = 100;
   const scan = (uid: string) => {
     const m = uid.match(/_(\d+)$/);
     if (m) {
       const n = Number(m[1]);
-      if (Number.isFinite(n) && n > maxId) maxId = n;
+      if (Number.isSafeInteger(n) && n > maxId) maxId = n;
     }
   };
   components.forEach((c) => scan(c.uid));
   wires.forEach((w) => scan(w.uid));
-  return maxId + 1;
+  return maxId;
 }
 
 export function saveAutosave(snapshot: SimProjectSnapshot): boolean {
@@ -322,7 +331,13 @@ export function loadAutosave(): ParseProjectResult | null {
     if (typeof window === 'undefined' || !window.localStorage) return null;
     const raw = window.localStorage.getItem(AUTOSAVE_STORAGE_KEY);
     if (!raw) return null;
-    return parseAndValidateProject(raw);
+    const result = parseProject(raw);
+    if (result.ok) {
+      // Recover earlier autosaves with a warning so the user can fix their placements.
+      const placementError = getProjectPlacementError(result.snapshot);
+      if (placementError) result.warnings.unshift(placementError);
+    }
+    return result;
   } catch {
     return null;
   }

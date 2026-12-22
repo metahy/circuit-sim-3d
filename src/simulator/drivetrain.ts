@@ -415,7 +415,7 @@ export function resolveDeckPostPositions(
   });
 }
 
-export function getGearTeeth(comp: SimComponentInstance): number {
+export function getGearTeeth(comp: Pick<SimComponentInstance, 'customValue'>): number {
   const raw = comp.customValue;
   if (raw === undefined || !Number.isFinite(raw)) return DEFAULT_SPUR_TEETH;
   return Math.max(MIN_GEAR_TEETH, Math.min(MAX_GEAR_TEETH, Math.round(raw)));
@@ -558,7 +558,7 @@ export function findExternalGearMeshSnap(
   }
 
   // movingKind === 'gear' (free gear approaching a motor pinion)
-  const z2 = getGearTeeth({ uid: '', modelId: movingModelId, x, z, rotQuarter, customValue: movingCustomValue });
+  const z2 = getGearTeeth({ customValue: movingCustomValue });
   const r2 = getGearPitchRadius(z2);
   const gHubY = y + getGearHubLocalY(z2, y);
 
@@ -624,7 +624,6 @@ export function findExternalGearMeshSnap(
 
 /** Check if an already-coaxial gear on an axle can slide axially to align with a nearby motor pinion */
 export function findAxleGearMeshPoint(
-  gearModelId: string,
   gearCustomValue: number | undefined,
   gx: number,
   gy: number,
@@ -633,7 +632,7 @@ export function findAxleGearMeshPoint(
   components: SimComponentInstance[],
   ignoreCompUid?: string
 ): { x: number; z: number; meshPoint: { x: number; y: number; z: number }; hint: string } | null {
-  const z2 = getGearTeeth({ uid: '', modelId: gearModelId, x: gx, z: gz, rotQuarter: gearRotQuarter, customValue: gearCustomValue });
+  const z2 = getGearTeeth({ customValue: gearCustomValue });
   const r2 = getGearPitchRadius(z2);
   const gHubY = gy + getGearHubLocalY(z2, gy);
   const [gAx, gAz] = rotateGridOffset(1, 0, gearRotQuarter);

@@ -62,6 +62,7 @@ export class ViewOrientationGizmo {
   private invQuat = new THREE.Quaternion();
   private lastQuat = new THREE.Quaternion(99, 99, 99, 99);
   private lastUnder = false;
+  private isOrthographicTop = false;
   private scratchVec = new THREE.Vector3();
 
   private readonly cx = 48;
@@ -101,6 +102,11 @@ export class ViewOrientationGizmo {
       const group = document.createElementNS(SVG_NS, 'g');
       group.classList.add('vg-node');
       group.dataset.axis = def.id;
+      if (def.id === 'top') {
+        const title = document.createElementNS(SVG_NS, 'title');
+        title.textContent = '正交俯视';
+        group.appendChild(title);
+      }
 
       const circle = document.createElementNS(SVG_NS, 'circle');
       circle.setAttribute('stroke', def.stroke);
@@ -127,7 +133,7 @@ export class ViewOrientationGizmo {
     this.homeBtn = document.createElement('button');
     this.homeBtn.type = 'button';
     this.homeBtn.className = 'vg-home-btn';
-    this.homeBtn.title = '复位默认 3D 视角（也可双击导航球）';
+    this.homeBtn.title = '回到桌面中心并复位 3D 视角（也可双击导航球）';
     // Inline SVG house icon: geometrically centered (a text glyph like '⌂' sits off-center depending on the font)
     this.homeBtn.innerHTML =
       '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M2.5 7.6 8 3l5.5 4.6M4.2 6.5V13h7.6V6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -196,8 +202,9 @@ export class ViewOrientationGizmo {
       if (commitClick && !moved && downAxis) {
         const item = this.items.find((it) => it.def.id === downAxis);
         if (item) {
-          // If already looking straight along this axis, flip cleanly to the opposite side (Blender UX!)
-          const targetDef = item.vz > 0.96 ? AXIS_MAP.get(item.def.opposite)! : item.def;
+          // A near-top perspective view can still snap to exact orthographic top.
+          const canFlip = item.def.id !== 'top' || this.isOrthographicTop;
+          const targetDef = canFlip && item.vz > 0.96 ? AXIS_MAP.get(item.def.opposite)! : item.def;
           cb.onSelectDirection(targetDef.dir);
         }
       }
@@ -218,6 +225,7 @@ export class ViewOrientationGizmo {
 
   /** Sync 3D orientation from main Three.js camera (no-op when camera is stationary!) */
   syncFromCamera(camera: THREE.Camera) {
+    this.isOrthographicTop = camera instanceof THREE.OrthographicCamera;
     const isUnder = camera.position.y < -0.15;
     if (isUnder !== this.lastUnder) {
       this.lastUnder = isUnder;

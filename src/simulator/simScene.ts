@@ -47,7 +47,7 @@ import {
   Wire3DNode,
   WirePlug3D
 } from './partMeshFactory';
-import { buildWorkbenchGrid, StudioEnvironment } from './studioEnv';
+import { buildWorkbenchGrid, StudioEnvironment, WORKBENCH_GRID_OFFSET_Y } from './studioEnv';
 import {
   PlacementAidState,
   SceneRenderState,
@@ -61,6 +61,7 @@ import {
   assignPreviewWireLayer,
   assignWireLayersWithPlans,
   buildFilletedPath,
+  WIRE_BASE_CLEARANCE,
   WireObstacleBox,
   WireRoutePlan
 } from './wireRouter';
@@ -81,9 +82,22 @@ interface BusPost3D {
 
 export class SimulatorScene3D {
   readonly scene: THREE.Scene;
-  readonly camera: THREE.PerspectiveCamera;
   readonly renderer: THREE.WebGLRenderer;
-  readonly controls: OrbitControls;
+  private readonly perspectiveCamera: THREE.PerspectiveCamera;
+  private readonly perspectiveControls: OrbitControls;
+  private readonly topCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 220);
+  private readonly topControls: OrbitControls;
+  private topView = false;
+  private viewportWidth = 0;
+  private viewportHeight = 0;
+
+  get camera(): THREE.PerspectiveCamera | THREE.OrthographicCamera {
+    return this.topView ? this.topCamera : this.perspectiveCamera;
+  }
+
+  get controls(): OrbitControls {
+    return this.topView ? this.topControls : this.perspectiveControls;
+  }
 
   private assets: SharedSceneAssets;
 
@@ -108,6 +122,11 @@ export class SimulatorScene3D {
   private raycaster = new THREE.Raycaster();
   private allowPlugGrab = false;
   private replugHiddenWireUid: string | null = null;
+  private placementWirePreview: {
+    lines: THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial>;
+    endpoints: Map<string, { from: THREE.Vector3; to: THREE.Vector3 }>;
+    affected: Set<string>;
+  } | null = null;
   private scratchUp = new THREE.Vector3(0, 1, 0);
   private scratchPos = new THREE.Vector3();
   private scratchTan = new THREE.Vector3();
@@ -123,13 +142,18 @@ export class SimulatorScene3D {
     endTarget: THREE.Vector3;
     elapsed: number;
     duration: number;
+    topViewOnFinish: boolean;
   } | null = null;
+  private orbitProjection: { zoom: number; elapsed: number } | null = null;
+  private cameraAnimationInterrupted = false;
+  private topProjectionScratch = new THREE.Matrix4();
   private scratchSpherical = new THREE.Spherical();
   private scratchOffset = new THREE.Vector3();
 
   private pinHitMeshes: THREE.Object3D[] = [];
   private compHitMeshes: THREE.Object3D[] = [];
   private boardHitMeshes: THREE.Object3D[] = [];
+  private boardPickHits: THREE.Intersection[] = [];
   private wireHitMeshes: THREE.Object3D[] = [];
   private wirePlugHitMeshes: THREE.Mesh[] = [];
 
@@ -240,29 +264,41 @@ export class SimulatorScene3D {
   constructor(container: HTMLElement) {
     this.scene = new THREE.Scene();
 
-    this.camera = new THREE.PerspectiveCamera(42, container.clientWidth / container.clientHeight, 0.1, 220);
-    this.camera.position.set(-0.6, 9.4, 8.2);
+    this.perspectiveCamera = new THREE.PerspectiveCamera(42, 1, 0.1, 220);
+    this.perspectiveCamera.position.set(0, 9.4, 8.2);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    this.renderer.setSize(container.clientWidth, container.clientHeight);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     container.appendChild(this.renderer.domElement);
 
-    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.08;
-    this.controls.target.set(0, 0.2, 0);
-    this.controls.minDistance = 2.0;
-    // Allow zooming far enough out in top-down view to inspect the full 80.64 × 60.48 workbench with margin
-    this.controls.maxDistance = 100;
-    // Allow safe turntable rotation nearly straight underneath (~173°) to inspect under-part wiring & solder joints
-    this.controls.maxPolarAngle = Math.PI * 0.96;
-    this.controls.addEventListener('start', () => {
-      this.camAnim = null;
+    this.perspectiveControls = new OrbitControls(this.perspectiveCamera, this.renderer.domElement);
+    this.perspectiveControls.enableDamping = true;
+    this.perspectiveControls.dampingFactor = 0.08;
+    this.perspectiveControls.target.set(0, WORKBENCH_GRID_OFFSET_Y, 0);
+    this.perspectiveControls.minDistance = 2.0;
+    this.perspectiveControls.maxDistance = 100;
+    this.perspectiveControls.maxPolarAngle = Math.PI * 0.96;
+    this.perspectiveControls.addEventListener('start', () => {
+      // The canvas pointer-down handler must pick against the frame still on screen.
+      this.cameraAnimationInterrupted = this.camAnim !== null || this.orbitProjection !== null;
     });
+    this.perspectiveControls.update();
+
+    // OrbitControls uses camera.up to define its orbit axis. Looking down Y with -Z at
+    // the top of the screen corresponds to a fixed polar angle of PI/2 in that basis.
+    this.topCamera.up.set(0, 0, -1);
+    this.topCamera.position.set(0, 12, 0);
+    this.topControls = new OrbitControls(this.topCamera, this.renderer.domElement);
+    this.topControls.enabled = false;
+    this.topControls.enableRotate = false;
+    this.topControls.minPolarAngle = this.topControls.maxPolarAngle = Math.PI / 2;
+    this.topControls.minAzimuthAngle = this.topControls.maxAzimuthAngle = 0;
+    this.topControls.mouseButtons.LEFT = null;
+    this.topControls.touches.ONE = THREE.TOUCH.PAN;
+    this.resize(container.clientWidth, container.clientHeight);
 
     this.assets = createSharedSceneAssets();
     this.studioEnv = new StudioEnvironment(this.scene, this.renderer);
@@ -303,9 +339,9 @@ export class SimulatorScene3D {
 
   private setupWorkplaneHelper() {
     // Full-workbench elevated translucent reference workplanes for Layer 2 (cyan) & Layer 3 (indigo),
-    // matching Layer 1's 35.84 × 26.88 footprint & 4×PITCH grid 1:1!
-    this.workPlaneGridL2 = buildWorkbenchGrid(0x38bdf8, 0x0ea5e9, 0x38bdf8, 0.28, 0.56);
-    this.workPlaneGridL3 = buildWorkbenchGrid(0xa5b4fc, 0x818cf8, 0x818cf8, 0.3, 0.58);
+    // Match the workbench footprint and 4×PITCH grid.
+    this.workPlaneGridL2 = buildWorkbenchGrid(0x38bdf8, 0x0ea5e9, 0x38bdf8, 0.28, 0.56).group;
+    this.workPlaneGridL3 = buildWorkbenchGrid(0xa5b4fc, 0x818cf8, 0x818cf8, 0.3, 0.58).group;
     this.workPlaneGridL3.visible = false;
     this.workPlaneSheetMat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
@@ -692,9 +728,98 @@ export class SimulatorScene3D {
   }
 
   resize(w: number, h: number) {
-    this.camera.aspect = w / h;
-    this.camera.updateProjectionMatrix();
+    if (w <= 0 || h <= 0 || (w === this.viewportWidth && h === this.viewportHeight)) return;
+    this.viewportWidth = w;
+    this.viewportHeight = h;
+    const aspect = w / h;
+    this.perspectiveCamera.aspect = aspect;
+    this.perspectiveCamera.updateProjectionMatrix();
+    this.topCamera.left = -aspect;
+    this.topCamera.right = aspect;
+    this.topControls.minZoom = 1 / (1.08 * Math.max(WORKBENCH_HALF_D, WORKBENCH_HALF_W / aspect));
+    this.topControls.maxZoom = 1 / (this.perspectiveControls.minDistance * this.perspectiveHalfSpanPerUnit());
+    this.topCamera.zoom = THREE.MathUtils.clamp(this.topCamera.zoom, this.topControls.minZoom, this.topControls.maxZoom);
+    this.topCamera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+  }
+
+  private perspectiveHalfSpanPerUnit(): number {
+    return Math.tan(THREE.MathUtils.degToRad(this.perspectiveCamera.fov * 0.5));
+  }
+
+  private setTopView(active: boolean) {
+    const inputEnabled = this.controls.enabled;
+    this.controls.enabled = false;
+    this.topView = active;
+    this.controls.enabled = inputEnabled;
+    this.controls.update();
+    this.camera.updateMatrixWorld();
+  }
+
+  private usePerspectiveView() {
+    if (!this.topView) return;
+    const dist = THREE.MathUtils.clamp(
+      1 / (this.topCamera.zoom * this.perspectiveHalfSpanPerUnit()),
+      this.perspectiveControls.minDistance,
+      this.perspectiveControls.maxDistance
+    );
+    const target = this.perspectiveControls.target.copy(this.topControls.target);
+    this.perspectiveCamera.position.copy(target).add(this.scratchOffset.set(0, dist, 0));
+    this.setTopView(false);
+  }
+
+  private enterTopView(target: THREE.Vector3, dist: number) {
+    this.topControls.target.copy(target);
+    this.topCamera.position.copy(target).y += dist;
+    this.topCamera.zoom = this.topZoomForDistance(dist);
+    this.topCamera.updateProjectionMatrix();
+    this.setTopView(true);
+  }
+
+  private topZoomForDistance(dist: number): number {
+    return THREE.MathUtils.clamp(
+      1 / (dist * this.perspectiveHalfSpanPerUnit()),
+      this.topControls.minZoom,
+      this.topControls.maxZoom
+    );
+  }
+
+  private blendTopProjection(dist: number, progress: number, zoom = this.topZoomForDistance(dist)) {
+    const camera = this.perspectiveCamera;
+    const top = this.topCamera;
+    const orthographic = this.topProjectionScratch.makeOrthographic(
+      top.left / zoom, top.right / zoom, top.top / zoom, top.bottom / zoom,
+      top.near, top.far, top.coordinateSystem
+    );
+    // Match the two projections' homogeneous scale at the orbit target before blending.
+    camera.updateProjectionMatrix();
+    const perspective = camera.projectionMatrix.multiplyScalar(1 / dist);
+    const mix = THREE.MathUtils.smoothstep(progress, 0, 1);
+    for (let i = 0; i < perspective.elements.length; i++) {
+      perspective.elements[i] = THREE.MathUtils.lerp(perspective.elements[i], orthographic.elements[i], mix);
+    }
+    camera.projectionMatrixInverse.copy(perspective).invert();
+  }
+
+  private stopCameraAnimation() {
+    if (this.camAnim?.topViewOnFinish || this.orbitProjection) this.perspectiveCamera.updateProjectionMatrix();
+    this.camAnim = null;
+    this.orbitProjection = null;
+    this.cameraAnimationInterrupted = false;
+  }
+
+  private clearOrbitInertia() {
+    const controls = this.perspectiveControls;
+    const position = this.perspectiveCamera.position.clone();
+    const target = controls.target.clone();
+    const damping = controls.enableDamping;
+    // Let OrbitControls consume and clear pending deltas, then restore the visible pose.
+    controls.enableDamping = false;
+    controls.update();
+    this.perspectiveCamera.position.copy(position);
+    controls.target.copy(target);
+    controls.update();
+    controls.enableDamping = damping;
   }
 
   /**
@@ -714,7 +839,7 @@ export class SimulatorScene3D {
 
     const isoDir = new THREE.Vector3(0, 9.2, 8.2).normalize();
     // Always aim at the workbench center; zoom out just enough to keep every part in frame
-    const endTarget = new THREE.Vector3(0, 0.2, 0);
+    const endTarget = new THREE.Vector3(0, WORKBENCH_GRID_OFFSET_Y, 0);
     let dist = 12.3;
 
     if (!box.isEmpty()) {
@@ -722,12 +847,12 @@ export class SimulatorScene3D {
         Math.hypot(Math.max(Math.abs(box.min.x), Math.abs(box.max.x)), Math.max(Math.abs(box.min.z), Math.abs(box.max.z))),
         box.max.y
       );
-      const halfFovRad = THREE.MathUtils.degToRad(this.camera.fov * 0.5);
-      const aspect = Math.max(0.6, this.camera.aspect);
+      const halfFovRad = THREE.MathUtils.degToRad(this.perspectiveCamera.fov * 0.5);
+      const aspect = this.perspectiveCamera.aspect;
       const hFovHalf = Math.atan(Math.tan(halfFovRad) * aspect);
       const limitingSin = Math.sin(Math.min(halfFovRad, hFovHalf));
-      const fitDist = (reach / Math.max(0.25, limitingSin)) * 1.18;
-      dist = THREE.MathUtils.clamp(fitDist, 7.2, this.controls.maxDistance);
+      const fitDist = (reach / limitingSin) * 1.18;
+      dist = THREE.MathUtils.clamp(fitDist, 7.2, this.perspectiveControls.maxDistance);
     }
 
     const endSph = new THREE.Spherical().setFromVector3(isoDir.multiplyScalar(dist));
@@ -737,15 +862,26 @@ export class SimulatorScene3D {
 
   /** Smoothly animate camera along a spherical orbit arc to a unit viewing direction (never dives through target!) */
   animateCameraToDirection(dir: THREE.Vector3) {
+    this.usePerspectiveView();
     const endTarget = this.controls.target.clone();
     const curDist = this.camera.position.distanceTo(this.controls.target);
     const dist = THREE.MathUtils.clamp(curDist, 5.5, this.controls.maxDistance);
     const endSph = new THREE.Spherical().setFromVector3(dir.clone().normalize().multiplyScalar(dist));
-    endSph.phi = THREE.MathUtils.clamp(endSph.phi, 0.04, Math.PI * 0.96);
-    this.startSphericalCamAnim(endSph, endTarget, 0.28);
+    const toTop = dir.y === 1;
+    if (toTop) endTarget.set(0, this.activeWorkY + WORKBENCH_GRID_OFFSET_Y, 0);
+    endSph.phi = THREE.MathUtils.clamp(endSph.phi, toTop ? 1e-6 : 0.04, Math.PI * 0.96);
+    this.startSphericalCamAnim(endSph, endTarget, 0.28, toTop);
   }
 
-  private startSphericalCamAnim(endSph: THREE.Spherical, endTarget: THREE.Vector3, duration: number) {
+  private startSphericalCamAnim(
+    endSph: THREE.Spherical,
+    endTarget: THREE.Vector3,
+    duration: number,
+    topViewOnFinish = false
+  ) {
+    this.stopCameraAnimation();
+    this.usePerspectiveView();
+    this.clearOrbitInertia();
     const startOffset = new THREE.Vector3().subVectors(this.camera.position, this.controls.target);
     const startSph = new THREE.Spherical().setFromVector3(startOffset);
     // Shortest-arc azimuth delta in [-PI, PI]
@@ -759,13 +895,20 @@ export class SimulatorScene3D {
       startTarget: this.controls.target.clone(),
       endTarget,
       elapsed: 0,
-      duration
+      duration,
+      topViewOnFinish
     };
   }
 
-  /** Orbit camera around current target by spherical delta (used when dragging the 3D ViewGizmo) */
+  /** Orbit around the current target for direct camera gestures. */
   orbitByDelta(dAzimuth: number, dPolar: number) {
-    this.camAnim = null;
+    if (this.camAnim) this.stopCameraAnimation();
+    if (this.topView) {
+      const zoom = this.topCamera.zoom;
+      this.usePerspectiveView();
+      this.orbitProjection = { zoom, elapsed: 0 };
+      this.blendTopProjection(this.controls.getDistance(), 1, zoom);
+    }
     this.scratchOffset.subVectors(this.camera.position, this.controls.target);
     this.scratchSpherical.setFromVector3(this.scratchOffset);
     this.scratchSpherical.theta -= dAzimuth;
@@ -874,8 +1017,95 @@ export class SimulatorScene3D {
     return new THREE.Vector3(ctr.x, topY, ctr.z);
   }
 
-  /** Rebuild 3D meshes whenever circuit topology changes, safely disposing old GPU resources! */
+  /**
+   * Move existing meshes during a draft. Full geometry and obstacle routing are
+   * rebuilt once when the placement is committed or canceled.
+   */
+  previewCircuitPlacement(components: SimComponentInstance[], committed: SimComponentInstance[]) {
+    if (!this.placementWirePreview && this.wireNodes.size > 0) {
+      const endpoints = new Map<string, { from: THREE.Vector3; to: THREE.Vector3 }>();
+      const committedByUid = new Map(committed.map((comp) => [comp.uid, comp]));
+      for (const wire of this.wireNodes.values()) {
+        const from = this.getEndpointAnchor(wire.spec.from, committedByUid);
+        const to = this.getEndpointAnchor(wire.spec.to, committedByUid);
+        if (from && to) endpoints.set(wire.uid, { from: from.clone(), to: to.clone() });
+      }
+      const geometry = new THREE.BufferGeometry();
+      const vertexCount = endpoints.size * 6;
+      for (const name of ['position', 'color']) {
+        geometry.setAttribute(name, new THREE.BufferAttribute(new Float32Array(vertexCount * 3), 3)
+          .setUsage(THREE.DynamicDrawUsage));
+      }
+      const lines = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ vertexColors: true }));
+      lines.frustumCulled = false;
+      this.fxRoot.add(lines);
+      this.placementWirePreview = { lines, endpoints, affected: new Set() };
+    }
+
+    const boards = components.filter((comp) => getCatalogItem(comp.modelId).kind === 'breadboard');
+    for (const comp of components) {
+      const node = this.compNodes.get(comp.uid);
+      if (!node) continue;
+      const baseY = resolveComponentBaseY(comp, boards);
+      const rotation = -comp.rotQuarter * Math.PI / 2;
+      if (node.group.position.x === comp.x && node.group.position.z === comp.z &&
+          node.baseY === baseY && node.group.rotation.y === rotation) continue;
+      const lift = node.group.position.y - node.baseY;
+      node.baseY = baseY;
+      node.group.position.set(comp.x, baseY + lift, comp.z);
+      node.group.rotation.y = rotation;
+      node.group.updateMatrixWorld(true);
+      for (const pin of node.pinAnchors.values()) {
+        pin.worldPos.copy(pin.localPos).applyMatrix4(node.group.matrixWorld);
+        pin.worldPos.y -= lift;
+      }
+    }
+
+    const preview = this.placementWirePreview;
+    if (!preview) return;
+    const { lines, endpoints, affected } = preview;
+    const positions = lines.geometry.getAttribute('position') as THREE.BufferAttribute;
+    const colors = lines.geometry.getAttribute('color') as THREE.BufferAttribute;
+    affected.clear();
+    let vertex = 0;
+    for (const wire of this.wireNodes.values()) {
+      const original = endpoints.get(wire.uid);
+      const from = this.getEndpointAnchor(wire.spec.from, this.compDataMap);
+      const to = this.getEndpointAnchor(wire.spec.to, this.compDataMap);
+      if (!original || !from || !to ||
+          (from.distanceToSquared(original.from) < 1e-8 && to.distanceToSquared(original.to) < 1e-8)) continue;
+      affected.add(wire.uid);
+      const bridgeY = Math.max(from.y, to.y) + WIRE_BASE_CLEARANCE;
+      positions.setXYZ(vertex, from.x, from.y, from.z);
+      positions.setXYZ(vertex + 1, from.x, bridgeY, from.z);
+      positions.setXYZ(vertex + 2, from.x, bridgeY, from.z);
+      positions.setXYZ(vertex + 3, to.x, bridgeY, to.z);
+      positions.setXYZ(vertex + 4, to.x, bridgeY, to.z);
+      positions.setXYZ(vertex + 5, to.x, to.y, to.z);
+      const color = this.scratchColorA.setHex(wire.spec.color);
+      for (let i = 0; i < 6; i++) colors.setXYZ(vertex + i, color.r, color.g, color.b);
+      vertex += 6;
+    }
+    lines.visible = vertex > 0;
+    lines.geometry.setDrawRange(0, vertex);
+    if (vertex > 0) {
+      for (const attribute of [positions, colors]) {
+        attribute.clearUpdateRanges();
+        attribute.addUpdateRange(0, vertex * 3);
+        attribute.needsUpdate = true;
+      }
+    }
+  }
+
+  /** Rebuild committed 3D geometry and routes. */
   syncCircuitGeometry(components: SimComponentInstance[], wires: SimWireInstance[]) {
+    if (this.placementWirePreview) {
+      const { lines } = this.placementWirePreview;
+      lines.removeFromParent();
+      lines.geometry.dispose();
+      lines.material.dispose();
+      this.placementWirePreview = null;
+    }
     // Preserve live animation angles, separate solid/acrylic opacities & wire flow phases across geometry rebuilds
     // so dragging across grid steps NEVER flashes solid parts (or deck brass standoffs during bottom-view)!
     const prevCompState = new Map<
@@ -930,6 +1160,7 @@ export class SimulatorScene3D {
     this.pinHitMeshes = [];
     this.compHitMeshes = [];
     this.boardHitMeshes = [];
+    this.boardPickHits.length = 0;
     this.wireHitMeshes = [];
     this.wirePlugHitMeshes = [];
 
@@ -1424,6 +1655,13 @@ export class SimulatorScene3D {
     return pos ? new THREE.Vector3(pos.x, pos.y + 0.31, pos.z) : null;
   }
 
+  private getEndpointAnchor(ep: WireEndpoint, components: ReadonlyMap<string, SimComponentInstance>): THREE.Vector3 | null {
+    if (ep.type === 'pin') return this.compNodes.get(ep.compUid)?.pinAnchors.get(ep.pinId)?.worldPos ?? null;
+    const board = components.get(ep.boardUid);
+    const hole = board && getHoleWorldPos(board, ep.holeId);
+    return hole ? new THREE.Vector3(hole.x, hole.y + 0.31, hole.z) : null;
+  }
+
   private quantizeHoleXYZ(wx: number, wy: number, wz: number): string {
     return `${Math.round(wx * 10)},${Math.round(wy * 5)},${Math.round(wz * 10)}`;
   }
@@ -1831,8 +2069,29 @@ export class SimulatorScene3D {
 
   /** Intersect pointer ray with an arbitrary horizontal plane Y = planeY (eliminates height parallax while dragging!) */
   raycastPlaneAtY(ndc: THREE.Vector2, planeY: number): THREE.Vector3 {
-    this.raycaster.setFromCamera(ndc, this.camera);
+    this.setWorkbenchRay(ndc);
     return this.intersectHorizontalPlaneSafe(this.raycaster.ray, planeY, new THREE.Vector3());
+  }
+
+  pickBoardUid(ndc: THREE.Vector2): string | undefined {
+    this.setWorkbenchRay(ndc);
+    this.boardPickHits.length = 0;
+    this.raycaster.intersectObjects(this.boardHitMeshes, false, this.boardPickHits);
+    return this.boardPickHits[0]?.object.userData.compUid;
+  }
+
+  private setWorkbenchRay(ndc: THREE.Vector2) {
+    const camera = this.camera;
+    if (!this.camAnim?.topViewOnFinish && !this.orbitProjection) {
+      this.raycaster.setFromCamera(ndc, camera);
+      return;
+    }
+    // The intermediate projection has a moving center of projection. Unproject the
+    // pointer at two depths so picking follows the image during the transition.
+    const { ray } = this.raycaster;
+    ray.origin.set(ndc.x, ndc.y, -1).unproject(camera);
+    ray.direction.set(ndc.x, ndc.y, 1).unproject(camera).sub(ray.origin).normalize();
+    this.raycaster.camera = camera;
   }
 
   private getOrBuildGhostModel(modelId: string, isOnBoard: boolean) {
@@ -1978,7 +2237,7 @@ export class SimulatorScene3D {
 
   raycastWorkbench(ndc: THREE.Vector2, components: SimComponentInstance[]) {
     const raycaster = this.raycaster;
-    raycaster.setFromCamera(ndc, this.camera);
+    this.setWorkbenchRay(ndc);
 
     const rawHandleHits =
       this.allowPlugGrab && this.wirePlugHitMeshes.length > 0
@@ -2043,7 +2302,8 @@ export class SimulatorScene3D {
   }
 
   renderFrame(dt: number, sim: SimFrameResult, components: SimComponentInstance[], rs: SceneRenderState) {
-    if (this.camAnim) {
+    if (this.cameraAnimationInterrupted && this.controls.enabled) this.stopCameraAnimation();
+    if (this.camAnim && !this.cameraAnimationInterrupted) {
       this.camAnim.elapsed += dt;
       const rawT = Math.min(1, this.camAnim.elapsed / this.camAnim.duration);
       const ease = 1 - Math.pow(1 - rawT, 3);
@@ -2061,15 +2321,31 @@ export class SimulatorScene3D {
       this.scratchSpherical.theta = this.camAnim.startSph.theta + this.camAnim.dTheta * ease;
       this.scratchOffset.setFromSpherical(this.scratchSpherical);
       this.camera.position.copy(this.controls.target).add(this.scratchOffset);
-      if (rawT >= 1) this.camAnim = null;
+      if (rawT >= 1) {
+        const { topViewOnFinish, endTarget, endSph } = this.camAnim;
+        this.stopCameraAnimation();
+        if (topViewOnFinish) this.enterTopView(endTarget, endSph.radius);
+      } else if (this.camAnim.topViewOnFinish) {
+        this.blendTopProjection(this.scratchSpherical.radius, rawT);
+      }
     }
     this.controls.update();
+    if (this.orbitProjection && !this.cameraAnimationInterrupted) {
+      this.orbitProjection.elapsed += dt;
+      const progress = this.orbitProjection.elapsed / 0.2;
+      if (progress >= 1) {
+        this.stopCameraAnimation();
+      } else {
+        this.blendTopProjection(this.controls.getDistance(), 1 - progress, this.orbitProjection.zoom);
+      }
+    }
     this.probePulsePhase += dt;
 
     this.studioEnv.updateForCameraY(this.camera.position.y);
     this.studioEnv.updateShadowFocus(this.controls.target);
     // Hide elevated Layer 2/3 reference workplane grid in Observation mode for a clean distraction-free view!
     this.workPlaneGroup.visible = rs.isEditMode && this.activeWorkY > 0.05;
+    this.studioEnv.setDeskCenterHighlighted(!this.workPlaneGroup.visible);
 
     const canSpawnSmoke = this.smokeSpawnAccum >= 0.09;
     this.updateSelectionIndicator(sim, rs);
@@ -2601,6 +2877,12 @@ export class SimulatorScene3D {
     };
 
     this.wireNodes.forEach((wn) => {
+      if (this.placementWirePreview?.affected.has(wn.uid)) {
+        wn.fromPlug.group.visible = wn.toPlug.group.visible = false;
+        wn.normalMesh.visible = wn.xrayMesh.visible = false;
+        for (const particle of wn.particles) particle.visible = false;
+        return;
+      }
       const isBeingReplugged = replugUid === wn.uid;
       const isTraceWire = trace !== null && trace.highlightedWireUids.has(wn.uid);
       const isSecondaryNetWire = isTraceWire && focusWire !== null && focusWire !== wn.uid;
@@ -2771,7 +3053,7 @@ export class SimulatorScene3D {
       let allBurned = bp.wireUids.size > 0;
       let visibleWireCount = 0;
       bp.wireUids.forEach((wUid) => {
-        if (wUid !== replugUid) visibleWireCount++;
+        if (wUid !== replugUid && !this.placementWirePreview?.affected.has(wUid)) visibleWireCount++;
         if (trace !== null ? trace.highlightedWireUids.has(wUid) : focusWire === wUid) {
           hasHighlightedWire = true;
         }

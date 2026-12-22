@@ -11,6 +11,7 @@ import {
 import { StudioTheme } from './types';
 
 const KEY_LIGHT_OFFSET = new THREE.Vector3(10, 22, 14);
+export const WORKBENCH_GRID_OFFSET_Y = 0.003;
 
 function createDeskMatTexture(innerHex: string, midHex: string, outerHex: string): THREE.CanvasTexture {
   const c = document.createElement('canvas');
@@ -38,7 +39,7 @@ export function buildWorkbenchGrid(
   borderColor: number,
   opacity: number,
   borderOpacity = Math.min(0.9, opacity + 0.22)
-): THREE.Group {
+) {
   const hw = WORKBENCH_HALF_W;
   const hd = WORKBENCH_HALF_D;
   const stepX = WORKBENCH_W / WORKBENCH_COLS;
@@ -46,35 +47,36 @@ export function buildWorkbenchGrid(
   const halfCol = WORKBENCH_COLS / 2;
   const halfRow = WORKBENCH_ROWS / 2;
 
-  const cCenter = new THREE.Color(centerColor);
-  const cGrid = new THREE.Color(gridColor);
   const pts: number[] = [];
-  const cols: number[] = [];
-
-  const pushSeg = (x1: number, z1: number, x2: number, z2: number, color: THREE.Color) => {
-    pts.push(x1, 0, z1, x2, 0, z2);
-    cols.push(color.r, color.g, color.b, color.r, color.g, color.b);
-  };
-
   for (let i = 1; i < WORKBENCH_COLS; i++) {
+    if (i === halfCol) continue;
     const x = -hw + i * stepX;
-    pushSeg(x, -hd, x, hd, i === halfCol ? cCenter : cGrid);
+    pts.push(x, 0, -hd, x, 0, hd);
   }
   for (let j = 1; j < WORKBENCH_ROWS; j++) {
+    if (j === halfRow) continue;
     const z = -hd + j * stepZ;
-    pushSeg(-hw, z, hw, z, j === halfRow ? cCenter : cGrid);
+    pts.push(-hw, 0, z, hw, 0, z);
   }
 
   const gridGeo = new THREE.BufferGeometry();
   gridGeo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-  gridGeo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
   const gridMat = new THREE.LineBasicMaterial({
-    vertexColors: true,
+    color: gridColor,
     transparent: true,
     opacity,
     depthWrite: false
   });
   const gridLines = new THREE.LineSegments(gridGeo, gridMat);
+
+  const centerGeo = new THREE.BufferGeometry();
+  centerGeo.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute([0, 0, -hd, 0, 0, hd, -hw, 0, 0, hw, 0, 0], 3)
+  );
+  const centerMat = gridMat.clone();
+  centerMat.color.setHex(centerColor);
+  const centerLines = new THREE.LineSegments(centerGeo, centerMat);
 
   const borderGeo = new THREE.BufferGeometry();
   borderGeo.setAttribute(
@@ -90,8 +92,14 @@ export function buildWorkbenchGrid(
   const borderLoop = new THREE.LineLoop(borderGeo, borderMat);
 
   const group = new THREE.Group();
-  group.add(gridLines, borderLoop);
-  return group;
+  group.add(gridLines, centerLines, borderLoop);
+  group.position.y = WORKBENCH_GRID_OFFSET_Y;
+  return {
+    group,
+    setCenterHighlighted(highlighted: boolean) {
+      centerMat.color.setHex(highlighted ? centerColor : gridColor);
+    }
+  };
 }
 
 /**
@@ -111,8 +119,9 @@ export class StudioEnvironment {
   private deskMat: THREE.MeshStandardMaterial;
   private deskTexDark: THREE.CanvasTexture;
   private deskTexLight: THREE.CanvasTexture;
-  private deskGridDark: THREE.Group;
-  private deskGridLight: THREE.Group;
+  private deskGridDark: ReturnType<typeof buildWorkbenchGrid>;
+  private deskGridLight: ReturnType<typeof buildWorkbenchGrid>;
+  private deskCenterHighlighted = true;
 
   private readonly hemiGroundDarkTop = new THREE.Color(0x334155);
   private readonly hemiGroundDarkBottom = new THREE.Color(0xcbd5e1);
@@ -165,11 +174,8 @@ export class StudioEnvironment {
     scene.add(this.deskMesh);
 
     this.deskGridDark = buildWorkbenchGrid(0x38587a, 0x22344d, 0x38bdf8, 0.54, 0.42);
-    this.deskGridDark.position.y = 0.003;
     this.deskGridLight = buildWorkbenchGrid(0x64748b, 0x9fb0c5, 0x475569, 0.58, 0.52);
-    this.deskGridLight.position.y = 0.003;
-    this.deskGridLight.visible = false;
-    scene.add(this.deskGridDark, this.deskGridLight);
+    scene.add(this.deskGridDark.group, this.deskGridLight.group);
 
     this.setTheme('dark');
   }
@@ -187,13 +193,20 @@ export class StudioEnvironment {
     this.deskMat.map = isLight ? this.deskTexLight : this.deskTexDark;
     this.deskMat.envMapIntensity = isLight ? 0.22 : 0.12;
     this.deskMat.needsUpdate = true;
-    this.deskGridDark.visible = !isLight;
-    this.deskGridLight.visible = isLight;
+    this.deskGridDark.group.visible = !isLight;
+    this.deskGridLight.group.visible = isLight;
 
     this.hemiLight.color.setHex(isLight ? 0xffffff : 0xe2e8f0);
     this.keyLight.intensity = isLight ? 1.2 : 1.15;
     this.fillLight.color.setHex(isLight ? 0xe0f2fe : 0x93c5fd);
     this.fillLight.intensity = isLight ? 0.5 : 0.45;
+  }
+
+  setDeskCenterHighlighted(highlighted: boolean) {
+    if (this.deskCenterHighlighted === highlighted) return;
+    this.deskCenterHighlighted = highlighted;
+    this.deskGridDark.setCenterHighlighted(highlighted);
+    this.deskGridLight.setCenterHighlighted(highlighted);
   }
 
   /** Hide opaque desk floor & boost HemisphereLight ground fill smoothly when camera orbits underneath */

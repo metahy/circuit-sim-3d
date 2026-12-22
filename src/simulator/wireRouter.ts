@@ -2,6 +2,8 @@ import * as THREE from 'three';
 
 export const WIRE_BASE_CLEARANCE = 0.24;
 export const WIRE_LAYER_STEP = 0.085;
+const ROUTE_CLEARANCE_3D = 0.056;
+const RISER_CLEARANCE_XZ = 0.085;
 
 export interface WireObstacleBox {
   uid: string;
@@ -626,7 +628,7 @@ function wirePassesOverOtherRiser(
   risersB: Pt2D[],
   sharedEndpoints: Pt2D[]
 ): boolean {
-  const riserThreshSq = 0.085 * 0.085;
+  const riserThreshSq = RISER_CLEARANCE_XZ * RISER_CLEARANCE_XZ;
   for (const rb of risersB) {
     // Ignore if both wires legitimately share this exact riser column or wire endpoint
     if (sharedEndpoints.some((sp) => ptEq(rb, sp))) continue;
@@ -762,7 +764,7 @@ function wirePlansCollide3D(
   const sharedColsA = getSharedTakeoffCols(cornersA);
   const sharedColsB = getSharedTakeoffCols(cornersB);
 
-  const clearance = 0.056;
+  const clearance = ROUTE_CLEARANCE_3D;
   for (let i = 0; i < cornersA.length - 1; i++) {
     const a1 = cornersA[i];
     const a2 = cornersA[i + 1];
@@ -999,6 +1001,16 @@ function assignWireLayersInternal<
       const lastPt = wp[wp.length - 1];
       if (!risers.some((r) => ptEq(r, lastPt))) risers.push(lastPt);
     }
+    let minX = Math.min(item.pA.x, item.pB.x);
+    let maxX = Math.max(item.pA.x, item.pB.x);
+    let minZ = Math.min(item.pA.z, item.pB.z);
+    let maxZ = Math.max(item.pA.z, item.pB.z);
+    for (const [x, z] of wp) {
+      minX = Math.min(minX, x);
+      maxX = Math.max(maxX, x);
+      minZ = Math.min(minZ, z);
+      maxZ = Math.max(maxZ, z);
+    }
     return {
       idx,
       item,
@@ -1010,7 +1022,8 @@ function assignWireLayersInternal<
         [item.pB.x, item.pB.z]
       ] as [Pt2D, Pt2D],
       risers,
-      segs: buildSegmentsFromPts2D(wp)
+      segs: buildSegmentsFromPts2D(wp),
+      minX, maxX, minZ, maxZ
     };
   });
 
@@ -1021,23 +1034,27 @@ function assignWireLayersInternal<
   const inDegree = new Int32Array(n);
 
   for (let i = 0; i < n; i++) {
+    const a = entries[i];
     for (let j = i + 1; j < n; j++) {
+      const b = entries[j];
+      if (a.maxX + RISER_CLEARANCE_XZ < b.minX || b.maxX + RISER_CLEARANCE_XZ < a.minX ||
+          a.maxZ + RISER_CLEARANCE_XZ < b.minZ || b.maxZ + RISER_CLEARANCE_XZ < a.minZ) continue;
       // Wires sitting on well-separated vertical planes rarely collide at layer 0,
       // but still allow riser checks whenever a lower wire's vertical riser reaches near a higher wire!
       const sharedEnds: Pt2D[] = [];
-      for (const ea of entries[i].ends) {
-        for (const eb of entries[j].ends) {
+      for (const ea of a.ends) {
+        for (const eb of b.ends) {
           if (ptEq(ea, eb)) sharedEnds.push(ea);
         }
       }
 
-      const aOverB = wirePassesOverOtherRiser(entries[i].segs, entries[i].risers, entries[j].risers, sharedEnds);
-      const bOverA = wirePassesOverOtherRiser(entries[j].segs, entries[j].risers, entries[i].risers, sharedEnds);
-      const closeY = Math.abs(entries[i].baseTopY - entries[j].baseTopY) <= 0.35;
+      const aOverB = wirePassesOverOtherRiser(a.segs, a.risers, b.risers, sharedEnds);
+      const bOverA = wirePassesOverOtherRiser(b.segs, b.risers, a.risers, sharedEnds);
+      const closeY = Math.abs(a.baseTopY - b.baseTopY) <= 0.35;
       const cross =
         aOverB ||
         bOverA ||
-        (closeY && wiresConflict2D(entries[i].segs, entries[i].ends, entries[j].segs, entries[j].ends));
+        (closeY && wiresConflict2D(a.segs, a.ends, b.segs, b.ends));
       if (!cross) continue;
 
       conflicts[i].add(j);
@@ -1084,6 +1101,8 @@ function assignWireLayersInternal<
 
   const assignedLayer = new Int32Array(n).fill(-1);
   const committedPlans: (WireRoutePlan | null)[] = Array(n).fill(null);
+  const committedBounds: THREE.Box3[] = [];
+  const candidateBounds = new THREE.Box3();
   const committedRiserObs: WireObstacleBox[] = [];
   const MAX_SAFE_LAYER = 48;
 
@@ -1120,10 +1139,11 @@ function assignWireLayersInternal<
 
       // Exact 3D verification against every already-committed wire (catches vertical-riser piercing,
       // elevated-layer collisions with higher planes, and repeated parallel wire overlaps!)
+      candidateBounds.setFromPoints(candPlan.corners).expandByScalar(ROUTE_CLEARANCE_3D);
       let collides3D = false;
       for (let other = 0; other < n; other++) {
         const otherPlan = committedPlans[other];
-        if (!otherPlan) continue;
+        if (!otherPlan || !candidateBounds.intersectsBox(committedBounds[other])) continue;
         const oIt = entries[other].item;
         if (
           wirePlansCollide3D(
@@ -1165,6 +1185,7 @@ function assignWireLayersInternal<
         obsWithRisers
       );
     committedPlans[i] = finalPlan;
+    committedBounds[i] = new THREE.Box3().setFromPoints(finalPlan.corners);
 
     // Register vertical riser segments of this committed wire as thin pin-like obstacles so later wires
     // naturally choose clean non-colliding 2D L-paths instead of piercing unrelated vertical risers!

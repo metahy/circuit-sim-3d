@@ -75,6 +75,7 @@ export interface Comp3DNode {
   pinAnchors: Map<
     string,
     {
+      localPos: THREE.Vector3;
       worldPos: THREE.Vector3;
       mesh: THREE.Mesh;
       padFrame: THREE.Mesh;
@@ -1500,10 +1501,7 @@ export function buildComponentNode(
   const bodyMeshes: THREE.Mesh[] = [];
   const obstacleMeshes: THREE.Mesh[] = [];
   const originalColors = new Map<THREE.Material, number>();
-  const pinAnchors = new Map<
-    string,
-    { worldPos: THREE.Vector3; mesh: THREE.Mesh; padFrame: THREE.Mesh }
-  >();
+  const pinAnchors: Comp3DNode['pinAnchors'] = new Map();
 
   const trackBody = (m: THREE.Mesh, isHit = true, isObstacle = isHit) => {
     m.castShadow = true;
@@ -3531,8 +3529,9 @@ export function buildComponentNode(
     group.add(hit);
     hitCollectors.pinHitMeshes.push(hit);
 
-    const worldPos = new THREE.Vector3(px, pinTopY, pz).applyMatrix4(group.matrixWorld);
-    pinAnchors.set(p.id, { worldPos, mesh: pinMesh, padFrame });
+    const localPos = new THREE.Vector3(px, pinTopY, pz);
+    const worldPos = localPos.clone().applyMatrix4(group.matrixWorld);
+    pinAnchors.set(p.id, { localPos, worldPos, mesh: pinMesh, padFrame });
   }
 
   return {

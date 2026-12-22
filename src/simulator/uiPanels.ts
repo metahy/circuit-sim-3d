@@ -635,13 +635,17 @@ export function renderInspectorPanel(
   let customControlHtml = '';
   if (spec.kind === 'switch') {
     const closed = comp.switchClosed !== false;
-    customControlHtml = `
+    customControlHtml = isReadOnlyView
+      ? `<div class="insp-pot-meta">开关状态：${closed ? '闭合 ON' : '断开 OFF'}</div>`
+      : `
       <button id="btn-toggle-sw" class="tb-btn ${closed ? 'run-btn' : ''}" style="justify-content:center;width:100%">
         🔌 当前开关：${closed ? '闭合 ON（点击断开）' : '断开 OFF（点击闭合）'}
       </button>`;
   } else if (spec.kind === 'button') {
     const pressed = comp.switchClosed === true;
-    customControlHtml = `
+    customControlHtml = isReadOnlyView
+      ? `<div class="insp-pot-meta">按键状态：${pressed ? '按下 ON' : '常开 OFF'}</div>`
+      : `
       <button id="btn-press-tact" class="tb-btn ${pressed ? 'run-btn' : ''}" style="justify-content:center;width:100%">
         👆 ${pressed ? '已按下接通（松开弹起）' : '按住触发接通（点动）'}
       </button>
@@ -758,7 +762,9 @@ export function renderInspectorPanel(
             <button id="btn-toggle-pinion" class="tb-btn" style="padding:3px 8px;font-size:11px" title="装回 ${MOTOR_PINION_TEETH} 齿黄铜主动齿轮">光轴 · 装回 ${MOTOR_PINION_TEETH}T</button>
           </div>`
       : `<div class="insp-pot-meta" style="margin-top:4px">${pinionTeeth > 0 ? `主动齿轮：${pinionTeeth} 齿（模数 0.5）` : '输出轴：无齿轮（Ø2mm 光轴直驱）'}</div>`;
-    customControlHtml = `
+    customControlHtml = isReadOnlyView
+      ? `<div class="insp-pot-meta">${comp.stalled ? '正在模拟堵转' : '自由转动'}</div>${pinionControlHtml}`
+      : `
       <button id="btn-toggle-stall" class="tb-btn ${comp.stalled ? 'active' : ''}" style="justify-content:center;width:100%">
         ${comp.stalled ? '🧱 正在模拟堵转（点击松开）' : '🧱 模拟车轮卡死堵转（测过流）'}
       </button>${pinionControlHtml}`;
@@ -916,16 +922,41 @@ export function renderInspectorPanel(
     ${compConnHtml}
   `;
 
+  inspContent.querySelectorAll<HTMLButtonElement>('[data-jump-comp]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const uid = btn.dataset.jumpComp;
+      if (uid) cb.onFocusComp?.(uid);
+    });
+  });
+  inspContent.querySelectorAll<HTMLButtonElement>('[data-jump-wire]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const uid = btn.dataset.jumpWire;
+      if (uid) cb.onFocusWire?.(uid);
+    });
+  });
+  if (isReadOnlyView) {
+    inspContent.querySelectorAll<HTMLInputElement | HTMLButtonElement>('.insp-controls input, .insp-controls button')
+      .forEach((control) => { control.disabled = true; });
+    return;
+  }
+
   document.getElementById('btn-toggle-sw')?.addEventListener('click', () => cb.onToggleSwitch(comp));
   const btnTact = document.getElementById('btn-press-tact');
   if (btnTact && cb.onSetButtonPressed) {
-    const release = () => cb.onSetButtonPressed?.(comp, false);
+    const release = () => {
+      cb.onSetButtonPressed?.(comp, false);
+      btnTact.classList.toggle('run-btn', comp.switchClosed === true);
+    };
     btnTact.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
       ev.preventDefault();
+      btnTact.setPointerCapture(ev.pointerId);
       cb.onSetButtonPressed?.(comp, true);
+      btnTact.classList.toggle('run-btn', comp.switchClosed === true);
     });
     btnTact.addEventListener('pointerup', release);
     btnTact.addEventListener('pointercancel', release);
+    btnTact.addEventListener('lostpointercapture', release);
     btnTact.addEventListener('pointerleave', (ev) => {
       if ((ev.buttons & 1) !== 0) release();
     });
@@ -1071,18 +1102,6 @@ export function renderInspectorPanel(
     btn.addEventListener('click', () => {
       const idx = Number(btn.dataset.setLayer);
       if (!Number.isNaN(idx)) cb.onChangeElevation(comp, idx * LAYER_HEIGHT);
-    });
-  });
-  inspContent.querySelectorAll<HTMLButtonElement>('[data-jump-comp]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const uid = btn.dataset.jumpComp;
-      if (uid) cb.onFocusComp?.(uid);
-    });
-  });
-  inspContent.querySelectorAll<HTMLButtonElement>('[data-jump-wire]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const uid = btn.dataset.jumpWire;
-      if (uid) cb.onFocusWire?.(uid);
     });
   });
 }
