@@ -2,6 +2,13 @@ import * as THREE from 'three';
 
 const RADIAL_SEGMENTS = 8;
 export const WIRE_RADIUS = 0.026;
+export const DUPONT_HOUSING_WIDTH = 0.15;
+export const DUPONT_HOUSING_HEIGHT = 0.24;
+export const DUPONT_HOUSING_CENTER_Y = 0.16;
+export const DUPONT_PIN_INSERTION_DEPTH = 0.17;
+export const DUPONT_BOOT_HEIGHT = 0.05;
+export const DUPONT_BOOT_CENTER_Y = 0.295;
+export const DUPONT_WIRE_EXIT_Y = DUPONT_BOOT_CENTER_Y + DUPONT_BOOT_HEIGHT / 2;
 
 /** Match tessellation to the path: straight runs need one span, each fillet needs five. */
 export function sampleWirePath(path: THREE.CurvePath<THREE.Vector3>): THREE.Vector3[] {

@@ -103,11 +103,12 @@ export class BreadboardFace extends THREE.Mesh<THREE.BufferGeometry, THREE.MeshS
     const p = camera.projectionMatrix.elements;
     const view = camera.matrixWorldInverse.elements;
     const bounds = this.surfaceBounds.max;
+    const halfZ = Math.max(bounds.z, -this.surfaceBounds.min.z);
     const topY = origin.y + this.position.y + bounds.y;
     const centerZ = view[2] * origin.x + view[6] * topY + view[10] * origin.z + view[14];
     const swapAxes = rotQuarter % 2 !== 0;
-    const extentZ = Math.abs(view[2]) * (swapAxes ? bounds.z : bounds.x) +
-      Math.abs(view[10]) * (swapAxes ? bounds.x : bounds.z);
+    const extentZ = Math.abs(view[2]) * (swapAxes ? halfZ : bounds.x) +
+      Math.abs(view[10]) * (swapAxes ? bounds.x : halfZ);
     const closestW = Math.max(0.0001, p[15] + p[11] * (centerZ + extentZ));
     // Bound the scale at the nearest side, including off-axis perspective magnification.
     const scale = 0.5 * viewportHeightPx * p[5] / closestW * Math.hypot(1, p[11] / p[0], p[11] / p[5]);

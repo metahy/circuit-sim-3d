@@ -6,11 +6,17 @@ import { createServer } from 'vite';
 let vite;
 let geometry;
 let router;
+let deckWireNotches;
+let ledModels;
+let catalog;
 
 before(async () => {
   vite = await createServer({ configFile: false, server: { middlewareMode: true, ws: false, watch: null } });
   geometry = await vite.ssrLoadModule('/src/simulator/wireGeometry.ts');
   router = await vite.ssrLoadModule('/src/simulator/wireRouter.ts');
+  deckWireNotches = await vite.ssrLoadModule('/src/simulator/deckWireNotches.ts');
+  ledModels = await vite.ssrLoadModule('/src/simulator/partMeshFactory.ts');
+  catalog = await vite.ssrLoadModule('/src/simulator/catalog.ts');
 });
 
 after(async () => { await vite?.close(); });
@@ -58,6 +64,145 @@ test('crossing wires can find a clear layer and an enclosed route reports a conf
   const throughSolid = { pA: new Vector3(-1, 1, 0), pB: new Vector3(1, 2, 0), underEntryHigh: true };
   const slab = { uid: 'slab', minX: -7, maxX: 7, minY: 0.75, maxY: 1.25, minZ: -7, maxZ: 7 };
   assert.equal(router.assignWireLayersWithPlans([throughSolid], [slab]).get(throughSolid).plan.clearanceConflict, true);
+});
+
+test('a DuPont lead leaves its boot vertically before turning under an overhang', () => {
+  const exit = new Vector3(0, geometry.DUPONT_WIRE_EXIT_Y, 0);
+  const wire = { pA: exit, pB: new Vector3(1, exit.y, 0), plugA: true, plugB: true };
+  const overhang = { uid: 'dome', minX: -0.15, maxX: 0.15, minY: 0.49, maxY: 0.9, minZ: -0.23, maxZ: 0.23 };
+  const committed = router.assignWireLayersWithPlans([wire], [overhang]).get(wire).plan;
+  const preview = router.createPreviewWireRouter([], [overhang])(wire).plan;
+
+  for (const plan of [committed, preview]) {
+    assert.ok(!plan.clearanceConflict);
+    const points = geometry.sampleWirePath(router.buildWirePlanCurve(plan));
+    assert.ok(points[0].distanceTo(exit) < 1e-6);
+    assert.ok(points[1].y - exit.y >= 0.04);
+    assert.ok(Math.hypot(points[1].x - exit.x, points[1].z - exit.z) < 1e-6);
+    assert.ok(points.at(-2).y - wire.pB.y >= 0.04);
+    assert.ok(Math.hypot(points.at(-2).x - wire.pB.x, points.at(-2).z - wire.pB.z) < 1e-6);
+  }
+});
+
+test('an adjacent DuPont lead rises straight past the LED while a lead across its flange detours', () => {
+  const boardTop = 0.28;
+  for (const modelId of ['led-red', 'led-green', 'led-blue', 'led-rgb']) {
+    const bounds = ledModels.getLedWireObstacleBoxes(catalog.getCatalogItem(modelId));
+    const obstacles = bounds.map(({ min, max }, i) => ({
+      uid: `led:${i}`,
+      minX: min.x, maxX: max.x, minZ: min.z, maxZ: max.z,
+      minY: min.y + boardTop, maxY: max.y + boardTop
+    }));
+    const exit = new Vector3(0, boardTop + geometry.DUPONT_WIRE_EXIT_Y, -catalog.PITCH);
+    const adjacent = { pA: exit, pB: new Vector3(-3, exit.y, exit.z), plugA: true };
+    const committed = router.assignWireLayersWithPlans([adjacent], obstacles).get(adjacent).plan;
+    const preview = router.createPreviewWireRouter([], obstacles)(adjacent).plan;
+    for (const plan of [committed, preview]) {
+      assert.ok(!plan.clearanceConflict, modelId);
+      const travel = plan.corners.findIndex(({ y }) => Math.abs(y - plan.travelY) < 1e-6);
+      assert.ok(plan.travelY - exit.y > 0.1 && travel > 0, modelId);
+      assert.ok(plan.corners.slice(0, travel + 1).every(({ x, z }) => x === exit.x && z === exit.z), modelId);
+    }
+
+    const height = obstacles[0].minY + 0.02;
+    const acrossFlange = { pA: new Vector3(-1, height, 0), pB: new Vector3(1, height, 0), directSolder: true };
+    const detour = router.assignWireLayersWithPlans([acrossFlange], obstacles).get(acrossFlange).plan;
+    assert.ok(!detour.clearanceConflict, modelId);
+    assert.ok(detour.corners.some(({ z }) => Math.abs(z) > catalog.PITCH), modelId);
+  }
+});
+
+test('cross-deck leads use the open sides and keep clearance when a notch is blocked', () => {
+  const notches = deckWireNotches.getDeckWireNotches(7.4, 4.4, { x: 0, z: 0, rotQuarter: 0 });
+  const plate = {
+    uid: 'deck', minX: -3.7, maxX: 3.7, minY: 1.88, maxY: 2, minZ: -2.2, maxZ: 2.2,
+    isCarrierPlate: true, notches
+  };
+  const first = { pA: new Vector3(0.4, 0.45, -1.5), pB: new Vector3(0.4, 2.28, -0.45), underEntryHigh: true };
+  const second = { pA: new Vector3(1.2, 0.62, 1.7), pB: new Vector3(1.2, 2.35, 0.49), underEntryHigh: true };
+  const crossing = (plan) => {
+    assert.ok(!plan.clearanceConflict);
+    const points = geometry.sampleWirePath(router.buildWirePlanCurve(plan));
+    const i = points.findIndex((point) => point.y > 1.94);
+    assert.ok(i > 0);
+    const t = (1.94 - points[i - 1].y) / (points[i].y - points[i - 1].y);
+    return points[i - 1].clone().lerp(points[i], t);
+  };
+  const plans = router.assignWireLayersWithPlans([first, second], [plate]);
+  const a = crossing(plans.get(first).plan);
+  const b = crossing(plans.get(second).plan);
+  assert.ok(a.z < notches[0].innerEdge && a.z > plate.minZ);
+  assert.ok(b.z > notches[1].innerEdge && b.z < plate.maxZ);
+
+  const covers = [
+    { uid: 'back', minZ: -2.25, maxZ: -1.6 },
+    { uid: 'front', minZ: 1.6, maxZ: 2.25 }
+  ].map(box => ({ minX: -2.5, maxX: 2.5, minY: 2.01, maxY: 2.22, ...box }));
+  const c = crossing(router.createPreviewWireRouter([], [plate, ...covers])(first).plan);
+  assert.ok(Math.abs(c.x) > 3.7 || Math.abs(c.z) > 2.2);
+});
+
+test('the upper deck support footprint has symmetric open notches and solid mounting corners', () => {
+  const isOpen = (x, z) => deckWireNotches.isPointInDeckWireNotch(7.4, 4.4, x, z);
+  for (const sign of [-1, 1]) {
+    assert.ok(isOpen(0, sign * 1.96));
+    assert.ok(!isOpen(0, sign * 1.68));
+    assert.ok(!isOpen(sign * 3, sign * 1.96));
+  }
+});
+
+test('a lead can turn at right angles on the plate before descending into a notch', () => {
+  const notches = deckWireNotches.getDeckWireNotches(7.4, 4.4, { x: 0, z: 0, rotQuarter: 1 });
+  const plate = {
+    uid: 'rotated', minX: -2.2, maxX: 2.2, minY: 1.88, maxY: 2, minZ: -3.7, maxZ: 3.7,
+    isCarrierPlate: true, notches
+  };
+  const body = { uid: 'body', minX: 0.45, maxX: 1.1, minY: 2.01, maxY: 2.6, minZ: -0.28, maxZ: 0.15 };
+  const wire = { pA: new Vector3(1.95, 0.85, 0.8), pB: new Vector3(0, 2.28, 0), underEntryHigh: true };
+  const { plan } = router.assignWireLayersWithPlans([wire], [plate, body]).get(wire);
+  assert.ok(!plan.clearanceConflict);
+  const end = plan.corners.at(-1);
+  const bend = plan.corners.at(-2);
+  const entry = plan.corners.at(-3);
+  assert.equal(bend.y, end.y);
+  assert.equal(entry.y, end.y);
+  assert.equal(bend.x, end.x);
+  assert.equal(bend.z, entry.z);
+  assert.ok(entry.x > notches[0].innerEdge && entry.x < plate.maxX);
+  assert.ok(plan.filletRadius > 0);
+});
+
+test('a cross-deck solder lead changes height beyond the carrier plate', () => {
+  const wire = { pA: new Vector3(-0.75, 0.4, 0), pB: new Vector3(0, 2.1, 0), underEntryHigh: true };
+  const plate = {
+    uid: 'deck', minX: -0.45, maxX: 0.45, minY: 1.87, maxY: 2, minZ: -0.6, maxZ: 0.6, isCarrierPlate: true
+  };
+  const { plan } = router.assignWireLayersWithPlans([wire], [plate]).get(wire);
+  assert.ok(!plan.clearanceConflict);
+
+  const points = geometry.sampleWirePath(router.buildWirePlanCurve(plan));
+  const index = points.findIndex((point) => point.y >= plate.maxY);
+  assert.ok(index > 0);
+  const a = points[index - 1];
+  const b = points[index];
+  const atPlate = a.clone().lerp(b, (plate.maxY - a.y) / (b.y - a.y));
+  assert.ok(atPlate.x < plate.minX - geometry.WIRE_RADIUS);
+});
+
+test('a DuPont lead can rise beside a wire across its takeoff column', () => {
+  const crossing = { uid: 'crossing', pA: new Vector3(-1, 0.49, 0), pB: new Vector3(1, 0.49, 0) };
+  const plan = router.computeWireRoutePlan(crossing.pA, crossing.pB, 0, false, true);
+  const input = { pA: new Vector3(0, 0.32, 0), pB: new Vector3(0, 0.32, 2), plugA: true, plugB: true };
+  const result = router.createPreviewWireRouter([{ ...crossing, plan }])(input);
+  assert.ok(!result.plan.clearanceConflict);
+
+  const points = geometry.sampleWirePath(router.buildWirePlanCurve(result.plan));
+  const above = points.findIndex((point) => point.y >= crossing.pA.y);
+  assert.ok(above > 0);
+  const a = points[above - 1];
+  const b = points[above];
+  const atCrossing = a.clone().lerp(b, (crossing.pA.y - a.y) / (b.y - a.y));
+  assert.ok(Math.abs(atCrossing.z) > geometry.WIRE_RADIUS * 2 || Math.abs(atCrossing.x) > 1 + geometry.WIRE_RADIUS * 2);
 });
 
 test('the preview router can omit the wire being replugged and restore it for the next preview', () => {

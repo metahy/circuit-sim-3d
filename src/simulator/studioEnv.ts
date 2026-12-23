@@ -92,6 +92,8 @@ export function buildWorkbenchGrid(
   const borderLoop = new THREE.LineLoop(borderGeo, borderMat);
 
   const group = new THREE.Group();
+  // Reference lines belong behind translucent models at every orbit angle.
+  group.renderOrder = -1;
   group.add(gridLines, centerLines, borderLoop);
   group.position.y = WORKBENCH_GRID_OFFSET_Y;
   return {
@@ -175,6 +177,8 @@ export class StudioEnvironment {
 
     this.deskGridDark = buildWorkbenchGrid(0x38587a, 0x22344d, 0x38bdf8, 0.54, 0.42);
     this.deskGridLight = buildWorkbenchGrid(0x64748b, 0x9fb0c5, 0x475569, 0.58, 0.52);
+    this.deskGridDark.group.renderOrder = -2;
+    this.deskGridLight.group.renderOrder = -2;
     scene.add(this.deskGridDark.group, this.deskGridLight.group);
 
     this.setTheme('dark');

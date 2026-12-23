@@ -1,8 +1,21 @@
 /**
- * Lightweight Web Audio synthesizer for active 5V piezo buzzers.
+ * Web Audio voices for active and externally driven piezo buzzers.
  * Lazily initializes on user interaction, caps volume to a comfortable desk level,
  * and ramps gain smoothly to prevent clicks/pops on momentary tactile button presses.
  */
+export interface BuzzerTone {
+  uid: string;
+  level: number;
+  frequency: number;
+}
+
+interface PassiveVoice {
+  osc: OscillatorNode;
+  gain: GainNode;
+  level: number;
+  active: boolean;
+}
+
 export class BuzzerAudioEngine {
   private ctx: AudioContext | null = null;
   private oscMain: OscillatorNode | null = null;
@@ -10,6 +23,7 @@ export class BuzzerAudioEngine {
   private gainMaster: GainNode | null = null;
   private muted = false;
   private currentLevel = 0;
+  private passiveVoices = new Map<string, PassiveVoice>();
 
   isMuted(): boolean {
     return this.muted;
@@ -19,6 +33,11 @@ export class BuzzerAudioEngine {
     this.muted = muted;
     if (muted) this.applyGain(0);
     else this.applyGain(this.currentLevel);
+    if (this.ctx) {
+      for (const voice of this.passiveVoices.values()) {
+        voice.gain.gain.setTargetAtTime(muted ? 0 : voice.level, this.ctx.currentTime, 0.015);
+      }
+    }
   }
 
   /** Call from any pointer/key gesture to unlock AudioContext cleanly under browser autoplay policies. */
@@ -65,16 +84,54 @@ export class BuzzerAudioEngine {
   }
 
   /** Update buzzer loudness (0..1) every frame from live MNA telemetry. */
-  setLevel(level: number): void {
+  setLevel(level: number, tones: readonly BuzzerTone[] = []): void {
     const clamped = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
     this.currentLevel = clamped;
-    if (clamped > 0.01 && !this.muted && !this.ctx) {
+    const hasSound = clamped > 0.01 || tones.length > 0;
+    if (hasSound && !this.muted && !this.ctx) {
       this.unlock();
     }
-    if (this.ctx && this.ctx.state === 'suspended' && clamped > 0.01 && !this.muted) {
+    if (this.ctx && this.ctx.state === 'suspended' && hasSound && !this.muted) {
       this.ctx.resume().catch(() => {});
     }
     this.applyGain(this.muted ? 0 : clamped);
+    this.syncPassiveVoices(tones);
+  }
+
+  private syncPassiveVoices(tones: readonly BuzzerTone[]): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const time = ctx.currentTime;
+    const mix = 0.045 / Math.max(1, Math.sqrt(tones.length));
+    for (const tone of tones) {
+      let voice = this.passiveVoices.get(tone.uid);
+      if (!voice) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = tone.frequency;
+        gain.gain.value = 0;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.onended = () => { osc.disconnect(); gain.disconnect(); };
+        osc.start();
+        voice = { osc, gain, level: 0, active: false };
+        this.passiveVoices.set(tone.uid, voice);
+      }
+      voice.active = true;
+      voice.level = Math.max(0, Math.min(1, tone.level)) * mix;
+      voice.osc.frequency.setTargetAtTime(tone.frequency, time, 0.018);
+      voice.gain.gain.setTargetAtTime(this.muted ? 0 : voice.level, time, 0.015);
+    }
+    for (const [uid, voice] of this.passiveVoices) {
+      if (voice.active) {
+        voice.active = false;
+        continue;
+      }
+      voice.gain.gain.setTargetAtTime(0, time, 0.012);
+      voice.osc.stop(time + 0.06);
+      this.passiveVoices.delete(uid);
+    }
   }
 
   private applyGain(level: number): void {
@@ -92,6 +149,7 @@ export class BuzzerAudioEngine {
     try {
       this.oscMain?.stop();
       this.oscHarm?.stop();
+      for (const voice of this.passiveVoices.values()) voice.osc.stop();
       this.ctx?.close().catch(() => {});
     } catch {
       // ignore
@@ -100,5 +158,6 @@ export class BuzzerAudioEngine {
     this.oscMain = null;
     this.oscHarm = null;
     this.gainMaster = null;
+    this.passiveVoices.clear();
   }
 }

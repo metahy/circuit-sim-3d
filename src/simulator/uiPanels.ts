@@ -1,4 +1,4 @@
-import { CATEGORY_META, DOMAIN_META, getCatalogItem, LAYER_HEIGHT, PART_CATALOG, WIRE_PALETTE_ITEMS } from './catalog';
+import { CATEGORY_META, DOMAIN_META, GEAR_MODULE_MM, getCatalogItem, getSwitchPositionLabel, LAYER_HEIGHT, MAX_COMPONENT_ELEVATION, PART_CATALOG, WIRE_PALETTE_ITEMS } from './catalog';
 import { InspectTraceResult } from './circuitTrace';
 import {
   getAxleLengthMm,
@@ -436,6 +436,10 @@ function formatRgbReadoutHtml(rgb?: [number, number, number]): string {
 
 export interface InspectorCallbacks {
   getPluggedHoles: (comp: SimComponentInstance) => { pinId: string; holeId: string | null }[];
+  getElevation: (comp: SimComponentInstance) => number;
+  getAssemblyMoveState: (comp: SimComponentInstance) => { count: number; active: boolean } | null;
+  onToggleAssemblyMove: (comp: SimComponentInstance) => void;
+  onSetExactElevation: (comp: SimComponentInstance, y: number) => void;
   onToggleSwitch: (comp: SimComponentInstance) => void;
   onSetButtonPressed?: (comp: SimComponentInstance, pressed: boolean) => void;
   onToggleStall: (comp: SimComponentInstance) => void;
@@ -628,6 +632,12 @@ export function renderInspectorPanel(
     return;
   }
   const spec = getCatalogItem(comp.modelId);
+  const voltageLabel = spec.kind === 'regulator' ? '稳压输出'
+    : spec.kind === 'potentiometer' ? '滑动端压差'
+    : spec.kind === 'ne555' ? 'OUT 输出'
+    : spec.kind === 'lm393' ? 'OUT1 输出'
+    : spec.kind === 'nmos' ? '漏源电压 VDS' : '两端压差';
+  const assembly = isReadOnlyView ? null : cb.getAssemblyMoveState(comp);
   const tel = simResult.components[comp.uid];
   const health = tel?.health ?? 'ok';
   const healthLabel = health === 'burned' ? '💥 已烧毁' : health === 'hot' ? '🔥 过热警告' : '✓ 正常';
@@ -635,11 +645,12 @@ export function renderInspectorPanel(
   let customControlHtml = '';
   if (spec.kind === 'switch') {
     const closed = comp.switchClosed !== false;
+    const position = getSwitchPositionLabel(spec, closed);
     customControlHtml = isReadOnlyView
-      ? `<div class="insp-pot-meta">开关状态：${closed ? '闭合 ON' : '断开 OFF'}</div>`
+      ? `<div class="insp-pot-meta">开关状态：${position}</div>`
       : `
       <button id="btn-toggle-sw" class="tb-btn ${closed ? 'run-btn' : ''}" style="justify-content:center;width:100%">
-        🔌 当前开关：${closed ? '闭合 ON（点击断开）' : '断开 OFF（点击闭合）'}
+        🔌 ${position} · 切换到 ${getSwitchPositionLabel(spec, !closed)}
       </button>`;
   } else if (spec.kind === 'button') {
     const pressed = comp.switchClosed === true;
@@ -761,7 +772,7 @@ export function renderInspectorPanel(
             <span>输出轴模式</span>
             <button id="btn-toggle-pinion" class="tb-btn" style="padding:3px 8px;font-size:11px" title="装回 ${MOTOR_PINION_TEETH} 齿黄铜主动齿轮">光轴 · 装回 ${MOTOR_PINION_TEETH}T</button>
           </div>`
-      : `<div class="insp-pot-meta" style="margin-top:4px">${pinionTeeth > 0 ? `主动齿轮：${pinionTeeth} 齿（模数 0.5）` : '输出轴：无齿轮（Ø2mm 光轴直驱）'}</div>`;
+      : `<div class="insp-pot-meta" style="margin-top:4px">${pinionTeeth > 0 ? `主动齿轮：${pinionTeeth} 齿（模数 ${GEAR_MODULE_MM}）` : '输出轴：无齿轮（Ø2mm 光轴直驱）'}</div>`;
     customControlHtml = isReadOnlyView
       ? `<div class="insp-pot-meta">${comp.stalled ? '正在模拟堵转' : '自由转动'}</div>${pinionControlHtml}`
       : `
@@ -837,6 +848,7 @@ export function renderInspectorPanel(
     'direct-wire': '直连导线',
     'breadboard-wire': '铜条+导线',
     'breadboard-strip': '同列铜条直连',
+    internal: '器件内部直连',
     unconnected: '悬空'
   };
   const compConnHtml =
@@ -884,10 +896,11 @@ export function renderInspectorPanel(
     ${
       spec.pins.length > 0
         ? `<div class="meter-grid">
-            <div class="meter-card"><div class="meter-k">${spec.kind === 'regulator' ? '稳压输出' : spec.kind === 'potentiometer' ? '滑动端压差' : '两端压差'}</div><div class="meter-v" id="m-v">${(tel?.voltage ?? 0).toFixed(2)} V</div></div>
+            <div class="meter-card"><div class="meter-k">${voltageLabel}</div><div class="meter-v" id="m-v">${(tel?.voltage ?? 0).toFixed(2)} V</div></div>
             <div class="meter-card"><div class="meter-k">实时电流</div><div class="meter-v" id="m-i">${formatCurrent(tel?.current ?? 0)}</div></div>
             <div class="meter-card"><div class="meter-k">消耗功率</div><div class="meter-v" id="m-p">${(tel?.power ?? 0).toFixed(2)} W</div></div>
             <div class="meter-card"><div class="meter-k">实时温度</div><div class="meter-v" id="m-t">${(tel?.temperature ?? 25).toFixed(0)} °C</div></div>
+            ${spec.kind === 'piezo' ? `<div class="meter-card"><div class="meter-k">音频频率</div><div class="meter-v" id="m-freq">${tel?.buzzerFrequency ? `${Math.round(tel.buzzerFrequency)} Hz` : '静音'}</div></div>` : ''}
           </div>`
         : ''
     }
@@ -905,6 +918,14 @@ export function renderInspectorPanel(
                       <button class="layer-seg ${(comp.y ?? 0) >= 2.4 ? 'active' : ''}" data-set-layer="2">3层</button>
                     </div>
                   </div>
+                  <div class="insp-input-row">
+                    <label for="inp-exact-elevation">离桌高度 Y</label>
+                    <input id="inp-exact-elevation" type="number" min="0" max="${MAX_COMPONENT_ELEVATION}" step="0.0001"
+                      value="${Number(cb.getElevation(comp).toFixed(4))}" />
+                  </div>
+                  ${assembly ? `<button id="btn-move-assembly" class="tb-btn ${assembly.active ? 'active' : ''}"
+                    type="button" aria-pressed="${assembly.active}"
+                    title="${assembly.active ? '恢复单件拖动，可拖离拆开' : '拖动组内任一零件，即可移动整组'}">移动整组（${assembly.count} 件）</button>` : ''}
                   <div class="insp-btn-row">
                     <button id="btn-rot-sel" class="tb-btn" style="justify-content:center">↻ 旋转 90° (R)</button>
                     <button id="btn-del-sel" class="tb-btn danger-btn" style="justify-content:center">🗑️ 删除 (Del)</button>
@@ -1098,6 +1119,23 @@ export function renderInspectorPanel(
   }
   document.getElementById('btn-rot-sel')?.addEventListener('click', () => cb.onRotateSelected(comp));
   document.getElementById('btn-del-sel')?.addEventListener('click', cb.onDeleteSelected);
+  inspContent.querySelector('#btn-move-assembly')?.addEventListener('click', () => cb.onToggleAssemblyMove(comp));
+  const elevation = inspContent.querySelector<HTMLInputElement>('#inp-exact-elevation');
+  if (elevation) {
+    const restoreElevation = () => {
+      elevation.value = String(Number(cb.getElevation(comp).toFixed(4)));
+    };
+    elevation.addEventListener('change', () => {
+      cb.onSetExactElevation(comp, elevation.valueAsNumber);
+      restoreElevation();
+    });
+    elevation.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') restoreElevation();
+      else if (event.key !== 'Enter') return;
+      event.preventDefault();
+      elevation.blur();
+    });
+  }
   inspContent.querySelectorAll<HTMLButtonElement>('[data-set-layer]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const idx = Number(btn.dataset.setLayer);
@@ -1150,6 +1188,7 @@ export function updateInspectorLiveNumbers(
   setText('m-i', formatCurrent(tel.current));
   setText('m-p', `${tel.power.toFixed(2)} W`);
   setText('m-t', `${tel.temperature.toFixed(0)} °C`);
+  setText('m-freq', tel.buzzerFrequency ? `${Math.round(tel.buzzerFrequency)} Hz` : '静音');
 
   const hEl = document.getElementById('m-health');
   if (hEl) {

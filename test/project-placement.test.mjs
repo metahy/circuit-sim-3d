@@ -6,12 +6,14 @@ let vite;
 let storage;
 let workbench;
 let presets;
+let breadboard;
 
 before(async () => {
   vite = await createServer({ configFile: false, server: { middlewareMode: true, ws: false, watch: null } });
   storage = await vite.ssrLoadModule('/src/simulator/projectStorage.ts');
   workbench = await vite.ssrLoadModule('/src/simulator/workbench.ts');
   presets = await vite.ssrLoadModule('/src/simulator/presets.ts');
+  breadboard = await vite.ssrLoadModule('/src/simulator/breadboard.ts');
 });
 
 after(async () => { await vite?.close(); });
@@ -47,8 +49,11 @@ test('strict import reports out-of-bounds parts and pins over solid breadboard a
 });
 
 test('moving a carrier into a filled hole introduces a conflict and moving it back resolves it', () => {
-  const before = { components: [board, battery, resistor], wires: [wire] };
-  const after = { ...before, components: [{ ...board, x: 10.08 }, battery, resistor] };
+  const movedBoard = { ...board, x: 10.08 };
+  const center = breadboard.getHoleWorldPos(movedBoard, 'A3');
+  const alignedResistor = { ...resistor, x: center.x, z: center.z };
+  const before = { components: [board, battery, alignedResistor], wires: [wire] };
+  const after = { ...before, components: [movedBoard, battery, alignedResistor] };
   assert.match(workbench.getNewPlacementError(before, after), /A1/);
   assert.equal(workbench.getNewPlacementError(after, before), undefined);
 });

@@ -38,8 +38,8 @@ export interface BreadboardSpec {
 function buildBreadboardSpec(modelId: string, cols: number, railBlocks: number): BreadboardSpec {
   const holes: BreadboardHoleDef[] = [];
   const railConfigs: { gz: number; prefix: string; group: BreadboardHoleDef['group'] }[] = [
-    { gz: -8, prefix: 'TP', group: 'rail-top-pos' },
-    { gz: -7, prefix: 'TN', group: 'rail-top-neg' },
+    { gz: -9, prefix: 'TP', group: 'rail-top-pos' },
+    { gz: -8, prefix: 'TN', group: 'rail-top-neg' },
     { gz: 7, prefix: 'BP', group: 'rail-bot-pos' },
     { gz: 8, prefix: 'BN', group: 'rail-bot-neg' }
   ];
@@ -77,7 +77,7 @@ function buildBreadboardSpec(modelId: string, cols: number, railBlocks: number):
       holes.push({
         holeId: `${rowLetter}${col}`,
         gx,
-        gz: -5 + rIdx,
+        gz: -6 + rIdx,
         busId: `bus:TOP_${col}`,
         group: 'strip-top'
       });
@@ -230,10 +230,11 @@ export function findBreadboardAtXZ(
   for (const board of boards) {
     if (compY !== undefined && !isCompOnBoardLayer(compY, board)) continue;
     const bSpec = getCatalogItem(board.modelId);
-    const odd = ((board.rotQuarter % 2) + 2) % 2 === 1;
-    const hw = (odd ? bSpec.size.d : bSpec.size.w) * 0.5;
-    const hd = (odd ? bSpec.size.w : bSpec.size.d) * 0.5;
-    if (Math.abs(wx - board.x) <= hw && Math.abs(wz - board.z) <= hd) {
+    const [localX, localZ] = rotateGridOffset(wx - board.x, wz - board.z, -board.rotQuarter);
+    if (
+      Math.abs(localX - (bSpec.bodyCenter?.x ?? 0)) <= bSpec.size.w * 0.5 &&
+      Math.abs(localZ - (bSpec.bodyCenter?.z ?? 0)) <= bSpec.size.d * 0.5
+    ) {
       return { board, topY: (board.y ?? 0) + BREADBOARD_TOP_Y };
     }
   }

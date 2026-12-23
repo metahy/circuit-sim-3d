@@ -1,6 +1,15 @@
 import { getCatalogItem, getPinWorldXZ } from './catalog';
 import { findNearestBoardHole, getBoardHoleDef, HOLE_SNAP_RADIUS } from './breadboard';
 import {
+  advanceSignalDevice,
+  convergeSignalDevice,
+  createSignalDeviceState,
+  getPiezoFrequency,
+  getPiezoLevel,
+  stampSignalDevice,
+  type SignalDeviceState
+} from './signalDevices';
+import {
   ComponentHealth,
   SimComponentInstance,
   SimComponentTelemetry,
@@ -53,6 +62,7 @@ interface CompDynamicState {
   l293VLogic: number;
   l293VPwr: number;
   l293BridgeMask: number;
+  signal?: SignalDeviceState;
 }
 
 class UnionFind {
@@ -170,11 +180,17 @@ interface CompiledTopology {
   compPinNodes: Int32Array[];
   /** Node indices per wire: [from0, to0, from1, to1, ...]; -2 marks a dangling/invalid endpoint */
   wireNodes: Int32Array;
+  stampComponentIndices: number[];
+  stampWireIndices: number[];
 }
 
 const SW_CLOSED_R = 0.03;
 const WIRE_R = 0.04; // Realistic 40mΩ copper jumper resistance -> exact wire current!
 const G_MIN = 1e-8;  // Tiny leak conductance preventing singular matrices on floating nodes
+const DEFAULT_SUBSTEPS = 8;
+const FASTEST_SIGNAL_STEP = 1 / 48000;
+const MAX_SIGNAL_SUBSTEPS = 768;
+const SIGNAL_MATRIX_WORK_BUDGET = 600000;
 
 export class CircuitMNASolver {
   private states = new Map<string, CompDynamicState>();
@@ -221,6 +237,7 @@ export class CircuitMNASolver {
       st.l293VLogic = 0;
       st.l293VPwr = 0;
       st.l293BridgeMask = 0;
+      st.signal = undefined;
     });
     this.wireStates.forEach((ws) => {
       ws.temp = 25;
@@ -326,6 +343,7 @@ export class CircuitMNASolver {
         const pk = pinNodeKey(comp.uid, pin.id);
         uf.find(pk);
         islandUf.find(pk);
+        if (pin.connectedTo) uf.union(pk, pinNodeKey(comp.uid, pin.connectedTo));
         activeTerminals.push(pk);
         // Keep galvanically isolated pin groups (relay coil vs contacts, DPDT pole 1 vs pole 2) in separate islands!
         const isSecondGroup =
@@ -403,8 +421,18 @@ export class CircuitMNASolver {
     const rootToIdx = new Map<string, number>();
     groundRoots.forEach((r) => rootToIdx.set(r, -1));
 
+    // A floating island containing only resistors and jumper wires has zero voltage and current.
+    // Keep its telemetry, but keep its nodes out of the matrix and the signal timestep budget.
+    const solvedIslands = new Set<string>();
+    for (const comp of components) {
+      const spec = getCatalogItem(comp.modelId);
+      if (spec.kind === 'resistor') continue;
+      for (const pin of spec.pins) solvedIslands.add(islandUf.find(pinNodeKey(comp.uid, pin.id)));
+    }
+
     let nextIdx = 0;
     const getNodeIdx = (termKey: string): number => {
+      if (!solvedIslands.has(islandUf.find(termKey))) return -1;
       const r = uf.find(termKey);
       let idx = rootToIdx.get(r);
       if (idx === undefined) {
@@ -416,16 +444,19 @@ export class CircuitMNASolver {
 
     for (const t of activeTerminals) getNodeIdx(t);
 
-    const compPinNodes: Int32Array[] = components.map((comp) => {
+    const stampComponentIndices: number[] = [];
+    const compPinNodes: Int32Array[] = components.map((comp, ci) => {
       const spec = getCatalogItem(comp.modelId);
       if (spec.kind === 'breadboard' || spec.pins.length === 0) return new Int32Array(0);
       const arr = new Int32Array(spec.pins.length);
       for (let i = 0; i < spec.pins.length; i++) {
         arr[i] = getNodeIdx(pinNodeKey(comp.uid, spec.pins[i].id));
       }
+      if (arr.length >= 2 && arr.some((node) => node >= 0)) stampComponentIndices.push(ci);
       return arr;
     });
 
+    const stampWireIndices: number[] = [];
     const wireNodes = new Int32Array(wires.length * 2);
     for (let wi = 0; wi < wires.length; wi++) {
       const w = wires[wi];
@@ -435,10 +466,11 @@ export class CircuitMNASolver {
       } else {
         wireNodes[wi * 2] = getNodeIdx(endpointNodeKey(w.from, boardModelMap));
         wireNodes[wi * 2 + 1] = getNodeIdx(endpointNodeKey(w.to, boardModelMap));
+        if (wireNodes[wi * 2] !== wireNodes[wi * 2 + 1]) stampWireIndices.push(wi);
       }
     }
 
-    const topo: CompiledTopology = { key, nodeCount: nextIdx, compPinNodes, wireNodes };
+    const topo: CompiledTopology = { key, nodeCount: nextIdx, compPinNodes, wireNodes, stampComponentIndices, stampWireIndices };
     this.compiledTopo = topo;
 
     // Resize reusable flat buffers if needed & reset warm-start vector on topology change
@@ -517,9 +549,32 @@ export class CircuitMNASolver {
     const b = this.vecB;
     const lastV = this.lastV;
 
-    // 3. Sub-stepped MNA Transient Integration (8 substeps per frame -> dt ~ 2ms)
-    const substeps = 8;
-    const clampedFrameDt = Math.min(frameDt, 0.033);
+    const specs = components.map((c) => getCatalogItem(c.modelId));
+    const compStates = components.map((c) => this.getState(c.uid));
+    const wireStateList = wires.map((w) => this.getWireState(w.uid));
+    let stepLimit = Infinity;
+    for (let i = 0; i < specs.length; i++) {
+      const state = compStates[i];
+      const spec = specs[i];
+      if (spec.kind === 'ne555' || spec.kind === 'lm393' || spec.kind === 'nmos' || spec.kind === 'piezo') {
+        if (state.signal?.kind !== spec.kind) state.signal = createSignalDeviceState(spec.kind, spec.capacitance);
+        if (state.signal?.kind === 'ne555') {
+          if (state.health !== 'burned') stepLimit = Math.min(stepLimit, state.signal.stepLimit);
+          state.signal.stepLimit = Infinity;
+        }
+      } else if (state.signal) {
+        state.signal = undefined;
+      }
+    }
+
+    // Preserve the default work on ordinary circuits. Bound additional solves by matrix size.
+    const clampedFrameDt = Math.max(1e-6, Math.min(frameDt, 0.033));
+    let substeps = DEFAULT_SUBSTEPS;
+    if (Number.isFinite(stepLimit) && stepLimit < clampedFrameDt / DEFAULT_SUBSTEPS) {
+      const solveBudget = Math.min(MAX_SIGNAL_SUBSTEPS, Math.floor(SIGNAL_MATRIX_WORK_BUDGET / Math.max(1, N * N)));
+      const needed = Math.ceil(clampedFrameDt / Math.max(FASTEST_SIGNAL_STEP, stepLimit));
+      substeps = Math.max(DEFAULT_SUBSTEPS, Math.min(solveBudget, needed));
+    }
     const dt = clampedFrameDt / substeps;
     const gWire = 1 / WIRE_R;
 
@@ -536,15 +591,13 @@ export class CircuitMNASolver {
       if (fromIdx >= 0) b[fromIdx] -= amps;
       if (toIdx >= 0) b[toIdx] += amps;
     };
+    const readVoltage = (node: number) => node >= 0 ? lastV[node] : 0;
+    const signalStamps = { conductance: stampConductance, current: stampCurrent };
 
     // Capture exact final-substep pre-integration currents/powers for telemetry (avoids post-update capV/omega distortion!)
     const finalCompCurrent = new Float64Array(components.length);
     const finalCompPower = new Float64Array(components.length);
     const finalCompVoltage = new Float64Array(components.length);
-
-    const specs = components.map((c) => getCatalogItem(c.modelId));
-    const compStates = components.map((c) => this.getState(c.uid));
-    const wireStateList = wires.map((w) => this.getWireState(w.uid));
 
     for (let stepIdx = 0; stepIdx < substeps; stepIdx++) {
       this.simTime += dt;
@@ -556,20 +609,16 @@ export class CircuitMNASolver {
         b.fill(0, 0, N);
         for (let k = 0; k < N; k++) A[k * N + k] += G_MIN;
 
-        // Stamp all valid user wires
-        for (let wi = 0; wi < wires.length; wi++) {
+        for (const wi of topo.stampWireIndices) {
           const i = topo.wireNodes[wi * 2];
           const j = topo.wireNodes[wi * 2 + 1];
-          if (i === -2 || j === -2) continue;
           stampConductance(i, j, wireStateList[wi].health === 'burned' ? 1e-8 : gWire);
         }
 
-        // Stamp all electronic components
-        for (let ci = 0; ci < components.length; ci++) {
+        for (const ci of topo.stampComponentIndices) {
           const comp = components[ci];
           const spec = specs[ci];
           const pins = topo.compPinNodes[ci];
-          if (spec.kind === 'breadboard' || pins.length < 2) continue;
 
           const st = compStates[ci];
           const n0 = pins[0];
@@ -583,6 +632,12 @@ export class CircuitMNASolver {
           }
 
           switch (spec.kind) {
+            case 'ne555':
+            case 'lm393':
+            case 'nmos':
+            case 'piezo':
+              if (st.signal) stampSignalDevice(st.signal, pins, dt, signalStamps);
+              break;
             case 'battery': {
               const vNom = sanitizeCustomValue(comp.customValue, spec.voltage ?? 7.4, 0.1, 48);
               const rInt = spec.internalResistance ?? 0.35;
@@ -592,9 +647,12 @@ export class CircuitMNASolver {
               break;
             }
             case 'switch': {
-              const closed = comp.switchClosed !== false;
-              const r = closed ? SW_CLOSED_R : 1e8;
-              stampConductance(n0, n1, 1 / r);
+              if (pins.length === 3) {
+                const throwNode = comp.switchClosed !== false ? n0 : pins[2];
+                stampConductance(throwNode, n1, 1 / SW_CLOSED_R);
+              } else {
+                stampConductance(n0, n1, comp.switchClosed !== false ? 1 / SW_CLOSED_R : 1e-8);
+              }
               break;
             }
             case 'button': {
@@ -661,7 +719,7 @@ export class CircuitMNASolver {
               break;
             }
             case 'relay': {
-              // 5V SPDT relay: [0:coil1, 1:coil2, 2:com, 3:nc, 4:no] — 70Ω coil isolated from 10A contacts
+              // 5V SPDT relay: [0:coil1, 1:coil2, 2:com, 3:nc, 4:no] with an isolated 70Ω coil.
               if (pins.length < 5) break;
               stampConductance(pins[0], pins[1], 1 / 70);
               const gNo = st.relayClosed ? 1 / 0.04 : 1e-8;
@@ -705,10 +763,6 @@ export class CircuitMNASolver {
               //  8:en34, 9:in3, 10:out3, 11:gnd3, 12:gnd4, 13:out4, 14:in4, 15:vcc1]
               if (pins.length < 16) break;
               const nGnd = pins[3];
-              // Internal lead-frame shorts all 4 GND pins together
-              stampConductance(pins[3], pins[4], 1 / 0.02);
-              stampConductance(pins[3], pins[11], 1 / 0.02);
-              stampConductance(pins[3], pins[12], 1 / 0.02);
               const nVcc1 = pins[15];
               const nVcc2 = pins[7];
               stampConductance(nVcc1, nGnd, 1 / 400); // Logic quiescent ~12mA
@@ -862,7 +916,9 @@ export class CircuitMNASolver {
           if (st.health === 'burned') continue;
           const pins = topo.compPinNodes[ci];
 
-          if ((spec.kind === 'led' || spec.kind === 'diode' || spec.kind === 'buzzer') && pins.length >= 2) {
+          if (st.signal) {
+            if (convergeSignalDevice(st.signal, pins, readVoltage)) anyNonlinearChanged = true;
+          } else if ((spec.kind === 'led' || spec.kind === 'diode' || spec.kind === 'buzzer') && pins.length >= 2) {
             const v0 = pins[0] >= 0 ? lastV[pins[0]] : 0;
             const v1 = pins[1] >= 0 ? lastV[pins[1]] : 0;
             const vf = spec.forwardVoltage ?? (spec.kind === 'diode' ? 0.7 : spec.kind === 'buzzer' ? 1.8 : 2.0);
@@ -1045,6 +1101,24 @@ export class CircuitMNASolver {
         let ratedPower = spec.maxPower ?? 0.5;
 
         switch (spec.kind) {
+          case 'ne555':
+          case 'lm393':
+          case 'nmos':
+          case 'piezo': {
+            if (!st.signal) break;
+            advanceSignalDevice(st.signal, pins, dt, this.simTime, readVoltage);
+            displayVoltage = st.signal.voltage;
+            current = st.signal.current;
+            powerLoss = st.signal.loss;
+            displayPower = powerLoss;
+            const overGate = st.signal.kind === 'nmos' && Math.abs(st.signal.gateV) > 16;
+            const overDrain = st.signal.kind === 'nmos' && st.signal.voltage > (spec.maxVoltage ?? 55);
+            if (overGate || overDrain) {
+              st.health = 'burned';
+              st.burnReason = `${spec.shortName} ${overGate ? '栅源' : '漏源'}过压击穿。`;
+            }
+            break;
+          }
           case 'battery': {
             const vNom = sanitizeCustomValue(comp.customValue, spec.voltage ?? 7.4, 0.1, 48);
             const rInt = spec.internalResistance ?? 0.35;
@@ -1065,9 +1139,12 @@ export class CircuitMNASolver {
           }
           case 'switch':
           case 'button': {
-            const closed = spec.kind === 'button' ? comp.switchClosed === true : comp.switchClosed !== false;
-            current = closed ? vDiff / SW_CLOSED_R : 0;
-            powerLoss = closed ? current * current * SW_CLOSED_R : 0;
+            const firstPosition = comp.switchClosed !== false;
+            const isSlide = spec.kind === 'switch' && pins.length === 3;
+            const closed = isSlide || (spec.kind === 'button' ? comp.switchClosed === true : firstPosition);
+            if (isSlide && !firstPosition) displayVoltage = (pins[2] >= 0 ? lastV[pins[2]] : 0) - v1;
+            current = closed ? displayVoltage / SW_CLOSED_R : 0;
+            powerLoss = current * current * SW_CLOSED_R;
             displayPower = powerLoss;
             ratedPower = spec.maxCurrent ? spec.maxCurrent * spec.maxCurrent * SW_CLOSED_R : 0.2;
             if (spec.maxCurrent && Math.abs(current) > spec.maxCurrent * 1.15) {
@@ -1272,6 +1349,7 @@ export class CircuitMNASolver {
             const vOutHi = Math.max(0, vPwr - 1.1);
             let sumSourceI = 0;
             let sumSinkI = 0;
+            let peakOutputI = 0;
             let chipLoss = Math.max(0, (vLogic * vLogic) / 400);
             if (vLogic >= 3.5) {
               for (let bi = 0; bi < L293D_HALF_BRIDGES.length; bi++) {
@@ -1283,10 +1361,12 @@ export class CircuitMNASolver {
                   if (vIn >= 2.0 && vOutHi > 0.05) {
                     const iOut = Math.max(0, (vOutHi - vOut) / 1.4);
                     sumSourceI += iOut;
+                    peakOutputI = Math.max(peakOutputI, iOut);
                     chipLoss += iOut * Math.max(0, vPwr - vOut);
                   } else {
                     const iSink = Math.max(0, vOut / 1.4);
                     sumSinkI += iSink;
+                    peakOutputI = Math.max(peakOutputI, iSink);
                     chipLoss += iSink * Math.max(0, vOut);
                   }
                 }
@@ -1299,6 +1379,7 @@ export class CircuitMNASolver {
             displayPower = chipLoss;
             const pMax = spec.maxPower ?? 3.5;
             const iMax = spec.maxCurrent ?? 1.2;
+            const ratedOutputI = spec.ratedCurrent ?? 0.6;
             const vPwrMax = spec.maxVoltage ?? 36;
             ratedPower = pMax;
             if (vLogic > 8.0) {
@@ -1315,13 +1396,14 @@ export class CircuitMNASolver {
                 st.health = 'burned';
                 st.burnReason = `${spec.shortName} 电机供电 VCC2 过压烧毁！VCC2=${vPwr.toFixed(1)}V 超过上限 ${vPwrMax}V。`;
               }
-            } else if (current > iMax * 1.15 || chipLoss > pMax * 1.15) {
+            } else if (peakOutputI > ratedOutputI || chipLoss > pMax) {
               overstressed = true;
-              const ratio = Math.max(current / iMax, chipLoss / pMax);
+              const ratio = Math.max(peakOutputI / ratedOutputI, chipLoss / pMax);
+              if (peakOutputI > iMax) st.temp += 180 * dt;
               st.temp += Math.min(420, ratio * 75) * dt;
               if (st.temp >= 155) {
                 st.health = 'burned';
-                st.burnReason = `${spec.shortName} 过流/过热烧毁！负载电流 ${current.toFixed(2)}A、片内损耗 ${chipLoss.toFixed(1)}W 超过安全上限。`;
+                st.burnReason = `${spec.shortName} 过流/过热烧毁！最大单通道电流 ${peakOutputI.toFixed(2)}A，片内损耗 ${chipLoss.toFixed(1)}W。`;
               }
             }
             break;
@@ -1592,6 +1674,7 @@ export class CircuitMNASolver {
       let ledBrightness = 0;
       let rgbBrightness: [number, number, number] | undefined;
       let buzzerLevel = 0;
+      let buzzerFrequency: number | undefined;
 
       if (spec.kind === 'led' && st.health !== 'burned') {
         const iRated = spec.ratedCurrent ?? 0.02;
@@ -1604,9 +1687,12 @@ export class CircuitMNASolver {
           st.rgbCurrents[2] > 1e-5 ? Math.min(1.25, st.rgbCurrents[2] / iRated) : 0
         ];
         ledBrightness = Math.max(rgbBrightness[0], rgbBrightness[1], rgbBrightness[2]);
-      } else if (spec.kind === 'buzzer' && st.health !== 'burned' && st.ledConducting && current > 0.002) {
-        const vf = spec.forwardVoltage ?? 1.8;
-        buzzerLevel = Math.min(1, Math.max(0.15, (voltage - vf) / 3.2));
+      } else if (spec.kind === 'buzzer' && st.health !== 'burned' && voltage >= 4 && current > 0.002) {
+        buzzerLevel = Math.min(1, voltage / 5);
+      } else if (spec.kind === 'piezo' && st.signal && st.health !== 'burned') {
+        const frequency = getPiezoFrequency(st.signal, this.simTime);
+        buzzerLevel = getPiezoLevel(st.signal, frequency);
+        if (frequency > 0) buzzerFrequency = frequency;
       }
 
       if (st.health === 'burned' && st.burnReason) {
@@ -1627,6 +1713,7 @@ export class CircuitMNASolver {
         rgbBrightness,
         relayClosed: spec.kind === 'relay' ? st.relayClosed && st.health !== 'burned' : undefined,
         buzzerLevel,
+        buzzerFrequency,
         motorRpm: (st.motorOmega * 60) / (2 * Math.PI),
         capChargeV: st.capV,
         pinVoltages

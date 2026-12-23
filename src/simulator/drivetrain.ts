@@ -1,11 +1,11 @@
-import { getCatalogItem, PITCH, rotateGridOffset } from './catalog';
+import { GEAR_MODULE_MM, getCatalogItem, MAX_COMPONENT_ELEVATION, PITCH, rotateGridOffset } from './catalog';
+import { getDeckWireNotchProfile } from './deckWireNotches';
 import { SimComponentInstance, SimFrameResult } from './types';
 
-/** Unified standard gear module in world units (shared by motor pinions, spur gears & drivetrain physics) */
-export const GEAR_MODULE = 0.036;
 export const MOTOR_PINION_TEETH = 10;
 export const MIN_MOTOR_PINION_TEETH = 8;
 export const MAX_MOTOR_PINION_TEETH = 18;
+export const MOTOR_BEARING_PROJECTION = 0.055;
 export const DEFAULT_SPUR_TEETH = 24;
 export const MIN_GEAR_TEETH = 10;
 export const MAX_GEAR_TEETH = 36;
@@ -14,12 +14,17 @@ export const AXLE_HUB_LOCAL_Y = 0.14;
 
 /** Mechanical scale & parametric carrier/axle single source of truth (25mm = 1.0 world unit) */
 export const MECH_MM_TO_WORLD = 0.04;
+/** Shared by the pinions, spur gears, and drivetrain mesh calculations. */
+export const GEAR_MODULE = GEAR_MODULE_MM * MECH_MM_TO_WORLD;
 export const MIN_AXLE_MM = 60;
 export const MAX_AXLE_MM = 220;
 export const DEFAULT_AXLE_MM = 125; // 5.00 world units
 
 export const AXLE_RADIUS = (3 * MECH_MM_TO_WORLD) / 2;
+export const MOTOR_SHAFT_RADIUS = MECH_MM_TO_WORLD;
 export const WHEEL_HUB_Y = getCatalogItem('wheel-rubber').size.h / 2;
+export const WHEEL_HUB_WIDTH_FACTOR = 0.94;
+export const MOTOR_WHEEL_ADAPTER_DEPTH = 0.18;
 export const CHASSIS_CLEARANCE_Y = 0.56; // Ground clearance under chassis plate (matches caster-wheel height!)
 export const CHASSIS_PLATE_THICK = 0.16;
 export const CHASSIS_DECK_SURFACE_Y = 0.72; // CHASSIS_CLEARANCE_Y + CHASSIS_PLATE_THICK (exact decimal)
@@ -83,6 +88,7 @@ export interface ChassisLayoutSpec {
   cutX1: number;
   cutX2: number;
   cutInZ: number;
+  wheelZ: number;
   gearSlotX1: number;
   gearSlotX2: number;
   gearSlotHalfZ: number;
@@ -121,6 +127,7 @@ export function getChassisLayout(w: number, d: number): ChassisLayoutSpec {
     cutX1,
     cutX2,
     cutInZ,
+    wheelZ: cutInZ + 0.44,
     gearSlotX1: axleX - gearSlotHalfX,
     gearSlotX2: axleX + gearSlotHalfX,
     gearSlotHalfZ,
@@ -210,6 +217,9 @@ export function resolveDeckPostPositions(
   const deckSpec = getCatalogItem(deck.modelId);
   const legTopY = deckY + deckSpec.size.h - 0.12;
   const postClear = 0.16; // standoff radius (0.11) + clean visual gap (0.05)
+  const { halfLength, innerZ } = getDeckWireNotchProfile(w, d);
+  const overlapsNotch = (x: number, z: number) =>
+    Math.abs(x) < halfLength + postClear && Math.abs(z) > innerZ - postClear;
   const worldBlockers: { minX: number; maxX: number; minZ: number; maxZ: number }[] = [];
   for (const other of allComponents) {
     if (other.uid === deck.uid || (supportCh && other.uid === supportCh.uid)) continue;
@@ -271,7 +281,7 @@ export function resolveDeckPostPositions(
       let lx = sx * idealPx;
       let lz = sz * idealPz;
       const [wx0, wz0] = rotateGridOffset(lx, lz, deck.rotQuarter);
-      if (hitsBlockerWorld(deck.x + wx0, deck.z + wz0, placedW)) {
+      if (overlapsNotch(lx, lz) || hitsBlockerWorld(deck.x + wx0, deck.z + wz0, placedW)) {
         let bestDist = Infinity;
         for (let r = 1; r <= 12; r++) {
           const step = r * 0.22;
@@ -282,7 +292,7 @@ export function resolveDeckPostPositions(
               const cx = Math.max(-maxDeckX, Math.min(maxDeckX, lx + dx));
               const cz = Math.max(-maxDeckZ, Math.min(maxDeckZ, lz + dz));
               const [wx, wz] = rotateGridOffset(cx, cz, deck.rotQuarter);
-              if (!hitsBlockerWorld(deck.x + wx, deck.z + wz, placedW)) {
+              if (!overlapsNotch(cx, cz) && !hitsBlockerWorld(deck.x + wx, deck.z + wz, placedW)) {
                 const dist = Math.hypot(cx - lx, cz - lz);
                 if (dist < bestDist) {
                   bestDist = dist;
@@ -327,7 +337,10 @@ export function resolveDeckPostPositions(
     // Clear twin aluminum rear-axle bearing lugs on the chassis top deck
     if (Math.abs(cx - lay.axleX) < 0.28 && Math.abs(Math.abs(cz) - lay.bearingZ) < 0.22) return false;
     const [rwX, rwZ] = rotateGridOffset(cx, cz, supportCh!.rotQuarter);
-    return !hitsBlockerWorld(supportCh!.x + rwX, supportCh!.z + rwZ, placedW);
+    const wx = supportCh!.x + rwX;
+    const wz = supportCh!.z + rwZ;
+    const [lx, lz] = rotateGridOffset(wx - deck.x, wz - deck.z, invDeckRot);
+    return !overlapsNotch(lx, lz) && !hitsBlockerWorld(wx, wz, placedW);
   };
 
   const placedW: { x: number; z: number }[] = [];
@@ -448,12 +461,43 @@ export function getGearHubLocalY(teeth: number, baseY: number): number {
   return Math.max(GEAR_HUB_LOCAL_Y, getGearOuterRadius(teeth));
 }
 
-/** Single source of truth for motor shaft pinion local X offset (shared by mesh factory & drivetrain solver) */
+export function getGearBaseYAtHub(teeth: number, hubY: number): number {
+  const mountedBaseY = hubY - GEAR_HUB_LOCAL_Y;
+  if (mountedBaseY > 0.25005) return mountedBaseY;
+  return Math.max(0, hubY - getGearHubLocalY(teeth, 0));
+}
+
+export function getMechanicalHubY(part: SimComponentInstance, baseY = part.y ?? 0): number {
+  const spec = getCatalogItem(part.modelId);
+  if (spec.kind === 'axle') return baseY + AXLE_HUB_LOCAL_Y;
+  if (spec.kind === 'gear') return baseY + getGearHubLocalY(getGearTeeth(part), baseY);
+  return baseY + spec.size.h * 0.5;
+}
+
+export function getMechanicalBaseYAtHub(part: SimComponentInstance, hubY: number): number {
+  const y = part.y ?? 0;
+  const translatedY = y + hubY - getMechanicalHubY(part, y);
+  if (getCatalogItem(part.modelId).kind === 'gear' && Math.abs(getMechanicalHubY(part, translatedY) - hubY) > 1e-4) {
+    return getGearBaseYAtHub(getGearTeeth(part), hubY);
+  }
+  return translatedY;
+}
+
+function makeMotorShaftLayout(canLength: number, shaftLength: number) {
+  const canCenterX = 0.06;
+  const shaftStartX = canCenterX + canLength * 0.5;
+  return { canCenterX, canLength, shaftLength, shaftStartX, pinionX: shaftStartX + shaftLength * 0.72 };
+}
+
+const MOTOR_130_SHAFT = makeMotorShaftLayout(1.14, 0.38);
+const MOTOR_280_SHAFT = makeMotorShaftLayout(1.46, 0.48);
+
+export function getMotorShaftLayout(modelId: string) {
+  return modelId === 'motor-280' ? MOTOR_280_SHAFT : MOTOR_130_SHAFT;
+}
+
 export function getMotorPinionLocalX(modelId: string): number {
-  const is280 = modelId === 'motor-280';
-  const canLen = is280 ? 1.46 : 1.14;
-  const shaftLen = is280 ? 0.48 : 0.38;
-  return 0.06 + canLen * 0.5 + shaftLen * 0.72;
+  return getMotorShaftLayout(modelId).pinionX;
 }
 
 export interface GearMeshSnapResult {
@@ -462,6 +506,307 @@ export interface GearMeshSnapResult {
   rotQuarter: number;
   meshPoint: { x: number; y: number; z: number };
   hint: string;
+}
+
+interface DirectDriveSnap extends GearMeshSnapResult {
+  y: number;
+  targetUid: string;
+}
+
+interface MotorDirectDriveSnap extends DirectDriveSnap {
+  liftAxle?: { uid: string; targetHubY: number };
+}
+
+const DIRECT_DRIVE_SNAP_RADIUS = 0.8;
+const DIRECT_DRIVE_MAX_HEIGHT_DELTA = 0.78;
+
+function getCoaxialHubOffset(
+  axle: SimComponentInstance,
+  hub: SimComponentInstance,
+  hubY: number,
+  axleBaseY = axle.y ?? 0
+): number | null {
+  const [ax, az] = rotateGridOffset(0, 1, axle.rotQuarter);
+  const [hx, hz] = rotateGridOffset(1, 0, hub.rotQuarter);
+  if (Math.abs(ax * hx + az * hz) < 0.95) return null;
+  const dx = hub.x - axle.x;
+  const dz = hub.z - axle.z;
+  const dy = hubY - (axleBaseY + AXLE_HUB_LOCAL_Y);
+  if (Math.hypot(dx * az - dz * ax, dy) > 0.04) return null;
+  return dx * ax + dz * az;
+}
+
+function hasAxleInHub(
+  axles: readonly SimComponentInstance[],
+  part: SimComponentInstance,
+  hubY: number,
+  halfWidth: number,
+  getBaseY?: (uid: string) => number | undefined
+): boolean {
+  return axles.some((axle) => {
+    const offset = getCoaxialHubOffset(axle, part, hubY, getBaseY?.(axle.uid) ?? axle.y ?? 0);
+    return offset !== null && Math.abs(offset) <= getAxleWorldLength(axle) * 0.5 + halfWidth;
+  });
+}
+
+function isMotorSeatedInWheel(
+  motor: SimComponentInstance,
+  motorBaseY: number,
+  wheel: SimComponentInstance,
+  wheelBaseY: number
+): boolean {
+  if ((motor.rotQuarter - wheel.rotQuarter) % 2 !== 0) return false;
+  const [ax, az] = rotateGridOffset(1, 0, motor.rotQuarter);
+  const dx = wheel.x - motor.x;
+  const dz = wheel.z - motor.z;
+  const wheelSize = getCatalogItem(wheel.modelId).size;
+  const motorHubY = motorBaseY + getCatalogItem(motor.modelId).size.h * 0.5;
+  const wheelHubY = wheelBaseY + wheelSize.h * 0.5;
+  const { shaftStartX, shaftLength } = getMotorShaftLayout(motor.modelId);
+  const seatedDistance = shaftStartX + shaftLength - MOTOR_WHEEL_ADAPTER_DEPTH + wheelSize.w * WHEEL_HUB_WIDTH_FACTOR * 0.5;
+  return Math.abs(dx * ax + dz * az - seatedDistance) <= 1e-3 &&
+    Math.hypot(dx * az - dz * ax, wheelHubY - motorHubY) <= 1e-3;
+}
+
+/** Check whether a confirmed coaxial joint still fits after either part changes. */
+export function isMechanicalJointSeated(a: SimComponentInstance, b: SimComponentInstance): boolean {
+  const aKind = getCatalogItem(a.modelId).kind;
+  const bKind = getCatalogItem(b.modelId).kind;
+  if ((bKind === 'motor' && aKind !== 'motor') || (bKind === 'axle' && (aKind === 'gear' || aKind === 'wheel'))) {
+    return isMechanicalJointSeated(b, a);
+  }
+  const spec = getCatalogItem(b.modelId);
+  const ay = a.y ?? 0;
+  const by = b.y ?? 0;
+  const hubY = bKind === 'gear' ? by + getGearHubLocalY(getGearTeeth(b), by) : by + spec.size.h * 0.5;
+  if (aKind === 'axle' && (bKind === 'gear' || bKind === 'wheel')) {
+    const axial = getCoaxialHubOffset(a, b, hubY);
+    return axial !== null && Math.abs(axial) <= getAxleWorldLength(a) * 0.5 + spec.size.w * 0.5 + 1e-3;
+  }
+  if (aKind !== 'motor' || getMotorPinionTeeth(a) !== 0) return false;
+  if (bKind === 'wheel') return isMotorSeatedInWheel(a, ay, b, by);
+  if (bKind !== 'gear' && bKind !== 'axle') return false;
+  const [ax, az] = rotateGridOffset(1, 0, a.rotQuarter);
+  const [bx, bz] = bKind === 'axle' ? rotateGridOffset(0, 1, b.rotQuarter) : rotateGridOffset(1, 0, b.rotQuarter);
+  if (Math.abs(ax * bx + az * bz) < 0.95) return false;
+  const { shaftStartX, shaftLength } = getMotorShaftLayout(a.modelId);
+  const seat = bKind === 'gear' ? shaftStartX + shaftLength * 0.5 :
+    shaftStartX + shaftLength + getAxleWorldLength(b) * 0.5;
+  const motorHubY = ay + getCatalogItem(a.modelId).size.h * 0.5;
+  const otherHubY = bKind === 'axle' ? by + AXLE_HUB_LOCAL_Y : hubY;
+  return Math.hypot(a.x + ax * seat - b.x, motorHubY - otherHubY, a.z + az * seat - b.z) <= 1e-3;
+}
+
+/** Find running gear seated in the chassis bearings, wheel cutouts or underside. */
+export function getChassisRunningGear(
+  chassis: SimComponentInstance,
+  components: readonly SimComponentInstance[]
+): SimComponentInstance[] {
+  const { w, d } = getCarrierDimensions(chassis);
+  const layout = getChassisLayout(w, d);
+  const baseY = chassis.y ?? 0;
+  const mounted: SimComponentInstance[] = [];
+  const axles: SimComponentInstance[] = [];
+  const wheelsAndGears: SimComponentInstance[] = [];
+
+  for (const part of components) {
+    const spec = getCatalogItem(part.modelId);
+    const { kind } = spec;
+    if (kind === 'gear') {
+      wheelsAndGears.push(part);
+      continue;
+    }
+    if (kind !== 'axle' && kind !== 'wheel' && kind !== 'caster') continue;
+    const [x, z] = rotateGridOffset(part.x - chassis.x, part.z - chassis.z, -chassis.rotQuarter);
+    const relativeY = (part.y ?? 0) - baseY;
+    const parallel = (part.rotQuarter - chassis.rotQuarter) % 2 === 0;
+    if (kind === 'axle') {
+      if (parallel && Math.abs(x - layout.axleX) <= 0.04 &&
+          Math.abs(relativeY + AXLE_HUB_LOCAL_Y - WHEEL_HUB_Y) <= 0.04 &&
+          Math.abs(Math.abs(z) - layout.bearingZ) <= getAxleWorldLength(part) * 0.5) {
+        axles.push(part);
+        mounted.push(part);
+      }
+    } else if (kind === 'wheel') {
+      if (!parallel && Math.abs(relativeY) <= 0.04 && Math.abs(x - layout.axleX) <= 0.04 &&
+          Math.abs(Math.abs(z) - layout.wheelZ) <= 0.04) {
+        mounted.push(part);
+      } else {
+        wheelsAndGears.push(part);
+      }
+    } else if (Math.abs(relativeY + spec.size.h - CHASSIS_CLEARANCE_Y) <= 0.04 &&
+        isPointOnChassisSolid(x, z, w, d, Math.max(spec.size.w, spec.size.d) * 0.5, layout)) {
+      mounted.push(part);
+    }
+  }
+
+  for (const part of wheelsAndGears) {
+    if (axles.some((axle) => isMechanicalJointSeated(axle, part))) mounted.push(part);
+  }
+  return mounted;
+}
+
+/** Derive installed reducers from exact hub seating whenever the layout changes. */
+export function collectMotorWheelAdapters(
+  components: readonly SimComponentInstance[],
+  getBaseY: (uid: string) => number | undefined,
+  adapters: Map<string, string>
+): void {
+  adapters.clear();
+  const bareMotors = components.filter((part) =>
+    getCatalogItem(part.modelId).kind === 'motor' && getMotorPinionTeeth(part) === 0
+  );
+  if (bareMotors.length === 0) return;
+  const axles = components.filter((part) => getCatalogItem(part.modelId).kind === 'axle');
+  for (const wheel of components) {
+    const spec = getCatalogItem(wheel.modelId);
+    if (spec.kind !== 'wheel') continue;
+    const baseY = getBaseY(wheel.uid);
+    if (baseY === undefined) continue;
+    for (const motor of bareMotors) {
+      const motorY = getBaseY(motor.uid);
+      if (motorY !== undefined && isMotorSeatedInWheel(motor, motorY, wheel, baseY)) {
+        if (hasAxleInHub(axles, wheel, baseY + spec.size.h * 0.5, spec.size.w * 0.5, getBaseY)) break;
+        adapters.set(motor.uid, wheel.uid);
+      }
+    }
+  }
+}
+
+/** A bare motor shaft aligns with a free hub or with the end of an axle. */
+export function findMotorDirectDriveSnap(
+  modelId: string,
+  x: number,
+  y: number,
+  z: number,
+  components: SimComponentInstance[],
+  ignoreMotorUid?: string
+): MotorDirectDriveSnap | null {
+  const motorHalfHeight = getCatalogItem(modelId).size.h * 0.5;
+  const { shaftStartX, shaftLength } = getMotorShaftLayout(modelId);
+  const tipX = shaftStartX + shaftLength;
+  const axles: SimComponentInstance[] = [];
+  const bareMotors: SimComponentInstance[] = [];
+  const hubs: { part: SimComponentInstance; y: number; halfWidth: number; kind: 'gear' | 'wheel' }[] = [];
+  for (const part of components) {
+    const spec = getCatalogItem(part.modelId);
+    const base = part.y ?? 0;
+    if (spec.kind === 'axle') axles.push(part);
+    else if (spec.kind === 'gear') {
+      hubs.push({ part, y: base + getGearHubLocalY(getGearTeeth(part), base), halfWidth: spec.size.w * 0.5, kind: 'gear' });
+    } else if (spec.kind === 'wheel') {
+      hubs.push({ part, y: base + spec.size.h * 0.5, halfWidth: spec.size.w * 0.5, kind: 'wheel' });
+    } else if (spec.kind === 'motor' && part.uid !== ignoreMotorUid && getMotorPinionTeeth(part) === 0) {
+      bareMotors.push(part);
+    }
+  }
+
+  let best: MotorDirectDriveSnap | null = null;
+  let bestError = DIRECT_DRIVE_SNAP_RADIUS;
+  const consider = (
+    centerX: number, hubY: number, centerZ: number, rot: number, shaftX: number, hint: string,
+    targetUid: string, liftAxle?: MotorDirectDriveSnap['liftAxle']
+  ) => {
+    const targetY = hubY - motorHalfHeight;
+    if (targetY < 0 || Math.abs(targetY - y) > DIRECT_DRIVE_MAX_HEIGHT_DELTA) return;
+    const [dx, dz] = rotateGridOffset(shaftX, 0, rot);
+    const targetX = centerX - dx;
+    const targetZ = centerZ - dz;
+    const error = Math.hypot(targetX - x, targetZ - z, (targetY - y) * 0.4);
+    if (error >= bestError) return;
+    bestError = error;
+    best = {
+      x: Number(targetX.toFixed(4)),
+      y: Number(targetY.toFixed(4)),
+      z: Number(targetZ.toFixed(4)),
+      rotQuarter: rot,
+      meshPoint: { x: centerX, y: hubY, z: centerZ },
+      hint,
+      targetUid,
+      liftAxle
+    };
+  };
+
+  for (const axle of axles) {
+    const halfLength = getAxleWorldLength(axle) * 0.5;
+    const axleBaseY = axle.y ?? 0;
+    const hubY = axleBaseY + AXLE_HUB_LOCAL_Y;
+    const raiseAxle = axleBaseY <= 1e-4 && y <= 1e-4 && hubY < motorHalfHeight;
+    const [ax, az] = rotateGridOffset(0, 1, axle.rotQuarter);
+    for (const end of [-1, 1]) {
+      const reach = end * (halfLength + tipX);
+      if (Math.hypot(axle.x + reach * ax - x, axle.z + reach * az - z) >= bestError) continue;
+      const endX = axle.x + end * halfLength * ax;
+      const endZ = axle.z + end * halfLength * az;
+      const rot = (axle.rotQuarter + (end === -1 ? 1 : 3)) % 4;
+      // The output shaft can enter a hub; the bearing nose needs to stay outside it.
+      if (hubs.some((hub) => {
+        const offset = getCoaxialHubOffset(axle, hub.part, hub.y);
+        return offset !== null && Math.abs(offset) <= halfLength + hub.halfWidth &&
+          end * offset + hub.halfWidth > halfLength + shaftLength - MOTOR_BEARING_PROJECTION;
+      })) continue;
+      const lift = raiseAxle ? { uid: axle.uid, targetHubY: motorHalfHeight } : undefined;
+      consider(endX, lift?.targetHubY ?? hubY, endZ, rot, tipX,
+        lift ? '车轴将抬升至电机轴心' : '已对准轴高并同轴对接车轴端', axle.uid, lift);
+    }
+  }
+
+  for (const hub of hubs) {
+    const { part, y: hubY, halfWidth } = hub;
+    const isWheel = hub.kind === 'wheel';
+    const hubFace = isWheel ? halfWidth * WHEEL_HUB_WIDTH_FACTOR : 0;
+    const shaftAtSeat = isWheel ? tipX - MOTOR_WHEEL_ADAPTER_DEPTH : shaftStartX + shaftLength * 0.5;
+    if (Math.hypot(part.x - x, part.z - z) > shaftAtSeat + hubFace + bestError) continue;
+    if (hasAxleInHub(axles, part, hubY, halfWidth)) continue;
+    for (const turn of [0, 2]) {
+      const rot = (part.rotQuarter + turn) % 4;
+      if (isWheel && bareMotors.some((motor) =>
+        (motor.rotQuarter - rot) % 4 === 0 && isMotorSeatedInWheel(motor, motor.y ?? 0, part, part.y ?? 0)
+      )) continue;
+      const [dx, dz] = rotateGridOffset(hubFace, 0, rot);
+      consider(part.x - dx, hubY, part.z - dz, rot, shaftAtSeat,
+        isWheel ? '已通过 2 转 3 mm 转接套对准轮毂' : '已同轴对准齿轮中心', part.uid);
+    }
+  }
+  return best;
+}
+
+/** Fit the moving axle's end to the exposed shaft of a stationary motor. */
+export function findAxleMotorSnap(
+  axle: SimComponentInstance,
+  components: readonly SimComponentInstance[]
+): DirectDriveSnap | null {
+  const axleY = axle.y ?? 0;
+  const halfLength = getAxleWorldLength(axle) * 0.5;
+  let best: DirectDriveSnap | null = null;
+  let bestError = DIRECT_DRIVE_SNAP_RADIUS;
+  for (const motor of components) {
+    if (getCatalogItem(motor.modelId).kind !== 'motor' || getMotorPinionTeeth(motor) !== 0) continue;
+    const hubY = getMechanicalHubY(motor);
+    const y = hubY - AXLE_HUB_LOCAL_Y;
+    if (y < 0 || y > MAX_COMPONENT_ELEVATION || Math.abs(y - axleY) > DIRECT_DRIVE_MAX_HEIGHT_DELTA) continue;
+    const [ax, az] = rotateGridOffset(1, 0, motor.rotQuarter);
+    const { shaftStartX, shaftLength } = getMotorShaftLayout(motor.modelId);
+    const tipX = shaftStartX + shaftLength;
+    const x = motor.x + ax * (tipX + halfLength);
+    const z = motor.z + az * (tipX + halfLength);
+    const error = Math.hypot(x - axle.x, z - axle.z, (y - axleY) * 0.4);
+    if (error >= bestError) continue;
+    if (components.some((part) => part.uid !== axle.uid && part.uid !== motor.uid &&
+        isMechanicalJointSeated(motor, part))) continue;
+    const rotQuarter = (axle.rotQuarter + ((axle.rotQuarter - motor.rotQuarter) % 2 === 0 ? 1 : 0)) % 4;
+    bestError = error;
+    best = {
+      x: Number(x.toFixed(4)),
+      y: Number(y.toFixed(4)),
+      z: Number(z.toFixed(4)),
+      rotQuarter,
+      meshPoint: { x: motor.x + ax * tipX, y: hubY, z: motor.z + az * tipX },
+      hint: '已对准电机光轴并同轴对接',
+      targetUid: motor.uid
+    };
+  }
+  return best;
 }
 
 /**
@@ -689,6 +1034,7 @@ interface MechElem {
   ax: number;
   az: number;
   halfLen: number;
+  kind: 'motor' | 'gear' | 'axle' | 'wheel';
   teeth: number;
   rPitch: number;
 }
@@ -703,7 +1049,8 @@ export function solveDrivetrainRpm(
   components: SimComponentInstance[],
   sim: SimFrameResult,
   getBaseY: (uid: string) => number | undefined,
-  outRpm: Map<string, number>
+  outRpm: Map<string, number>,
+  wheelAdapters?: ReadonlyMap<string, string>
 ): void {
   outRpm.clear();
 
@@ -729,8 +1076,9 @@ export function solveDrivetrainRpm(
 
     if (sp.kind === 'motor') {
       const pinionTeeth = getMotorPinionTeeth(c);
-      const pinionLocalX = getMotorPinionLocalX(c.modelId);
-      const [px, pz] = rotateGridOffset(pinionLocalX, 0, c.rotQuarter);
+      const { shaftStartX, shaftLength, pinionX } = getMotorShaftLayout(c.modelId);
+      const driveLocalX = pinionTeeth > 0 ? pinionX : shaftStartX + shaftLength * 0.5;
+      const [px, pz] = rotateGridOffset(driveLocalX, 0, c.rotQuarter);
       const [ax, az] = rotateGridOffset(1, 0, c.rotQuarter);
       elems.push({
         uid: c.uid,
@@ -739,7 +1087,8 @@ export function solveDrivetrainRpm(
         cz: c.z + pz,
         ax,
         az,
-        halfLen: 0.14,
+        halfLen: pinionTeeth > 0 ? 0.14 : shaftLength * 0.5,
+        kind: sp.kind,
         teeth: pinionTeeth,
         rPitch: pinionTeeth > 0 ? getGearPitchRadius(pinionTeeth) : 0.065
       });
@@ -756,6 +1105,7 @@ export function solveDrivetrainRpm(
         ax,
         az,
         halfLen: sp.size.w * 0.5,
+        kind: sp.kind,
         teeth,
         rPitch: getGearPitchRadius(teeth)
       });
@@ -769,6 +1119,7 @@ export function solveDrivetrainRpm(
         ax,
         az,
         halfLen: getAxleWorldLength(c) * 0.5,
+        kind: sp.kind,
         teeth: 0,
         rPitch: 0.075
       });
@@ -782,6 +1133,7 @@ export function solveDrivetrainRpm(
         ax,
         az,
         halfLen: sp.size.w * 0.5,
+        kind: sp.kind,
         teeth: 0,
         rPitch: sp.size.h * 0.5
       });
@@ -789,6 +1141,12 @@ export function solveDrivetrainRpm(
   }
 
   if (elems.length < 2) return;
+
+  if (!wheelAdapters && elems.some((e) => e.kind === 'motor' && e.teeth === 0) && elems.some((e) => e.kind === 'wheel')) {
+    const resolved = new Map<string, string>();
+    collectMotorWheelAdapters(components, getBaseY, resolved);
+    wheelAdapters = resolved;
+  }
 
   for (let pass = 0; pass < 5; pass++) {
     let progressed = false;
@@ -812,6 +1170,8 @@ export function solveDrivetrainRpm(
 
         // Case 1: Coaxial shaft coupling (same RPM & direction)
         if (radDist <= 0.18 && axialDist <= src.halfLen + dst.halfLen + 0.14) {
+          if (src.kind === 'motor' && dst.kind === 'wheel' && wheelAdapters?.get(src.uid) !== dst.uid) continue;
+          if (dst.kind === 'motor' && src.kind === 'wheel' && wheelAdapters?.get(dst.uid) !== src.uid) continue;
           outRpm.set(dst.uid, srcRpm * axisSign);
           progressed = true;
           break;

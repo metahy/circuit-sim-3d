@@ -1,5 +1,7 @@
 import { SimCategory, SimDomain, SimPartCatalogItem, WirePaletteItem } from './types';
 
+const PITCH_MM = 2.54;
+
 /**
  * Breadboard pitch = 0.28 world units (represents 2.54mm standard pitch cleanly in 3D).
  * Component sizes follow an intuitive demonstration-friendly hierarchy:
@@ -7,8 +9,25 @@ import { SimCategory, SimDomain, SimPartCatalogItem, WirePaletteItem } from './t
  * - Macro parts (batteries, motors, wheels, chassis) preserve relative size order without overwhelming the workbench.
  */
 export const PITCH = 0.28;
+export const GEAR_MODULE_MM = 0.9;
+const LED_FLANGE_DIAMETER = 0.54;
+const LED_DOME_HEIGHT = 0.66;
+const DIP8_SIZE = { w: 1.10, h: 0.48, d: 0.98 };
+const DIP8_CENTER = { x: PITCH / 2, z: -PITCH / 2 };
+
+function dip8Pins(pins: readonly (readonly [string, string, polarity?: '+' | '-'])[]): SimPartCatalogItem['pins'] {
+  return pins.map(([id, label, polarity], i) => ({
+    id,
+    name: `${i + 1} · ${label}`,
+    gx: i < 4 ? i - 1 : 6 - i,
+    gz: i < 4 ? 1 : -2,
+    pinY: 0.17,
+    polarity
+  }));
+}
 /** Vertical elevation step between Layer 1 (0), Layer 2 (1.6) and Layer 3 (3.2) */
 export const LAYER_HEIGHT = 1.6;
+export const MAX_COMPONENT_ELEVATION = 8;
 /** Unified workbench: 72 × 54 major cells (each 4×PITCH = 1.12 -> 80.64 × 60.48, 4:3), fits 4 × 10 = 40 MB-102 830-hole boards */
 export const WORKBENCH_CELL = PITCH * 4;
 export const WORKBENCH_COLS = 72;
@@ -59,7 +78,8 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     specBadge: '30列 · 2.54mm',
     description: '半尺寸免焊接原型实验板：上下 4 条电源轨横向连通，中间 30 列每列 A-E / F-J 各 5 孔互连，中央凹槽隔离。拖拽元件靠近即自动磁吸插孔！',
     pins: [],
-    size: { w: 30 * PITCH + 0.5, h: 0.28, d: 18 * PITCH + 0.35 }
+    size: { w: 30 * PITCH + 0.5, h: 0.28, d: 19 * PITCH + 0.35 },
+    bodyCenter: { x: 0, z: -PITCH / 2 }
   },
   {
     modelId: 'breadboard-830',
@@ -70,7 +90,8 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     specBadge: '63列 · 双倍空间',
     description: '实验室最常用的全尺寸 MB-102 面包板：63 列主实验区 + 4 条 50 孔电源轨，可轻松同时容纳 L293D、YK04 无线模块、LM7805 与大量阻容元件！',
     pins: [],
-    size: { w: 63 * PITCH + 0.56, h: 0.28, d: 18 * PITCH + 0.35 }
+    size: { w: 63 * PITCH + 0.56, h: 0.28, d: 19 * PITCH + 0.35 },
+    bodyCenter: { x: 0, z: -PITCH / 2 }
   },
 
   // ========= POWER & SWITCH =========
@@ -126,7 +147,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
       { id: 'pos', name: 'BAT+ (+9V)', gx: 4, gz: -1, pinY: 0.46, polarity: '+' },
       { id: 'neg', name: 'BAT- (0V)', gx: 4, gz: 1, pinY: 0.46, polarity: '-' }
     ],
-    size: { w: 1.92, h: 0.78, d: 1.14 }
+    size: { w: 2.36, h: 0.78, d: 1.14 }
   },
   {
     modelId: 'reg-7805',
@@ -135,7 +156,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     name: 'LM7805 5V 线性稳压芯片',
     shortName: 'LM7805 稳压',
     specBadge: '5.0V · 1.5A',
-    description: '经典 TO-220 三端稳压器：将 7V~18V 电池电压稳定降至 5.0V 给单片机/接收机供电；压差越大发热越明显（热成像可见！）。',
+    description: 'TO-220 三端稳压器。从标字面看，三脚依次为输入、地、输出，金属散热片与地相通。可将 7V~18V 电源稳压到 5V。',
     voltage: 5.0,
     maxCurrent: 1.5,
     maxPower: 2.5,
@@ -170,16 +191,17 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     category: 'control',
     name: 'SS-12D00 迷你拨动开关',
     shortName: '迷你开关',
-    specBadge: '0.5A 限流',
-    description: '小型玩具拨动开关，仅耐 0.5A；若用来控制大电流马达会真实发热冒烟烧毁！',
+    specBadge: '3脚单刀双掷 · 0.5A',
+    description: '两档单刀双掷拨动开关。中间的 COM 脚随拨杆切换到 A 或 B。只接 COM 和其中一个外脚时，可用作通断开关。',
     maxCurrent: 0.5,
     bodyColor: 0x64748b,
     pins: [
-      { id: 'p1', name: 'IN', gx: 0, gz: 0, pinY: 0.14 },
-      { id: 'p2', name: 'COM', gx: 1, gz: 0, pinY: 0.14 }
+      { id: 'p1', name: 'A (左端)', gx: 0, gz: 0, pinY: 0.14 },
+      { id: 'p2', name: 'COM (公共端)', gx: 1, gz: 0, pinY: 0.14 },
+      { id: 'p3', name: 'B (右端)', gx: 2, gz: 0, pinY: 0.14 }
     ],
-    size: { w: 0.62, h: 0.44, d: 0.32 },
-    bodyCenter: { x: 0.5 * PITCH, z: 0 }
+    size: { w: 0.94, h: 0.48, d: 0.40 },
+    bodyCenter: { x: PITCH, z: 0 }
   },
   {
     modelId: 'btn-tact',
@@ -187,15 +209,18 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     category: 'control',
     name: '6×6mm 轻触按键开关',
     shortName: '轻触按键',
-    specBadge: '点动 · 0.5A',
-    description: '常开点动轻触微动开关：预览模式下按住接通、松开自动弹起断开！适合做门铃、蜂鸣器触发或单片机按键输入。',
-    maxCurrent: 0.5,
+    specBadge: '4脚常开 · 50mA',
+    description: 'B3F-1000 型常开轻触按键。同侧的 1/3 和 2/4 脚各自永久相通，按下时两侧才接通。',
+    maxCurrent: 0.05,
     bodyColor: 0x263142,
     pins: [
-      { id: 'p1', name: 'PIN1', gx: -1, gz: 0, pinY: 0.21 },
-      { id: 'p2', name: 'PIN2', gx: 1, gz: 0, pinY: 0.21 }
+      { id: 'p1', name: '1 (A)', gx: -1, gz: -1, pinY: 0.17 },
+      { id: 'p2', name: '2 (B)', gx: 2, gz: -1, pinY: 0.17 },
+      { id: 'p3', name: '3 (A)', gx: -1, gz: 1, pinY: 0.17, connectedTo: 'p1' },
+      { id: 'p4', name: '4 (B)', gx: 2, gz: 1, pinY: 0.17, connectedTo: 'p2' }
     ],
-    size: { w: 0.62, h: 0.45, d: 0.44 }
+    size: { w: 0.90, h: 0.49, d: 0.68 },
+    bodyCenter: { x: PITCH / 2, z: 0 }
   },
   {
     modelId: 'sw-dpdt',
@@ -208,14 +233,15 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     maxCurrent: 3.0,
     bodyColor: 0x1d4ed8,
     pins: [
-      { id: 'a1', name: '1A (左1)', gx: -1, gz: -1, pinY: 0.16 },
-      { id: 'com1', name: 'COM1 (中1)', gx: 0, gz: -1, pinY: 0.16 },
-      { id: 'b1', name: '1B (右1)', gx: 1, gz: -1, pinY: 0.16 },
+      { id: 'a1', name: '1A (左1)', gx: -1, gz: -2, pinY: 0.16 },
+      { id: 'com1', name: 'COM1 (中1)', gx: 0, gz: -2, pinY: 0.16 },
+      { id: 'b1', name: '1B (右1)', gx: 1, gz: -2, pinY: 0.16 },
       { id: 'a2', name: '2A (左2)', gx: -1, gz: 1, pinY: 0.16 },
       { id: 'com2', name: 'COM2 (中2)', gx: 0, gz: 1, pinY: 0.16 },
       { id: 'b2', name: '2B (右2)', gx: 1, gz: 1, pinY: 0.16 }
     ],
-    size: { w: 0.86, h: 0.62, d: 0.72 }
+    size: { w: 0.86, h: 0.62, d: 0.96 },
+    bodyCenter: { x: 0, z: -PITCH / 2 }
   },
   {
     modelId: 'pot-10k',
@@ -378,7 +404,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
       { id: 'anode', name: '+ 阳极(长脚)', gx: 0, gz: 0, pinY: 0.16, polarity: '+' },
       { id: 'cathode', name: '- 阴极(短脚)', gx: 1, gz: 0, pinY: 0.16, polarity: '-' }
     ],
-    size: { w: 0.46, h: 0.56, d: 0.46 },
+    size: { w: LED_FLANGE_DIAMETER, h: LED_DOME_HEIGHT, d: LED_FLANGE_DIAMETER },
     bodyCenter: { x: 0.5 * PITCH, z: 0 }
   },
   {
@@ -397,7 +423,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
       { id: 'anode', name: '+ 阳极(长脚)', gx: 0, gz: 0, pinY: 0.16, polarity: '+' },
       { id: 'cathode', name: '- 阴极(短脚)', gx: 1, gz: 0, pinY: 0.16, polarity: '-' }
     ],
-    size: { w: 0.46, h: 0.56, d: 0.46 },
+    size: { w: LED_FLANGE_DIAMETER, h: LED_DOME_HEIGHT, d: LED_FLANGE_DIAMETER },
     bodyCenter: { x: 0.5 * PITCH, z: 0 }
   },
   {
@@ -416,7 +442,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
       { id: 'anode', name: '+ 阳极(长脚)', gx: 0, gz: 0, pinY: 0.16, polarity: '+' },
       { id: 'cathode', name: '- 阴极(短脚)', gx: 1, gz: 0, pinY: 0.16, polarity: '-' }
     ],
-    size: { w: 0.46, h: 0.56, d: 0.46 },
+    size: { w: LED_FLANGE_DIAMETER, h: LED_DOME_HEIGHT, d: LED_FLANGE_DIAMETER },
     bodyCenter: { x: 0.5 * PITCH, z: 0 }
   },
   {
@@ -436,7 +462,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
       { id: 'g', name: 'G 绿 (+)', gx: 1, gz: 0, pinY: 0.16, polarity: '+' },
       { id: 'b', name: 'B 蓝 (+)', gx: 2, gz: 0, pinY: 0.16, polarity: '+' }
     ],
-    size: { w: 0.52, h: 0.60, d: 0.52 },
+    size: { w: LED_FLANGE_DIAMETER, h: LED_DOME_HEIGHT, d: LED_FLANGE_DIAMETER },
     bodyCenter: { x: 0.5 * PITCH, z: 0 }
   },
   {
@@ -446,19 +472,37 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     name: '5V 有源蜂鸣器 (TMB12A05)',
     shortName: '5V 蜂鸣器',
     specBadge: '5V · 真实发声',
-    description: '内置震荡源的有源蜂鸣器，正向通电（2.2V~9V）即发出清脆“滴—”蜂鸣声并显示声波纹；反接不响，超压 12V 会烧毁！',
+    description: 'TMB12A05 有源蜂鸣器，额定 5V，工作范围 4~7V。两脚排距 7.6mm，正向供电即可发声。',
     forwardVoltage: 1.8,
     internalResistance: 150,
     polarized: true,
-    maxVoltage: 12,
-    maxCurrent: 0.08,
-    maxPower: 0.6,
+    maxVoltage: 7,
+    maxCurrent: 0.035,
+    maxPower: 0.25,
     bodyColor: 0x1e2634,
     pins: [
       { id: 'pos', name: '+ 正极 (+)', gx: -1, gz: 0, pinY: 0.16, polarity: '+' },
-      { id: 'neg', name: '- 负极 (-)', gx: 1, gz: 0, pinY: 0.16, polarity: '-' }
+      { id: 'neg', name: '- 负极 (-)', gx: 2, gz: 0, pinY: 0.16, polarity: '-' }
     ],
-    size: { w: 0.67, h: 0.42, d: 0.67 }
+    size: { w: 0.98, h: 0.68, d: 0.98 },
+    bodyCenter: { x: PITCH / 2, z: 0 }
+  },
+  {
+    modelId: 'piezo-pt1245',
+    kind: 'piezo',
+    category: 'indicator',
+    name: 'PT-1245P 无源压电蜂鸣器',
+    shortName: '无源压电蜂鸣器',
+    specBadge: '13 nF · 外部驱动',
+    description: 'PT-1245P-P7.5Q 无源压电换能器。用交变信号驱动，音高随输入频率变化。直流稳态静音，额定驱动 5 Vpp。',
+    capacitance: 13e-9,
+    maxVoltage: 25,
+    pins: [
+      { id: 'pos', name: '+ 驱动端', gx: -1, gz: 0, pinY: 0.18, polarity: '+' },
+      { id: 'neg', name: '− 返回端', gx: 2, gz: 0, pinY: 0.18, polarity: '-' }
+    ],
+    size: { w: 1.10, h: 0.72, d: 1.10 },
+    bodyCenter: { x: PITCH / 2, z: 0 }
   },
 
   // ========= DRIVERS & WIRELESS =========
@@ -466,20 +510,20 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     modelId: 'rf-yk04',
     kind: 'rf_yk04',
     category: 'driver',
-    name: 'YK04 433MHz 四路无线接收模块',
+    name: 'KL-YK04 433MHz 四路无线接收模块',
     shortName: 'YK04 无线接收',
     specBadge: '5V · 4路 D0-D3',
-    description: '经典 PT2272 四路固定码无线接收板：必须 4.5~5.5V 供电（直连 7.4V/9V 会过压烧毁！）；输出跟随 VCC 且限流约 15mA，需配 L293D 或三极管驱动马达。在预览模式或右侧面板点击 A/B/C/D 触发！',
+    description: '5V 四路固定码接收板。面向元件面时，排针从左到右为 D0、D1、D2、D3、GND、VT、+5V。点击预览中的通道标记或右侧面板 A/B/C/D，可模拟遥控器按键。',
     maxVoltage: 6.2,
     maxCurrent: 0.03,
     pins: [
-      { id: 'gnd', name: 'GND (负极)', gx: -3, gz: 0, pinY: 0.16, polarity: '-' },
-      { id: 'vcc', name: '+5V (供电)', gx: -2, gz: 0, pinY: 0.16, polarity: '+' },
-      { id: 'd0', name: 'D0 (键A)', gx: -1, gz: 0, pinY: 0.16 },
-      { id: 'd1', name: 'D1 (键B)', gx: 0, gz: 0, pinY: 0.16 },
-      { id: 'd2', name: 'D2 (键C)', gx: 1, gz: 0, pinY: 0.16 },
-      { id: 'd3', name: 'D3 (键D)', gx: 2, gz: 0, pinY: 0.16 },
-      { id: 'vt', name: 'VT (有效)', gx: 3, gz: 0, pinY: 0.16 }
+      { id: 'gnd', name: 'GND (负极)', gx: 1, gz: 0, pinY: 0.16, polarity: '-' },
+      { id: 'vcc', name: '+5V (供电)', gx: 3, gz: 0, pinY: 0.16, polarity: '+' },
+      { id: 'd0', name: 'D0 (键A)', gx: -3, gz: 0, pinY: 0.16 },
+      { id: 'd1', name: 'D1 (键B)', gx: -2, gz: 0, pinY: 0.16 },
+      { id: 'd2', name: 'D2 (键C)', gx: -1, gz: 0, pinY: 0.16 },
+      { id: 'd3', name: 'D3 (键D)', gx: 0, gz: 0, pinY: 0.16 },
+      { id: 'vt', name: 'VT (有效)', gx: 2, gz: 0, pinY: 0.16 }
     ],
     size: { w: 7 * PITCH + 0.24, h: 1.38, d: 0.40 }
   },
@@ -489,9 +533,10 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     category: 'driver',
     name: 'L293D 双路 H 桥电机驱动芯片',
     shortName: 'L293D H桥驱动',
-    specBadge: 'DIP-16 · 双路1A',
-    description: '遥控车标配双 H 桥驱动芯片（跨插面包板中央凹槽）：VCC1 接 5V 逻辑电，VCC2 接 5~18V 电机电，1,2EN / 3,4EN 接高电平使能后，用 1A~4A 小信号即可控制两路大电流马达正转、反转与刹车！',
+    specBadge: 'DIP-16 · 每通道 600mA',
+    description: '双 H 桥驱动芯片。按 7.62mm 排距跨插面包板中槽。VCC1 接 5V 逻辑电源，VCC2 接与负载匹配的电源。每通道持续输出 600mA，非重复峰值 1.2A。',
     maxVoltage: 36,
+    ratedCurrent: 0.6,
     maxCurrent: 1.2,
     maxPower: 3.5,
     pins: [
@@ -499,21 +544,21 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
       { id: 'in1', name: '2: 1A 输入1', gx: -2, gz: 1, pinY: 0.16 },
       { id: 'out1', name: '3: 1Y 输出1', gx: -1, gz: 1, pinY: 0.16 },
       { id: 'gnd1', name: '4: GND 接地', gx: 0, gz: 1, pinY: 0.16, polarity: '-' },
-      { id: 'gnd2', name: '5: GND 接地', gx: 1, gz: 1, pinY: 0.16, polarity: '-' },
+      { id: 'gnd2', name: '5: GND 接地', gx: 1, gz: 1, pinY: 0.16, polarity: '-', connectedTo: 'gnd1' },
       { id: 'out2', name: '6: 2Y 输出2', gx: 2, gz: 1, pinY: 0.16 },
       { id: 'in2', name: '7: 2A 输入2', gx: 3, gz: 1, pinY: 0.16 },
       { id: 'vcc2', name: '8: VCC2 电机+', gx: 4, gz: 1, pinY: 0.16, polarity: '+' },
-      { id: 'en34', name: '9: 3,4EN 使能B', gx: 4, gz: -1, pinY: 0.16 },
-      { id: 'in3', name: '10: 3A 输入3', gx: 3, gz: -1, pinY: 0.16 },
-      { id: 'out3', name: '11: 3Y 输出3', gx: 2, gz: -1, pinY: 0.16 },
-      { id: 'gnd3', name: '12: GND 接地', gx: 1, gz: -1, pinY: 0.16, polarity: '-' },
-      { id: 'gnd4', name: '13: GND 接地', gx: 0, gz: -1, pinY: 0.16, polarity: '-' },
-      { id: 'out4', name: '14: 4Y 输出4', gx: -1, gz: -1, pinY: 0.16 },
-      { id: 'in4', name: '15: 4A 输入4', gx: -2, gz: -1, pinY: 0.16 },
-      { id: 'vcc1', name: '16: VCC1 逻辑5V+', gx: -3, gz: -1, pinY: 0.16, polarity: '+' }
+      { id: 'en34', name: '9: 3,4EN 使能B', gx: 4, gz: -2, pinY: 0.16 },
+      { id: 'in3', name: '10: 3A 输入3', gx: 3, gz: -2, pinY: 0.16 },
+      { id: 'out3', name: '11: 3Y 输出3', gx: 2, gz: -2, pinY: 0.16 },
+      { id: 'gnd3', name: '12: GND 接地', gx: 1, gz: -2, pinY: 0.16, polarity: '-', connectedTo: 'gnd1' },
+      { id: 'gnd4', name: '13: GND 接地', gx: 0, gz: -2, pinY: 0.16, polarity: '-', connectedTo: 'gnd1' },
+      { id: 'out4', name: '14: 4Y 输出4', gx: -1, gz: -2, pinY: 0.16 },
+      { id: 'in4', name: '15: 4A 输入4', gx: -2, gz: -2, pinY: 0.16 },
+      { id: 'vcc1', name: '16: VCC1 逻辑5V+', gx: -3, gz: -2, pinY: 0.16, polarity: '+' }
     ],
-    size: { w: 8 * PITCH + 0.16, h: 0.42, d: 2 * PITCH + 0.18 },
-    bodyCenter: { x: 0.5 * PITCH, z: 0 }
+    size: { w: 8 * PITCH + 0.16, h: 0.42, d: 3 * PITCH + 0.12 },
+    bodyCenter: { x: 0.5 * PITCH, z: -0.5 * PITCH }
   },
 
   // ========= SEMICONDUCTORS & SENSORS =========
@@ -535,6 +580,58 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     size: { w: 0.58, h: 0.54, d: 0.34 }
   },
   {
+    modelId: 'mosfet-irlz44n',
+    kind: 'nmos',
+    category: 'semiconductor',
+    name: 'IRLZ44N 逻辑级 N 沟道 MOSFET (TO-220)',
+    shortName: 'IRLZ44N MOSFET',
+    specBadge: 'N 沟道 · 4.5V 驱动',
+    description: '增强型 N 沟道 MOSFET。导通取决于栅源电压 VGS，常用于低侧控制电机和灯。正面从左到右为 G、D、S，金属安装片与漏极相通。',
+    maxVoltage: 55,
+    maxPower: 2.5,
+    pins: [
+      { id: 'g', name: '1 · G 栅极', gx: -1, gz: 0, pinY: 0.18 },
+      { id: 'd', name: '2 · D 漏极', gx: 0, gz: 0, pinY: 0.18 },
+      { id: 's', name: '3 · S 源极', gx: 1, gz: 0, pinY: 0.18 }
+    ],
+    size: { w: 1.02, h: 1.42, d: 0.48 },
+    bodyCenter: { x: 0, z: -0.27 }
+  },
+  {
+    modelId: 'ic-ne555',
+    kind: 'ne555',
+    category: 'semiconductor',
+    name: 'NE555 精密定时器 (DIP-8)',
+    shortName: 'NE555 定时器',
+    specBadge: '4.5–16V · 定时 / 振荡',
+    description: '外接电阻、电容可搭建单稳态延时或自激振荡。RESET 低有效，CONT 控制阈值，DISCH 在输出为低时放电。',
+    maxVoltage: 16,
+    maxPower: 0.55,
+    pins: dip8Pins([
+      ['gnd', 'GND 接地', '-'], ['trig', 'TRIG 触发'], ['out', 'OUT 输出'], ['reset', 'RESET 低有效复位'],
+      ['cont', 'CONT 控制电压'], ['thres', 'THRES 阈值'], ['disch', 'DISCH 放电'], ['vcc', 'VCC 电源', '+']
+    ]),
+    size: DIP8_SIZE,
+    bodyCenter: DIP8_CENTER
+  },
+  {
+    modelId: 'ic-lm393',
+    kind: 'lm393',
+    category: 'semiconductor',
+    name: 'LM393 双电压比较器 (DIP-8)',
+    shortName: 'LM393 比较器',
+    specBadge: '双通道 · 开集电极',
+    description: '两路独立比较器。反相输入高于同相输入时，输出拉低；其余有效输入状态下输出高阻，需外接上拉获得高电平。输入共模上限约为 VCC−1.5V。',
+    maxVoltage: 36,
+    maxPower: 0.45,
+    pins: dip8Pins([
+      ['out1', 'OUT1 输出'], ['in1n', 'IN1− 反相输入'], ['in1p', 'IN1+ 同相输入'], ['gnd', 'GND 接地', '-'],
+      ['in2p', 'IN2+ 同相输入'], ['in2n', 'IN2− 反相输入'], ['out2', 'OUT2 输出'], ['vcc', 'VCC 电源', '+']
+    ]),
+    size: DIP8_SIZE,
+    bodyCenter: DIP8_CENTER
+  },
+  {
     modelId: 'ldr-gl5528',
     kind: 'ldr',
     category: 'semiconductor',
@@ -545,32 +642,33 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     resistance: 10000,
     maxPower: 0.1,
     pins: [
-      { id: 'a', name: 'LEG1', gx: 0, gz: 0, pinY: 0.28 },
-      { id: 'b', name: 'LEG2', gx: 1, gz: 0, pinY: 0.28 }
+      { id: 'a', name: 'LEG1', gx: 0, gz: 0, pinY: 0.21 },
+      { id: 'b', name: 'LEG2', gx: 1, gz: 0, pinY: 0.21 }
     ],
-    size: { w: 0.44, h: 0.48, d: 0.24 },
+    size: { w: 0.44, h: 0.33, d: 0.40 },
     bodyCenter: { x: 0.5 * PITCH, z: 0 }
   },
   {
     modelId: 'relay-5v',
     kind: 'relay',
     category: 'semiconductor',
-    name: '5V 电磁继电器 (SRD-05VDC)',
+    name: '5V 电磁继电器 (SRD-05VDC-SL-C)',
     shortName: '5V 电磁继电器',
-    specBadge: '5V线圈 · 10A隔离',
-    description: '经典小蓝块单刀双掷（SPDT）继电器：左侧 5V 线圈通电（≥3.6V）后电磁铁吸合，将公共端 COM 从常闭 NC 切换至常开 NO，实现“弱电安全隔离控制强电大负载”！',
-    maxVoltage: 8.5,
-    maxCurrent: 10.0,
+    specBadge: '5V线圈 · 5脚 SPDT',
+    description: '5V 线圈与触点电气隔离。线圈吸合时，公共端 COM 从常闭 NC 切换到常开 NO。采用 PCB 焊脚布局。',
+    maxVoltage: 6,
+    maxCurrent: 7,
     maxPower: 1.0,
     bodyColor: 0x0284c7,
     pins: [
-      { id: 'coil1', name: 'COIL1 线圈', gx: -2, gz: -1, pinY: 0.16 },
-      { id: 'coil2', name: 'COIL2 线圈', gx: -2, gz: 1, pinY: 0.16 },
-      { id: 'com', name: 'COM 公共端', gx: 0, gz: -1, pinY: 0.16 },
-      { id: 'nc', name: 'NC 常闭触点', gx: 2, gz: -1, pinY: 0.16 },
-      { id: 'no', name: 'NO 常开触点', gx: 2, gz: 1, pinY: 0.16 }
+      { id: 'coil1', name: 'COIL1 线圈', gx: -6.5 / PITCH_MM, gz: -6 / PITCH_MM, pinY: 0.32 },
+      { id: 'coil2', name: 'COIL2 线圈', gx: -6.5 / PITCH_MM, gz: 6 / PITCH_MM, pinY: 0.32 },
+      { id: 'com', name: 'COM 公共端', gx: -8.5 / PITCH_MM, gz: 0, pinY: 0.32 },
+      { id: 'nc', name: 'NC 常闭触点', gx: 5.7 / PITCH_MM, gz: -6 / PITCH_MM, pinY: 0.32 },
+      { id: 'no', name: 'NO 常开触点', gx: 5.7 / PITCH_MM, gz: 6 / PITCH_MM, pinY: 0.32 }
     ],
-    size: { w: 1.56, h: 1.12, d: 1.14 }
+    size: { w: 1.92, h: 1.34, d: 1.52 },
+    bodyCenter: { x: -0.10, z: 0 }
   },
 
   // ========= MOTORS =========
@@ -644,7 +742,7 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
     category: 'drivetrain',
     name: '尼龙减速直齿轮',
     shortName: '减速直齿轮',
-    specBadge: '24齿(可调) · 模数0.5',
+    specBadge: `24齿(可调) · 模数 ${GEAR_MODULE_MM}`,
     description: '支持 10~36 齿自定义的平行轴直齿轮。套在车轴上与横置马达主动小齿（10齿）外啮合时，按真实齿数比反向减速并放大扭矩。',
     pins: [],
     size: { w: 0.24, h: 0.94, d: 0.94 }
@@ -692,6 +790,11 @@ export function getCatalogItem(modelId: string): SimPartCatalogItem {
   const item = CATALOG_MAP.get(modelId);
   if (!item) throw new Error(`Unknown catalog model: ${modelId}`);
   return item;
+}
+
+export function getSwitchPositionLabel(spec: SimPartCatalogItem, firstPosition: boolean): string {
+  if (spec.pins.length === 3) return firstPosition ? 'A–COM' : 'B–COM';
+  return firstPosition ? '闭合 ON' : '断开 OFF';
 }
 
 /** Rotate integer (or fractional) grid/local offset (gx, gz) by rotQuarter * 90° clockwise around Y */

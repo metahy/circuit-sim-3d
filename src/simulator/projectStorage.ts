@@ -1,5 +1,5 @@
 import { getBoardHoleDef } from './breadboard';
-import { CATALOG_MAP } from './catalog';
+import { CATALOG_MAP, MAX_COMPONENT_ELEVATION } from './catalog';
 import {
   clampCarrierSizeWorld,
   MAX_AXLE_MM,
@@ -9,6 +9,7 @@ import {
   MIN_GEAR_TEETH,
   MIN_MOTOR_PINION_TEETH
 } from './drivetrain';
+import { connectMechanicalJoint } from './mechanicalAssembly';
 import {
   SimComponentInstance,
   SimProjectSnapshot,
@@ -56,6 +57,7 @@ export function cloneSnapshot(snapshot: SimProjectSnapshot): SimProjectSnapshot 
   return {
     components: snapshot.components.map((c) => ({
       ...c,
+      ...(c.mechanicalMates ? { mechanicalMates: [...c.mechanicalMates] } : {}),
       ...(c.customSize ? { customSize: { ...c.customSize } } : {})
     })),
     wires: snapshot.wires.map((w) => ({
@@ -81,6 +83,9 @@ export function serializeProject(snapshot: SimProjectSnapshot, name?: string): s
         rotQuarter: ((Math.round(c.rotQuarter) % 4) + 4) % 4
       };
       if (c.y !== undefined && Math.abs(c.y) > 1e-4) out.y = Number(c.y.toFixed(4));
+      if (c.motorSnapLift !== undefined) out.motorSnapLift = Number(c.motorSnapLift.toFixed(4));
+      if (c.mechanicalRestY !== undefined) out.mechanicalRestY = Number(c.mechanicalRestY.toFixed(4));
+      if (c.mechanicalMates?.length) out.mechanicalMates = c.mechanicalMates;
       if (c.switchClosed !== undefined) out.switchClosed = c.switchClosed;
       if (c.stalled !== undefined) out.stalled = c.stalled;
       if (c.customValue !== undefined && Number.isFinite(c.customValue)) out.customValue = c.customValue;
@@ -188,6 +193,7 @@ function parseProject(rawJson: string): ParseProjectResult {
   const usedCompUids = new Set<string>();
   const uidRemap = new Map<string, string>();
   const components: SimComponentInstance[] = [];
+  const pendingMates = new Map<SimComponentInstance, unknown[]>();
 
   for (let i = 0; i < obj.components.length; i++) {
     const raw = obj.components[i];
@@ -219,7 +225,16 @@ function parseProject(rawJson: string): ParseProjectResult {
       rotQuarter: ((rotRaw % 4) + 4) % 4
     };
     if (typeof r.y === 'number' && Number.isFinite(r.y)) {
-      comp.y = Math.max(0, Math.min(8, r.y));
+      comp.y = Math.max(0, Math.min(MAX_COMPONENT_ELEVATION, r.y));
+    }
+    if (spec.kind === 'motor' && typeof r.motorSnapLift === 'number' && Number.isFinite(r.motorSnapLift) &&
+        r.motorSnapLift > 0 && r.motorSnapLift <= (comp.y ?? 0)) {
+      comp.motorSnapLift = r.motorSnapLift;
+    }
+    if ((spec.kind === 'axle' || spec.kind === 'gear' || spec.kind === 'motor' || spec.kind === 'wheel') &&
+        typeof r.mechanicalRestY === 'number' && Number.isFinite(r.mechanicalRestY) &&
+        r.mechanicalRestY >= 0 && r.mechanicalRestY <= MAX_COMPONENT_ELEVATION) {
+      comp.mechanicalRestY = r.mechanicalRestY;
     }
     if (typeof r.switchClosed === 'boolean') comp.switchClosed = r.switchClosed;
     if (typeof r.stalled === 'boolean') comp.stalled = r.stalled;
@@ -232,10 +247,18 @@ function parseProject(rawJson: string): ParseProjectResult {
       }
     }
 
+    if (Array.isArray(r.mechanicalMates)) pendingMates.set(comp, r.mechanicalMates);
     components.push(comp);
   }
 
   const compByUid = new Map(components.map((c) => [c.uid, c]));
+  for (const [part, mates] of pendingMates) {
+    for (const raw of new Set(mates)) {
+      if (typeof raw !== 'string') continue;
+      const mate = compByUid.get(uidRemap.get(raw) ?? raw);
+      if (mate) connectMechanicalJoint(part, mate);
+    }
+  }
   const usedWireUids = new Set<string>();
   const wires: SimWireInstance[] = [];
 

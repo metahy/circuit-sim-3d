@@ -28,7 +28,11 @@ export type SimPartKind =
   | 'led'
   | 'rgb_led'
   | 'buzzer'
+  | 'piezo'
   | 'npn'
+  | 'nmos'
+  | 'ne555'
+  | 'lm393'
   | 'relay'
   | 'rf_yk04'
   | 'l293d'
@@ -44,12 +48,14 @@ export type SimPartKind =
 export interface SimPinDef {
   id: string;
   name: string;
-  /** Local grid offset in breadboard pitch units (1 unit = 0.254 world units = 2.54mm) */
+  /** Local grid offset in breadboard pitch units (2.54 mm per pitch) */
   gx: number;
   gz: number;
   /** Pin top height in world space above placement plane */
   pinY?: number;
   polarity?: '+' | '-';
+  /** Permanently connected terminal on the same part. */
+  connectedTo?: string;
 }
 
 export interface SimPartCatalogItem {
@@ -92,6 +98,12 @@ export interface SimComponentInstance {
   z: number;
   /** Optional base elevation Y in world units (0 = desk, ~1.56/1.6 = Layer 2, 3.2 = Layer 3) */
   y?: number;
+  /** Rise added by motor shaft snapping, removed when the motor is detached. */
+  motorSnapLift?: number;
+  /** Base elevation preferred when no coaxial assembly is holding this part up. */
+  mechanicalRestY?: number;
+  /** Confirmed coaxial joints. Each connection is stored on one of its two parts. */
+  mechanicalMates?: string[];
   /** Rotation in 90-degree steps: 0, 1, 2, 3 */
   rotQuarter: number;
   /** Interactive component state (e.g. switch closed/open, motor stall test) */
@@ -130,6 +142,7 @@ export interface SimComponentTelemetry {
   rgbBrightness?: [number, number, number]; // R, G, B 0..1 for 4-pin RGB LED
   relayClosed?: boolean;  // True when 5V relay coil is energized (COM -> NO)
   buzzerLevel?: number;   // 0..1 audible intensity
+  buzzerFrequency?: number; // Frequency of the external AC drive (Hz)
   motorRpm?: number;      // signed RPM
   capChargeV?: number;    // capacitor stored voltage
   pinVoltages: Record<string, number>;

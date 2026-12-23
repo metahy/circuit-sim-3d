@@ -1,3 +1,4 @@
+import { getBoardHoleDef } from './breadboard';
 import { PITCH } from './catalog';
 import { SimProjectSnapshot } from './types';
 
@@ -11,11 +12,11 @@ export interface SimPreset {
 /**
  * Helper to compute exact world (x, z) matching breadboard centered at (0, 0) column/row grid:
  * col 1..30 -> gx = -15 + col
- * row A..E -> gz = -5..-1; row F..J -> gz = +1..+5
+ * row A..E -> gz = -6..-2; row F..J -> gz = +1..+5
  */
 const colX = (col: number) => (-15 + col) * PITCH;
 const colX830 = (col: number) => (-32 + col) * PITCH;
-const rowZ = (gz: number) => gz * PITCH;
+const rowZ = (row: string) => getBoardHoleDef('breadboard-400', `${row}1`)!.gz * PITCH;
 
 export const SIM_PRESETS: SimPreset[] = [
   {
@@ -26,12 +27,9 @@ export const SIM_PRESETS: SimPreset[] = [
       components: [
         { uid: 'bb1', modelId: 'breadboard-400', x: 0, z: 0, rotQuarter: 0 },
         { uid: 'bat1', modelId: 'bat-2s', x: -24 * PITCH, z: -3 * PITCH, rotQuarter: 0 },
-        // KCD1 switch plugged on breadboard cols 5 & 7, row B (gz=-4)
-        { uid: 'sw1', modelId: 'sw-kcd1', x: colX(6), z: rowZ(-4), rotQuarter: 0, switchClosed: true },
-        // 220Ω resistor spanning cols 7 -> 11, row C (gz=-3) — shares col 7 strip with switch OUT!
-        { uid: 'r1', modelId: 'res-220', x: colX(9), z: rowZ(-3), rotQuarter: 0 },
-        // 5mm Red LED (1-pitch 2.54mm!) spanning cols 11 -> 12, row D (gz=-2) — shares col 11 strip with resistor!
-        { uid: 'led1', modelId: 'led-red', x: colX(11), z: rowZ(-2), rotQuarter: 0 }
+        { uid: 'sw1', modelId: 'sw-kcd1', x: colX(6), z: rowZ('B'), rotQuarter: 0, switchClosed: true },
+        { uid: 'r1', modelId: 'res-220', x: colX(9), z: rowZ('C'), rotQuarter: 0 },
+        { uid: 'led1', modelId: 'led-red', x: colX(11), z: rowZ('D'), rotQuarter: 0 }
       ],
       wires: [
         { uid: 'w1', from: { type: 'pin', compUid: 'bat1', pinId: 'pos' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TP1' }, color: 0xef4444 },
@@ -49,7 +47,7 @@ export const SIM_PRESETS: SimPreset[] = [
       components: [
         { uid: 'bb1', modelId: 'breadboard-400', x: 0, z: 0, rotQuarter: 0 },
         { uid: 'bat1', modelId: 'bat-9v', x: -22 * PITCH, z: -2 * PITCH, rotQuarter: 0 },
-        { uid: 'led1', modelId: 'led-red', x: colX(11), z: rowZ(-3), rotQuarter: 0 }
+        { uid: 'led1', modelId: 'led-red', x: colX(11), z: rowZ('C'), rotQuarter: 0 }
       ],
       wires: [
         { uid: 'w1', from: { type: 'pin', compUid: 'bat1', pinId: 'pos' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A11' }, color: 0xef4444 },
@@ -65,18 +63,16 @@ export const SIM_PRESETS: SimPreset[] = [
       components: [
         { uid: 'bb1', modelId: 'breadboard-400', x: 0, z: 0, rotQuarter: 0 },
         { uid: 'bat1', modelId: 'bat-2s', x: -24 * PITCH, z: -3 * PITCH, rotQuarter: 0 },
-        { uid: 'sw1', modelId: 'sw-kcd1', x: colX(6), z: rowZ(-4), rotQuarter: 0, switchClosed: true },
-        // 1000µF cap spanning center DIP channel on col 10: E10(+) & F10(-)
-        { uid: 'c1', modelId: 'cap-1000u', x: colX(10), z: rowZ(0), rotQuarter: 0 },
-        // 220Ω resistor from col 10 -> col 14 on row C (gz=-3)
-        { uid: 'r1', modelId: 'res-220', x: colX(12), z: rowZ(-3), rotQuarter: 0 },
-        // 5mm Blue LED (1-pitch) spanning col 14 -> col 15 on row D (gz=-2)
-        { uid: 'led1', modelId: 'led-blue', x: colX(14), z: rowZ(-2), rotQuarter: 0 }
+        { uid: 'sw1', modelId: 'sw-kcd1', x: colX(6), z: rowZ('B'), rotQuarter: 0, switchClosed: true },
+        // Keep the capacitor on one strip bank: its two-pitch footprint is narrower than the DIP gap.
+        { uid: 'c1', modelId: 'cap-1000u', x: colX(11), z: rowZ('E'), rotQuarter: 3 },
+        { uid: 'r1', modelId: 'res-220', x: colX(12), z: rowZ('C'), rotQuarter: 0 },
+        { uid: 'led1', modelId: 'led-blue', x: colX(14), z: rowZ('D'), rotQuarter: 0 }
       ],
       wires: [
         { uid: 'w1', from: { type: 'pin', compUid: 'bat1', pinId: 'pos' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A5' }, color: 0xef4444 },
         { uid: 'w2', from: { type: 'hole', boardUid: 'bb1', holeId: 'A7' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A10' }, color: 0xf59e0b },
-        { uid: 'w3', from: { type: 'hole', boardUid: 'bb1', holeId: 'J10' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BN8' }, color: 0x475569 },
+        { uid: 'w3', from: { type: 'hole', boardUid: 'bb1', holeId: 'A12' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BN8' }, color: 0x475569 },
         { uid: 'w4', from: { type: 'hole', boardUid: 'bb1', holeId: 'A15' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'J15' }, color: 0x475569 },
         { uid: 'w5', from: { type: 'hole', boardUid: 'bb1', holeId: 'I15' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BN14' }, color: 0x475569 },
         { uid: 'w6', from: { type: 'hole', boardUid: 'bb1', holeId: 'BN1' }, to: { type: 'pin', compUid: 'bat1', pinId: 'neg' }, color: 0x475569 }
@@ -147,14 +143,14 @@ export const SIM_PRESETS: SimPreset[] = [
         { uid: 'bb1', modelId: 'breadboard-400', x: 0, z: 0, rotQuarter: 0 },
         { uid: 'bat1', modelId: 'bat-2s', x: -24 * PITCH, z: -3 * PITCH, rotQuarter: 0 },
         // 1N4007 reverse-polarity protection diode: C2(A) -> C6(K)
-        { uid: 'd1', modelId: 'diode-1n4007', x: colX(4), z: rowZ(-3), rotQuarter: 0 },
+        { uid: 'd1', modelId: 'diode-1n4007', x: colX(4), z: rowZ('C'), rotQuarter: 0 },
         // Branch 1: 10kΩ rotary pot (C11=CCW, C12=Wiper, C13=CW) -> 220Ω resistor (D12..D16) -> Green LED (E16..E17)
-        { uid: 'pot1', modelId: 'pot-10k', x: colX(12), z: rowZ(-3), rotQuarter: 0, customValue: 92 },
-        { uid: 'r1', modelId: 'res-220', x: colX(14), z: rowZ(-2), rotQuarter: 0 },
-        { uid: 'led1', modelId: 'led-green', x: colX(16), z: rowZ(-1), rotQuarter: 0 },
-        // Branch 2: Tactile button (H11..H13, normally open) -> 5V active buzzer (H16..H18)
-        { uid: 'btn1', modelId: 'btn-tact', x: colX(12), z: rowZ(3), rotQuarter: 0, switchClosed: false },
-        { uid: 'buz1', modelId: 'buzzer-5v', x: colX(17), z: rowZ(3), rotQuarter: 0 }
+        { uid: 'pot1', modelId: 'pot-10k', x: colX(12), z: rowZ('C'), rotQuarter: 0, customValue: 92 },
+        { uid: 'r1', modelId: 'res-220', x: colX(14), z: rowZ('D'), rotQuarter: 0 },
+        { uid: 'led1', modelId: 'led-green', x: colX(16), z: rowZ('E'), rotQuarter: 0 },
+        // Tactile contacts occupy columns 11 and 14 on the lower strip bank.
+        { uid: 'btn1', modelId: 'btn-tact', x: colX(12), z: rowZ('H'), rotQuarter: 0, switchClosed: false },
+        { uid: 'buz1', modelId: 'buzzer-5v', x: colX(17), z: rowZ('H'), rotQuarter: 0 }
       ],
       wires: [
         // Battery -> Diode A -> Top + Rail
@@ -167,33 +163,33 @@ export const SIM_PRESETS: SimPreset[] = [
         { uid: 'w6', from: { type: 'hole', boardUid: 'bb1', holeId: 'A17' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN16' }, color: 0x475569 },
         // Tactile button -> Buzzer -> GND
         { uid: 'w7', from: { type: 'hole', boardUid: 'bb1', holeId: 'TP14' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'F11' }, color: 0xf59e0b },
-        { uid: 'w8', from: { type: 'hole', boardUid: 'bb1', holeId: 'F13' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'F16' }, color: 0xfacc15 },
-        { uid: 'w9', from: { type: 'hole', boardUid: 'bb1', holeId: 'F18' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN18' }, color: 0x475569 }
+        { uid: 'w8', from: { type: 'hole', boardUid: 'bb1', holeId: 'F14' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'F16' }, color: 0xfacc15 },
+        { uid: 'w9', from: { type: 'hole', boardUid: 'bb1', holeId: 'F19' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN18' }, color: 0x475569 }
       ]
     })
   },
   {
     id: 'wireless-hbridge',
     name: '实验 7：YK04 无线遥控 + L293D 双H桥双向驱动（830孔大板）',
-    summary: '7.4V 电源经 LM7805 稳压成 5V 给 YK04 与 L293D 逻辑端供电；在预览模式下按住 YK04 正面键 A/B 可遥控马达正反转，按住键 C/D 可控制 RGB 三色灯混色！',
+    summary: '7.4V 电源经 LM7805 稳压成 5V 给 YK04 与 L293D 逻辑端供电。预览模式下按住 YK04 的通道标记 A/B 可遥控马达正反转，C/D 可控制 RGB 三色灯混色。',
     build: () => ({
       components: [
         { uid: 'bb1', modelId: 'breadboard-830', x: 0, z: 0, rotQuarter: 0 },
         { uid: 'bat1', modelId: 'bat-2s', x: -40 * PITCH, z: -2 * PITCH, rotQuarter: 0 },
         // LM7805 5V regulator: B5(IN), B6(GND), B7(OUT)
-        { uid: 'reg1', modelId: 'reg-7805', x: colX830(6), z: rowZ(-4), rotQuarter: 0 },
+        { uid: 'reg1', modelId: 'reg-7805', x: colX830(6), z: rowZ('B'), rotQuarter: 0 },
         // 100uF 5V decoupling capacitor spanning Bottom +5V (BP10, gx=-19, gz=7) & GND (BN10, gx=-19, gz=8)
-        { uid: 'c1', modelId: 'cap-100u', x: -19 * PITCH, z: rowZ(7), rotQuarter: 0 },
-        // YK04 433MHz 4-ch wireless receiver: C15(GND)..C21(VT)
-        { uid: 'rf1', modelId: 'rf-yk04', x: colX830(18), z: rowZ(-3), rotQuarter: 0, customValue: 0 },
+        { uid: 'c1', modelId: 'cap-100u', x: -19 * PITCH, z: rowZ('BP'), rotQuarter: 0 },
+        // KL-YK04: C15..C18 data, C19 GND, C20 VT, C21 +5V.
+        { uid: 'rf1', modelId: 'rf-yk04', x: colX830(18), z: rowZ('C'), rotQuarter: 0, customValue: 0 },
         // TI L293D DIP-16 spanning center channel: E32..E39 & F32..F39 (gx = -3..+4 -> center at col 35)
         { uid: 'ic1', modelId: 'ic-l293d', x: colX830(35), z: 0, rotQuarter: 0 },
         // 130 DC Motor driven by L293D channel A (1Y / 2Y)
         { uid: 'm1', modelId: 'motor-130', x: colX830(36), z: 13 * PITCH, rotQuarter: 0, stalled: false },
         // 2x 220Ω resistors + 4-pin RGB LED driven by YK04 D2(C) & D3(D)
-        { uid: 'r1', modelId: 'res-220', x: colX830(48), z: rowZ(-3), rotQuarter: 0 },
-        { uid: 'r2', modelId: 'res-220', x: colX830(50), z: rowZ(2), rotQuarter: 0 },
-        { uid: 'rgb1', modelId: 'led-rgb', x: colX830(55), z: rowZ(-2), rotQuarter: 0 }
+        { uid: 'r1', modelId: 'res-220', x: colX830(48), z: rowZ('C'), rotQuarter: 0 },
+        { uid: 'r2', modelId: 'res-220', x: colX830(50), z: rowZ('G'), rotQuarter: 0 },
+        { uid: 'rgb1', modelId: 'led-rgb', x: colX830(55), z: rowZ('D'), rotQuarter: 0 }
       ],
       wires: [
         // 7.4V Battery -> Top Rail (+7.4V power rail & GND)
@@ -205,24 +201,22 @@ export const SIM_PRESETS: SimPreset[] = [
         { uid: 'w4', from: { type: 'hole', boardUid: 'bb1', holeId: 'TP5' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A5' }, color: 0xef4444 },
         { uid: 'w5', from: { type: 'hole', boardUid: 'bb1', holeId: 'A6' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN6' }, color: 0x475569 },
         { uid: 'w6', from: { type: 'hole', boardUid: 'bb1', holeId: 'E7' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BP7' }, color: 0xf59e0b },
-        // YK04 power: GND(A15)->TN15, +5V(E16)->BP16
-        { uid: 'w7', from: { type: 'hole', boardUid: 'bb1', holeId: 'A15' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN15' }, color: 0x475569 },
-        { uid: 'w8', from: { type: 'hole', boardUid: 'bb1', holeId: 'E16' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BP16' }, color: 0xf59e0b },
+        { uid: 'w7', from: { type: 'hole', boardUid: 'bb1', holeId: 'A19' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN15' }, color: 0x475569 },
+        { uid: 'w8', from: { type: 'hole', boardUid: 'bb1', holeId: 'E21' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BP16' }, color: 0xf59e0b },
         // L293D power & enable: VCC1(A32)<-+5V(BP24), 1,2EN(J32)<-+5V(BP28), GND(J35)->BN31, VCC2(J39)<-7.4V(TP35)
         { uid: 'w9', from: { type: 'hole', boardUid: 'bb1', holeId: 'BP24' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A32' }, color: 0xf59e0b },
         { uid: 'w10', from: { type: 'hole', boardUid: 'bb1', holeId: 'BP28' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'J32' }, color: 0xf59e0b },
         { uid: 'w11', from: { type: 'hole', boardUid: 'bb1', holeId: 'J35' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BN31' }, color: 0x475569 },
         { uid: 'w12', from: { type: 'hole', boardUid: 'bb1', holeId: 'TP35' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'J39' }, color: 0xef4444 },
-        // YK04 D0(键A, E17) -> L293D 1A(H33), YK04 D1(键B, E18) -> L293D 2A(H38)
-        { uid: 'w13', from: { type: 'hole', boardUid: 'bb1', holeId: 'E17' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'H33' }, color: 0x22c55e },
-        { uid: 'w14', from: { type: 'hole', boardUid: 'bb1', holeId: 'E18' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'H38' }, color: 0x38bdf8 },
+        { uid: 'w13', from: { type: 'hole', boardUid: 'bb1', holeId: 'E15' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'H33' }, color: 0x22c55e },
+        { uid: 'w14', from: { type: 'hole', boardUid: 'bb1', holeId: 'E16' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'H38' }, color: 0x38bdf8 },
         // L293D 1Y(I34) & 2Y(I37) -> 130 DC Motor
         { uid: 'w15', from: { type: 'hole', boardUid: 'bb1', holeId: 'I34' }, to: { type: 'pin', compUid: 'm1', pinId: 'pos' }, color: 0xfacc15 },
         { uid: 'w16', from: { type: 'hole', boardUid: 'bb1', holeId: 'I37' }, to: { type: 'pin', compUid: 'm1', pinId: 'neg' }, color: 0xfacc15 },
-        // YK04 D2(键C, A19) -> R1(A46..A50) -> RGB Red(A54); YK04 D3(键D, A20) -> R2(F48..F52) -> RGB Green(A56); RGB GND(E55) -> BN46
-        { uid: 'w17', from: { type: 'hole', boardUid: 'bb1', holeId: 'A19' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A46' }, color: 0x22c55e },
+        // D2 and D3 drive two RGB channels through their series resistors.
+        { uid: 'w17', from: { type: 'hole', boardUid: 'bb1', holeId: 'A17' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A46' }, color: 0x22c55e },
         { uid: 'w18', from: { type: 'hole', boardUid: 'bb1', holeId: 'A50' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A54' }, color: 0xef4444 },
-        { uid: 'w19', from: { type: 'hole', boardUid: 'bb1', holeId: 'A20' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'F48' }, color: 0x38bdf8 },
+        { uid: 'w19', from: { type: 'hole', boardUid: 'bb1', holeId: 'A18' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'F48' }, color: 0x38bdf8 },
         { uid: 'w20', from: { type: 'hole', boardUid: 'bb1', holeId: 'F52' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A56' }, color: 0x22c55e },
         { uid: 'w21', from: { type: 'hole', boardUid: 'bb1', holeId: 'E55' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BN46' }, color: 0x475569 }
       ]
