@@ -188,9 +188,12 @@ function renderWireTooltipHtml(w: WirePaletteItem): string {
   `;
 }
 
+export const MIN_DISPLAY_CURRENT = 0.05e-6;
+
 export function formatCurrent(amps: number): string {
   const abs = Math.abs(amps);
-  if (abs < 0.0005) return '0.0 mA';
+  if (abs < MIN_DISPLAY_CURRENT) return '0.0 mA';
+  if (abs < 0.001) return `${(amps * 1e6).toFixed(1)} µA`;
   if (abs < 1) return `${(amps * 1000).toFixed(1)} mA`;
   return `${amps.toFixed(2)} A`;
 }
@@ -413,7 +416,8 @@ function formatRfStatusHtml(vSup: number, mask: number, vMax = 6.2): string {
     : vSup > vMax
       ? '<span style="color:#f87171">超压危险!</span>'
       : '<span style="color:#94a3b8">未供电</span>';
-  return `供电：<b>${vSup.toFixed(2)}V</b> · ${badge} ｜ VT：<b>${powered && mask !== 0 ? 'HIGH' : 'LOW'}</b>`;
+  return `<span>供电：<b>${vSup.toFixed(2)} V</b> · ${badge}</span>
+    <span class="rf-status-vt">VT：<b>${powered && mask !== 0 ? 'HIGH' : 'LOW'}</b></span>`;
 }
 
 function formatRelayStateHtml(closed: boolean): string {
@@ -442,8 +446,9 @@ export interface InspectorCallbacks {
   onSetExactElevation: (comp: SimComponentInstance, y: number) => void;
   onToggleSwitch: (comp: SimComponentInstance) => void;
   onSetButtonPressed?: (comp: SimComponentInstance, pressed: boolean) => void;
+  onSetRfChannelPressed: (comp: SimComponentInstance, channel: number, pressed: boolean) => void;
   onToggleStall: (comp: SimComponentInstance) => void;
-  onChangeCustomValue: (comp: SimComponentInstance, value: number, recordUndo?: boolean, persist?: boolean) => void;
+  onChangeCustomValue: (comp: SimComponentInstance, value: number, recordUndo?: boolean) => void;
   onChangeCustomSize?: (comp: SimComponentInstance, w: number, d: number) => void;
   onChangeElevation: (comp: SimComponentInstance, targetY: number) => void;
   onRotateSelected: (comp: SimComponentInstance) => void;
@@ -646,17 +651,13 @@ export function renderInspectorPanel(
   if (spec.kind === 'switch') {
     const closed = comp.switchClosed !== false;
     const position = getSwitchPositionLabel(spec, closed);
-    customControlHtml = isReadOnlyView
-      ? `<div class="insp-pot-meta">开关状态：${position}</div>`
-      : `
+    customControlHtml = `
       <button id="btn-toggle-sw" class="tb-btn ${closed ? 'run-btn' : ''}" style="justify-content:center;width:100%">
         🔌 ${position} · 切换到 ${getSwitchPositionLabel(spec, !closed)}
       </button>`;
   } else if (spec.kind === 'button') {
     const pressed = comp.switchClosed === true;
-    customControlHtml = isReadOnlyView
-      ? `<div class="insp-pot-meta">按键状态：${pressed ? '按下 ON' : '常开 OFF'}</div>`
-      : `
+    customControlHtml = `
       <button id="btn-press-tact" class="tb-btn ${pressed ? 'run-btn' : ''}" style="justify-content:center;width:100%">
         👆 ${pressed ? '已按下接通（松开弹起）' : '按住触发接通（点动）'}
       </button>
@@ -697,7 +698,7 @@ export function renderInspectorPanel(
       { ch: 3, lbl: 'D · D3', col: '#38bdf8' }
     ];
     customControlHtml = `
-      <div id="m-rf-status" class="insp-pot-meta" data-rf-mask="${mask}" data-rf-vmax="${spec.maxVoltage ?? 6.2}" style="margin-bottom:6px">
+      <div id="m-rf-status" class="rf-status" data-rf-mask="${mask}" data-rf-vmax="${spec.maxVoltage ?? 6.2}">
         ${formatRfStatusHtml(vSup, mask, spec.maxVoltage ?? 6.2)}
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
@@ -773,9 +774,7 @@ export function renderInspectorPanel(
             <button id="btn-toggle-pinion" class="tb-btn" style="padding:3px 8px;font-size:11px" title="装回 ${MOTOR_PINION_TEETH} 齿黄铜主动齿轮">光轴 · 装回 ${MOTOR_PINION_TEETH}T</button>
           </div>`
       : `<div class="insp-pot-meta" style="margin-top:4px">${pinionTeeth > 0 ? `主动齿轮：${pinionTeeth} 齿（模数 ${GEAR_MODULE_MM}）` : '输出轴：无齿轮（Ø2mm 光轴直驱）'}</div>`;
-    customControlHtml = isReadOnlyView
-      ? `<div class="insp-pot-meta">${comp.stalled ? '正在模拟堵转' : '自由转动'}</div>${pinionControlHtml}`
-      : `
+    customControlHtml = `
       <button id="btn-toggle-stall" class="tb-btn ${comp.stalled ? 'active' : ''}" style="justify-content:center;width:100%">
         ${comp.stalled ? '🧱 正在模拟堵转（点击松开）' : '🧱 模拟车轮卡死堵转（测过流）'}
       </button>${pinionControlHtml}`;
@@ -955,12 +954,6 @@ export function renderInspectorPanel(
       if (uid) cb.onFocusWire?.(uid);
     });
   });
-  if (isReadOnlyView) {
-    inspContent.querySelectorAll<HTMLInputElement | HTMLButtonElement>('.insp-controls input, .insp-controls button')
-      .forEach((control) => { control.disabled = true; });
-    return;
-  }
-
   document.getElementById('btn-toggle-sw')?.addEventListener('click', () => cb.onToggleSwitch(comp));
   const btnTact = document.getElementById('btn-press-tact');
   if (btnTact && cb.onSetButtonPressed) {
@@ -1029,24 +1022,20 @@ export function renderInspectorPanel(
   inspContent.querySelectorAll<HTMLButtonElement>('[data-rf-ch]').forEach((btn) => {
     const ch = Number(btn.dataset.rfCh);
     if (!Number.isFinite(ch)) return;
-    const setCh = (pressed: boolean) => {
-      const cur = Math.round(comp.customValue ?? 0) & 0x0f;
-      const next = pressed ? cur | (1 << ch) : cur & ~(1 << ch);
-      if (next !== cur) cb.onChangeCustomValue(comp, next, false, false);
-    };
     btn.addEventListener('pointerdown', (ev) => {
-      if (ev.button !== 0) return;
+      if (ev.button !== 0 || !ev.isPrimary) return;
       ev.preventDefault();
-      setCh(true);
-      const up = () => {
-        setCh(false);
-        window.removeEventListener('pointerup', up);
-        window.removeEventListener('pointercancel', up);
-        window.removeEventListener('blur', up);
+      cb.onSetRfChannelPressed(comp, ch, true);
+      const listeners = new AbortController();
+      const release = (event: Event) => {
+        if (event instanceof PointerEvent && event.pointerId !== ev.pointerId) return;
+        listeners.abort();
+        cb.onSetRfChannelPressed(comp, ch, false);
       };
-      window.addEventListener('pointerup', up);
-      window.addEventListener('pointercancel', up);
-      window.addEventListener('blur', up);
+      const options = { signal: listeners.signal };
+      window.addEventListener('pointerup', release, options);
+      window.addEventListener('pointercancel', release, options);
+      window.addEventListener('blur', release, options);
     });
   });
   inspContent.querySelectorAll<HTMLButtonElement>('[data-rf-latch]').forEach((btn) => {

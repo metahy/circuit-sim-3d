@@ -11,6 +11,7 @@ import {
 } from './drivetrain';
 import { connectMechanicalJoint } from './mechanicalAssembly';
 import {
+  endpointsEqual,
   SimComponentInstance,
   SimProjectSnapshot,
   SimWireInstance,
@@ -147,13 +148,6 @@ function sanitizeId(raw: unknown, fallbackPrefix: string, used: Set<string>): st
   }
   used.add(candidate);
   return candidate;
-}
-
-function endpointsMatch(a: WireEndpoint, b: WireEndpoint): boolean {
-  if (a.type !== b.type) return false;
-  if (a.type === 'pin' && b.type === 'pin') return a.compUid === b.compUid && a.pinId === b.pinId;
-  if (a.type === 'hole' && b.type === 'hole') return a.boardUid === b.boardUid && a.holeId === b.holeId;
-  return false;
 }
 
 function parseProject(rawJson: string): ParseProjectResult {
@@ -296,7 +290,7 @@ function parseProject(rawJson: string): ParseProjectResult {
     const r = raw as Record<string, unknown>;
     const from = parseEndpoint(r.from);
     const to = parseEndpoint(r.to);
-    if (!from || !to || endpointsMatch(from, to)) {
+    if (!from || !to || endpointsEqual(from, to)) {
       warnings.push(`跳过端点失效的导线 #${i + 1}`);
       continue;
     }

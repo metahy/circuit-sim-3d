@@ -50,6 +50,7 @@ import {
   WHEEL_HUB_Y
 } from './drivetrain';
 import { connectMechanicalJoint, getMechanicalAssembly, settleReleasedAssemblies } from './mechanicalAssembly';
+import { MeasurementTools } from './measurementTools';
 import { CircuitMNASolver } from './mnaSolver';
 import { SIM_PRESETS } from './presets';
 import {
@@ -64,6 +65,7 @@ import { SimulatorScene3D } from './simScene';
 import { ViewOrientationGizmo } from './viewGizmo';
 import { getCompFootprintXZ, getNewPlacementError, isWithinWorkbench } from './workbench';
 import {
+  endpointsEqual,
   PlacementAidState,
   PlacementAlignGuide,
   SceneRenderState,
@@ -186,11 +188,12 @@ let pendingAutosave: SimProjectSnapshot | null = null;
 let suppressAutosave = false;
 let projectReader: FileReader | null = null;
 
-// Ephemeral Play-mode physical controls (momentary button hold, rotary pot/LDR drag & YK04 button hold)
-let activePlayButtonUid: string | null = null;
+// Momentary controls shared by the canvas and inspector.
+let activeCanvasButton: { component: SimComponentInstance; previous: boolean | undefined } | null = null;
 let activeInspectorButton: { component: SimComponentInstance; previous: boolean | undefined } | null = null;
-let activePlayPotDrag: { compUid: string; startX: number; startPct: number; moved: boolean } | null = null;
-let activePlayRfHold: { compUid: string; ch: number } | null = null;
+let activeCanvasDial: { compUid: string; startX: number; startPct: number; moved: boolean } | null = null;
+let activeRfHold: { component: SimComponentInstance; channel: number; wasHigh: boolean; fromCanvas: boolean } | null = null;
+let canvasControlPointerId: number | null = null;
 
 // Simulation & View Toggles
 let running = false;
@@ -297,7 +300,7 @@ function scheduleAutosave(customValueChanged?: SimComponentInstance) {
   if (suppressAutosave) return;
   if (autosaveTimer !== null) window.clearTimeout(autosaveTimer);
   const savedComponent = customValueChanged && pendingAutosave?.components.find((item) => item.uid === customValueChanged.uid);
-  if (savedComponent && customValueChanged) {
+  if (savedComponent && customValueChanged && customValueChanged !== activeRfHold?.component) {
     savedComponent.customValue = customValueChanged.customValue;
   } else {
     pendingAutosave = cloneSnapshot(getCommittedProject());
@@ -315,11 +318,17 @@ window.addEventListener('pagehide', flushAutosave);
 
 function getCommittedProject(): SimProjectSnapshot {
   if (state.kind === 'dragging-comp' && state.beforeMove) return state.beforeMove;
-  if (activeInspectorButton) {
-    const { component, previous } = activeInspectorButton;
-    return { components: components.map((item) => item === component ? { ...item, switchClosed: previous } : item), wires };
-  }
-  return { components, wires };
+  const button = activeInspectorButton ?? activeCanvasButton;
+  const rf = activeRfHold;
+  if (!button && !rf) return { components, wires };
+  return {
+    components: components.map((item) => {
+      if (item === button?.component) return { ...item, switchClosed: button.previous };
+      if (item === rf?.component) return { ...item, customValue: rfMaskWithChannel(item, rf.channel, rf.wasHigh) };
+      return item;
+    }),
+    wires
+  };
 }
 
 function pushUndo(snapshot = cloneSnapshot(getCommittedProject())) {
@@ -331,13 +340,6 @@ function pushUndo(snapshot = cloneSnapshot(getCommittedProject())) {
 
 function snapCoord(val: number): number {
   return Math.round(val / PITCH) * PITCH;
-}
-
-function endpointsEqual(a: WireEndpoint, b: WireEndpoint): boolean {
-  if (a.type !== b.type) return false;
-  if (a.type === 'pin' && b.type === 'pin') return a.compUid === b.compUid && a.pinId === b.pinId;
-  if (a.type === 'hole' && b.type === 'hole') return a.boardUid === b.boardUid && a.holeId === b.holeId;
-  return false;
 }
 
 // ============================================================================
@@ -396,6 +398,13 @@ const statusModeEl = document.getElementById('status-mode')!;
 const statusHoverEl = document.getElementById('status-hover')!;
 const inspEmpty = document.getElementById('insp-empty')!;
 const inspContent = document.getElementById('insp-content')!;
+const measurements = new MeasurementTools(
+  document.getElementById('measurement-tools')!,
+  document.getElementById('measure-markers')!.children as HTMLCollectionOf<HTMLElement>,
+  simScene, solver,
+  () => ({ components, wires }),
+  () => lastSimResult
+);
 
 const updateAlertBanner = createAlertStackUpdater(alertStack);
 
@@ -404,6 +413,10 @@ const updateAlertBanner = createAlertStackUpdater(alertStack);
 // ============================================================================
 function isEditFamily(): boolean {
   return state.kind !== 'inspect' && state.kind !== 'play';
+}
+
+function canOperateInspector(): boolean {
+  return state.kind !== 'play' && state.kind !== 'dragging-comp';
 }
 
 function isOperableKind(kind: string): boolean {
@@ -443,30 +456,89 @@ function syncPanelLayout() {
   }
 }
 
-function releasePlayControls() {
+function releaseComponentControls() {
   if (activeInspectorButton) {
     const { component, previous } = activeInspectorButton;
     activeInspectorButton = null;
     component.switchClosed = previous;
     stepSimulation(0.016);
   }
-  if (activePlayButtonUid) {
-    const comp = components.find((c) => c.uid === activePlayButtonUid);
-    if (comp) {
-      comp.switchClosed = false;
-      stepSimulation(0.016);
-    }
-    activePlayButtonUid = null;
+  releaseCanvasControls();
+  releaseRfChannel();
+}
+
+function captureCanvasControl(pointerId: number) {
+  canvasControlPointerId = pointerId;
+  simScene.controls.enabled = false;
+  domEl.setPointerCapture(pointerId);
+}
+
+function releaseCanvasControls() {
+  if (canvasControlPointerId === null) return;
+  const pointerId = canvasControlPointerId;
+  canvasControlPointerId = null;
+  if (activeCanvasButton) {
+    const { component, previous } = activeCanvasButton;
+    activeCanvasButton = null;
+    component.switchClosed = previous;
+    stepSimulation(0.016);
+    measurements.update();
   }
-  if (activePlayRfHold) {
-    const rf = components.find((c) => c.uid === activePlayRfHold!.compUid);
-    if (rf) {
-      rf.customValue = (Math.round(rf.customValue ?? 0) & 0x0f) & ~(1 << activePlayRfHold.ch);
-      stepSimulation(0.016);
-    }
-    activePlayRfHold = null;
+  if (activeRfHold?.fromCanvas) releaseRfChannel();
+  activeCanvasDial = null;
+  simScene.controls.enabled = true;
+  domEl.style.cursor = 'grab';
+  if (domEl.hasPointerCapture(pointerId)) domEl.releasePointerCapture(pointerId);
+}
+
+function rfMaskWithChannel(comp: SimComponentInstance, channel: number, high: boolean): number {
+  const mask = Math.round(comp.customValue ?? 0) & 0x0f;
+  const bit = 1 << channel;
+  return high ? mask | bit : mask & ~bit;
+}
+
+function updateRfChannel(comp: SimComponentInstance, channel: number, high: boolean) {
+  comp.customValue = rfMaskWithChannel(comp, channel, high);
+  if (selectedCompUid === comp.uid) {
+    const status = inspContent.querySelector<HTMLElement>('#m-rf-status');
+    if (status) status.dataset.rfMask = String(comp.customValue);
+    inspContent.querySelector(`[data-rf-ch="${channel}"]`)?.classList.toggle('run-btn', high);
   }
-  activePlayPotDrag = null;
+  stepSimulation(0.016);
+  measurements.update();
+}
+
+function holdRfChannel(comp: SimComponentInstance, channel: number, fromCanvas: boolean): boolean {
+  if (activeRfHold) return false;
+  const wasHigh = (Math.round(comp.customValue ?? 0) & (1 << channel)) !== 0;
+  activeRfHold = { component: comp, channel, wasHigh, fromCanvas };
+  updateRfChannel(comp, channel, true);
+  return true;
+}
+
+function releaseRfChannel() {
+  if (!activeRfHold) return;
+  const { component, channel, wasHigh } = activeRfHold;
+  activeRfHold = null;
+  updateRfChannel(component, channel, wasHigh);
+}
+
+function toggleCanvasActuator(comp: SimComponentInstance) {
+  const spec = getCatalogItem(comp.modelId);
+  if (spec.kind === 'switch') {
+    comp.switchClosed = comp.switchClosed === false;
+    statusHoverEl.textContent = `${spec.shortName} 已切换为 ${getSwitchPositionLabel(spec, comp.switchClosed)}`;
+  } else if (spec.kind === 'dpdt') {
+    const position = Math.round(comp.customValue ?? 0);
+    comp.customValue = position < 0 ? 0 : position === 0 ? 1 : -1;
+    statusHoverEl.textContent = `${spec.shortName} 已拨至 ${comp.customValue < 0 ? '左通' : comp.customValue > 0 ? '右通' : '断开'}`;
+  } else if (spec.kind === 'motor') {
+    comp.stalled = !comp.stalled;
+    statusHoverEl.textContent = `${spec.shortName}：${comp.stalled ? '已模拟堵转' : '已恢复自由转动'}`;
+  } else return;
+  stepSimulation(0.016);
+  if (state.kind === 'inspect') scheduleAutosave();
+  measurements.update();
 }
 
 function setWorkLayer(layerIdx: number) {
@@ -945,7 +1017,7 @@ function refreshInspectTrace() {
     statusModeEl.textContent = `🔎 正在检查【${name}】的电学 1 跳向外连接（铜条与通路实色，相邻元件轻微淡化）｜ 点空白/Esc 恢复全景`;
   } else {
     statusModeEl.textContent =
-      '🔍 检查模式 (I)：点击元件看上下游连接与探针 ｜ 点击导线高亮等电位网络（再点一次仅看单线）';
+      '🔍 检查模式 (I)：点击查看连接 ｜ 选中后可操作开关等元件';
   }
 }
 
@@ -981,16 +1053,18 @@ function syncInspectorUI() {
         if (state.kind === 'edit-idle') setExactElevation(comp, y);
       },
       onToggleSwitch: (comp) => {
-        if (!isEditFamily() || state.kind === 'dragging-comp') return;
+        if (!canOperateInspector()) return;
+        buzzerAudio.unlock();
         const isBtn = getCatalogItem(comp.modelId).kind === 'button';
         comp.switchClosed = isBtn ? !(comp.switchClosed === true) : !(comp.switchClosed !== false);
         stepSimulation(0.016);
         scheduleAutosave();
         syncInspectorUI();
+        measurements.update();
       },
       onSetButtonPressed: (comp, pressed) => {
         if (pressed) {
-          if (!isEditFamily() || state.kind === 'dragging-comp' || activeInspectorButton) return;
+          if (!canOperateInspector() || activeInspectorButton || activeCanvasButton) return;
           buzzerAudio.unlock();
           activeInspectorButton = { component: comp, previous: comp.switchClosed };
           comp.switchClosed = true;
@@ -1000,18 +1074,32 @@ function syncInspectorUI() {
           activeInspectorButton = null;
         }
         stepSimulation(0.016);
+        measurements.update();
+      },
+      onSetRfChannelPressed: (comp, channel, pressed) => {
+        if (pressed) {
+          if (canOperateInspector()) {
+            buzzerAudio.unlock();
+            holdRfChannel(comp, channel, false);
+          }
+        } else if (activeRfHold && !activeRfHold.fromCanvas && activeRfHold.component === comp && activeRfHold.channel === channel) {
+          releaseRfChannel();
+        }
       },
       onToggleStall: (comp) => {
-        if (!isEditFamily() || state.kind === 'dragging-comp') return;
+        if (!canOperateInspector()) return;
         comp.stalled = !comp.stalled;
         stepSimulation(0.016);
         scheduleAutosave();
         syncInspectorUI();
+        measurements.update();
       },
-      onChangeCustomValue: (comp, value, recordUndo = true, persist = true) => {
-        if (persist && (!isEditFamily() || state.kind === 'dragging-comp')) return;
+      onChangeCustomValue: (comp, value, recordUndo = true) => {
+        if (!canOperateInspector()) return;
         if (comp.customValue === value) return;
         const spec = getCatalogItem(comp.modelId);
+        const slider = spec.kind === 'potentiometer' || spec.kind === 'ldr';
+        if (state.kind === 'inspect' && !slider && spec.kind !== 'dpdt' && spec.kind !== 'rf_yk04') return;
         if (spec.kind === 'motor' && value > 0 && simScene.isMotorMountedToWheel(comp.uid)) {
           statusModeEl.textContent = '⛔ 先分离电机与轮毂，再装回小齿轮。';
           syncInspectorUI();
@@ -1022,15 +1110,17 @@ function syncInspectorUI() {
           syncInspectorUI();
           return;
         }
-        if (recordUndo) pushUndo();
+        if (recordUndo && isEditFamily()) pushUndo();
         comp.customValue = value;
         if (spec.kind === 'battery' || spec.kind === 'gear' || spec.kind === 'axle' || spec.kind === 'motor') {
           if (spec.kind !== 'battery') settleBrokenAssemblies();
           rebuildScene(); // Battery voltage label, parametric spur gear, steel axle length & motor pinion update in 3D
         } else {
-          const slider = spec.kind === 'potentiometer' || spec.kind === 'ldr';
-          if (!running || !slider) stepSimulation(0.016);
-          if (persist) scheduleAutosave(comp);
+          if (!running || !slider) {
+            stepSimulation(0.016);
+            measurements.update();
+          }
+          scheduleAutosave(comp);
           if (!slider) syncInspectorUI();
         }
       },
@@ -1088,10 +1178,11 @@ function transitionTo(next: InteractionState) {
   const prevKind = prevState.kind;
   topOrbitDrag = null;
   clearCarrierDragGesture();
-  releasePlayControls();
+  releaseComponentControls();
   cancelPalettePointerDrag();
   hidePaletteTooltip();
   state = next;
+  measurements.setInspect(next.kind === 'inspect');
 
   // Cleanly roll back an aborted component drag & always clear the temporary drag elevation plane!
   if (prevState.kind === 'dragging-comp' && next.kind !== 'dragging-comp') {
@@ -1147,7 +1238,7 @@ function transitionTo(next: InteractionState) {
   } else if (next.kind === 'inspect') {
     wireTraceMode = 'net';
     statusModeEl.textContent =
-      '🔍 检查模式 (I)：点击元件看上下游连接与探针 ｜ 点击导线高亮等电位网络（再点一次仅看单线）';
+      '🔍 检查模式 (I)：点击查看连接 ｜ 选中后可操作开关等元件';
   } else if (next.kind === 'play') {
     selectedCompUid = null;
     selectedWireUid = null;
@@ -1191,6 +1282,7 @@ function rebuildScene() {
   wireTargetOccupancy = null;
   simScene.syncCircuitGeometry(components, wires);
   stepSimulation(0.016);
+  measurements.invalidate();
   lastPinTagOwner = null;
   syncInspectorUI();
   scheduleAutosave();
@@ -1959,11 +2051,12 @@ function loadPreset(presetId: string, recordUndo = true) {
   projectReader?.abort();
   projectReader = null;
   if (state.kind === 'dragging-comp') transitionTo({ kind: 'edit-idle' });
-  releasePlayControls();
+  releaseComponentControls();
   if (recordUndo) pushUndo();
   const snap = preset.build();
   components = snap.components;
   wires = snap.wires;
+  measurements.reset();
   selectedCompUid = null;
   selectedWireUid = null;
   solver.resetAllStates();
@@ -1974,6 +2067,7 @@ function loadPreset(presetId: string, recordUndo = true) {
 }
 
 function setRunning(next: boolean) {
+  if (running && !next) measurements.freeze();
   running = next;
   if (running) buzzerAudio.unlock();
   else buzzerAudio.setLevel(0);
@@ -1988,6 +2082,7 @@ function setRunning(next: boolean) {
   if (selectedCompUid || selectedWireUid) {
     updateInspectorLiveNumbers(inspContent, selectedCompUid, selectedWireUid, lastSimResult);
   }
+  measurements.update();
   if (state.kind === 'play') {
     statusModeEl.textContent = running
       ? '👁️ 预览模式 (P)：沉浸实景运行中（点击开关/马达、按住轻触按键、拖动电位器旋钮直接操作）'
@@ -2003,7 +2098,7 @@ function performUndo() {
   }
   const prev = undoStack.pop();
   if (!prev) return;
-  releasePlayControls();
+  releaseComponentControls();
   redoStack.push(cloneSnapshot({ components, wires }));
   if (redoStack.length > 40) redoStack.shift();
   components = prev.components;
@@ -2020,7 +2115,7 @@ function performRedo() {
   if (state.kind === 'dragging-comp') transitionTo({ kind: 'edit-idle' });
   const nextSnap = redoStack.pop();
   if (!nextSnap) return;
-  releasePlayControls();
+  releaseComponentControls();
   undoStack.push(cloneSnapshot({ components, wires }));
   if (undoStack.length > 40) undoStack.shift();
   components = nextSnap.components;
@@ -2057,10 +2152,11 @@ function importProjectJsonText(rawText: string, fileName?: string) {
     return;
   }
   if (state.kind === 'dragging-comp') transitionTo({ kind: 'edit-idle' });
-  releasePlayControls();
+  releaseComponentControls();
   pushUndo();
   components = res.snapshot.components;
   wires = res.snapshot.wires;
+  measurements.reset();
   uidCounter = Math.max(uidCounter, getMaxUidSuffix(components, wires));
   selectedCompUid = null;
   selectedWireUid = null;
@@ -2191,6 +2287,7 @@ btnClear.addEventListener('click', () => {
   pushUndo();
   components = [];
   wires = [];
+  measurements.reset();
   selectedCompUid = null;
   selectedWireUid = null;
   solver.resetAllStates();
@@ -2500,6 +2597,7 @@ function appendPlacedComponent(component: SimComponentInstance): boolean {
 }
 
 window.addEventListener('pointerup', (e) => {
+  if (canvasControlPointerId === e.pointerId && e.button === 0) releaseCanvasControls();
   if (!palettePointerDrag) return;
   const drag = palettePointerDrag;
   palettePointerDrag = null;
@@ -2628,6 +2726,7 @@ function startReplugging(
 }
 
 domEl.addEventListener('pointerdown', (e) => {
+  if (canvasControlPointerId !== null) return;
   const previousCarrierClick = carrierClick;
   clearCarrierDragGesture();
   if (e.button === 2) {
@@ -2780,36 +2879,33 @@ domEl.addEventListener('pointerdown', (e) => {
     }
 
     case 'inspect':
-      domEl.style.cursor = 'grabbing';
-      return;
-
     case 'play': {
-      buzzerAudio.unlock();
       const clickedCompUid = frontCompHit?.object.userData.compUid as string | undefined;
+      if (state.kind === 'inspect' &&
+          (measurements.isPicking || clickedCompUid !== selectedCompUid || frontWire)) {
+        domEl.style.cursor = 'grabbing';
+        return;
+      }
+      buzzerAudio.unlock();
       if (clickedCompUid) {
         const comp = components.find((c) => c.uid === clickedCompUid);
         const spec = comp ? getCatalogItem(comp.modelId) : null;
-        if (comp && spec?.kind === 'button') {
-          activePlayButtonUid = comp.uid;
+        if (comp && spec?.kind === 'button' && !activeInspectorButton && !activeCanvasButton) {
+          activeCanvasButton = { component: comp, previous: comp.switchClosed };
           comp.switchClosed = true;
           stepSimulation(0.016);
-          simScene.controls.enabled = false;
+          measurements.update();
+          captureCanvasControl(e.pointerId);
           domEl.style.cursor = 'pointer';
           statusHoverEl.textContent = `${spec.shortName}：按住接通中（松开自动弹起）`;
-          try { domEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
           return;
         }
         if (comp && spec?.kind === 'rf_yk04') {
           const rfCh = hit.compHits[0]?.object.userData.rfChannel as number | undefined;
-          if (rfCh !== undefined && rfCh >= 0 && rfCh <= 3) {
-            activePlayRfHold = { compUid: comp.uid, ch: rfCh };
-            const cur = Math.round(comp.customValue ?? 0) & 0x0f;
-            comp.customValue = cur | (1 << rfCh);
-            stepSimulation(0.016);
-            simScene.controls.enabled = false;
+          if (rfCh !== undefined && rfCh >= 0 && rfCh <= 3 && holdRfChannel(comp, rfCh, true)) {
+            captureCanvasControl(e.pointerId);
             domEl.style.cursor = 'pointer';
-            statusHoverEl.textContent = `📡 ${spec.shortName}：按住键 ${['A (D0)', 'B (D1)', 'C (D2)', 'D (D3)'][rfCh]}（松开恢复低电平）`;
-            try { domEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+            statusHoverEl.textContent = `📡 ${spec.shortName}：按住键 ${['A (D0)', 'B (D1)', 'C (D2)', 'D (D3)'][rfCh]}（松开恢复原状态）`;
             return;
           }
         }
@@ -2818,10 +2914,9 @@ domEl.addEventListener('pointerdown', (e) => {
             comp.customValue !== undefined && Number.isFinite(comp.customValue)
               ? Math.max(0, Math.min(100, Math.round(comp.customValue)))
               : 50;
-          activePlayPotDrag = { compUid: comp.uid, startX: e.clientX, startPct: curPct, moved: false };
-          simScene.controls.enabled = false;
+          activeCanvasDial = { compUid: comp.uid, startX: e.clientX, startPct: curPct, moved: false };
+          captureCanvasControl(e.pointerId);
           domEl.style.cursor = 'ew-resize';
-          try { domEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
           return;
         }
       }
@@ -2957,14 +3052,15 @@ function moveDraggedComponent(drag: Extract<InteractionState, { kind: 'dragging-
 }
 
 domEl.addEventListener('pointermove', (e) => {
-  if (palettePointerDrag) return;
-  // Handle Play-mode horizontal rotary potentiometer dial drag without raycasting!
-  if (state.kind === 'play' && activePlayPotDrag) {
-    const dx = e.clientX - activePlayPotDrag.startX;
-    if (Math.abs(dx) > 4) activePlayPotDrag.moved = true;
-    const comp = components.find((c) => c.uid === activePlayPotDrag!.compUid);
+  if (palettePointerDrag || (canvasControlPointerId !== null && canvasControlPointerId !== e.pointerId)) return;
+  if (canvasControlPointerId !== null && (e.buttons & 1) === 0) releaseCanvasControls();
+  // Dial drags use the captured control instead of raycasting again.
+  if (activeCanvasDial) {
+    const dx = e.clientX - activeCanvasDial.startX;
+    if (Math.abs(dx) > 4) activeCanvasDial.moved = true;
+    const comp = components.find((c) => c.uid === activeCanvasDial!.compUid);
     if (comp) {
-      const nextPct = Math.max(0, Math.min(100, Math.round(activePlayPotDrag.startPct + dx * 0.5)));
+      const nextPct = Math.max(0, Math.min(100, Math.round(activeCanvasDial.startPct + dx * 0.5)));
       if (comp.customValue !== nextPct) {
         comp.customValue = nextPct;
         if (!running) stepSimulation(0);
@@ -2979,7 +3075,7 @@ domEl.addEventListener('pointermove', (e) => {
     domEl.style.cursor = 'ew-resize';
     return;
   }
-  if (state.kind === 'play' && (activePlayButtonUid || activePlayRfHold)) {
+  if (activeCanvasButton || activeRfHold?.fromCanvas) {
     domEl.style.cursor = 'pointer';
     return;
   }
@@ -3006,6 +3102,12 @@ domEl.addEventListener('pointermove', (e) => {
       }
     }
     domEl.style.cursor = 'grabbing';
+    return;
+  }
+  if (measurements.isPicking) {
+    hoveredCompUid = hoveredWireUid = null;
+    statusHoverEl.textContent = '';
+    domEl.style.cursor = 'crosshair';
     return;
   }
   updateNDCFromClient(e.clientX, e.clientY);
@@ -3043,7 +3145,7 @@ domEl.addEventListener('pointermove', (e) => {
           : '点击追踪连接';
         statusHoverEl.textContent =
           wt && running
-            ? `导线电流: ${(Math.abs(wt.current) * 1000).toFixed(1)}mA · ${toggleHint}`
+            ? `导线电流: ${formatCurrent(Math.abs(wt.current))} · ${toggleHint}`
             : `导线（${toggleHint}）`;
         domEl.style.cursor = 'pointer';
       } else if (inspectCompHit) {
@@ -3054,10 +3156,13 @@ domEl.addEventListener('pointermove', (e) => {
         const isSelectedButton = spec?.kind === 'button' && selectedCompUid === uid;
         statusHoverEl.textContent = spec
           ? isSelectedSwitch
-            ? `${spec.shortName}（当前 ${getSwitchPositionLabel(spec, comp?.switchClosed !== false)}）`
+            ? `${spec.shortName}（当前 ${getSwitchPositionLabel(spec, comp?.switchClosed !== false)}）· 再点切换`
             : isSelectedButton
-              ? `${spec.shortName}（当前 ${comp?.switchClosed === true ? '按下 ON' : '常开 OFF'}）`
-              : `${spec.shortName} · 点击检查参数与上下游连接`
+              ? `${spec.shortName} · 按住接通，松开弹起`
+              : selectedCompUid === uid && isOperableKind(spec.kind)
+                ? `${spec.shortName} · ${spec.kind === 'potentiometer' || spec.kind === 'ldr'
+                  ? '左右拖动调节' : spec.kind === 'rf_yk04' ? '按住频道键触发' : '再点操作'}`
+                : `${spec.shortName} · 点击检查参数与上下游连接`
           : '';
         domEl.style.cursor = 'pointer';
       } else {
@@ -3247,7 +3352,7 @@ domEl.addEventListener('pointermove', (e) => {
         statusHoverEl.textContent =
           simScene.hasWireClearanceConflict(hoveredWireUid)
             ? '导线间距不足，可拖动端点改接'
-            : wt && running ? `导线电流: ${(Math.abs(wt.current) * 1000).toFixed(1)}mA` : '导线（点击切换聚焦，点空白/Esc 退出）';
+            : wt && running ? `导线电流: ${formatCurrent(Math.abs(wt.current))}` : '导线（点击切换聚焦，点空白/Esc 退出）';
         domEl.style.cursor = 'pointer';
       } else {
         statusHoverEl.textContent = '导线聚焦中：拖动两端导线端点改接，或点空白处 / 按 Esc 退出';
@@ -3312,7 +3417,7 @@ domEl.addEventListener('pointermove', (e) => {
         statusHoverEl.textContent =
           simScene.hasWireClearanceConflict(hoveredWireUid)
             ? '导线间距不足，点击聚焦后可改接'
-            : wt && running ? `导线电流: ${(Math.abs(wt.current) * 1000).toFixed(1)}mA` : '导线（点击聚焦改接或按 Del 删除）';
+            : wt && running ? `导线电流: ${formatCurrent(Math.abs(wt.current))}` : '导线（点击聚焦改接或按 Del 删除）';
         domEl.style.cursor = 'pointer';
       } else if (hoverCarrierHit) {
         simScene.showBreadboardBusHighlights([]);
@@ -3334,15 +3439,23 @@ domEl.addEventListener('pointermove', (e) => {
 domEl.addEventListener('lostpointercapture', (e) => {
   if (topOrbitDrag?.pointerId === e.pointerId) topOrbitDrag = null;
   if (carrierPress?.pointerId === e.pointerId) carrierPress = null;
+  if (canvasControlPointerId === e.pointerId) releaseCanvasControls();
+});
+
+window.addEventListener('pointercancel', (e) => {
+  if (canvasControlPointerId === e.pointerId) releaseCanvasControls();
 });
 
 domEl.addEventListener('pointercancel', (e) => {
+  if (canvasControlPointerId !== null) {
+    if (canvasControlPointerId === e.pointerId) releaseCanvasControls();
+    return;
+  }
   if (topOrbitDrag?.pointerId === e.pointerId) topOrbitDrag = null;
   clearCarrierDragGesture();
   try {
     if (domEl.hasPointerCapture(e.pointerId)) domEl.releasePointerCapture(e.pointerId);
   } catch { /* ignore */ }
-  releasePlayControls();
   if (state.kind === 'dragging-comp') {
     transitionTo({ kind: 'edit-idle' });
   } else if (state.kind === 'replugging') {
@@ -3353,47 +3466,25 @@ domEl.addEventListener('pointercancel', (e) => {
 
 domEl.addEventListener('pointerup', (e) => {
   if (palettePointerDrag) return;
-  const pressedCarrier = carrierPress?.pointerId === e.pointerId ? carrierPress : null;
-  if (pressedCarrier) carrierPress = null;
-  const topDrag = topOrbitDrag?.pointerId === e.pointerId ? topOrbitDrag : null;
-  if (topDrag) topOrbitDrag = null;
-  try {
-    if (domEl.hasPointerCapture(e.pointerId)) domEl.releasePointerCapture(e.pointerId);
-  } catch { /* ignore */ }
-  simScene.controls.enabled = true;
   if (e.button !== 0) return;
-  if (topDrag && topDrag.pitchSign !== 0) {
-    domEl.style.cursor = 'grab';
-    return;
-  }
+  if (canvasControlPointerId !== null && canvasControlPointerId !== e.pointerId) return;
 
-  // Release Play-mode momentary tactile button or rotary potentiometer drag cleanly before orbit check
-  if (state.kind === 'play' && activePlayButtonUid) {
-    const comp = components.find((c) => c.uid === activePlayButtonUid);
-    activePlayButtonUid = null;
-    if (comp) {
-      comp.switchClosed = false;
-      stepSimulation(0.016);
-      statusHoverEl.textContent = `${getCatalogItem(comp.modelId).shortName}：已松开弹起`;
-    }
-    domEl.style.cursor = 'grab';
+  // Finish a captured control before classifying the release as a click or orbit.
+  if (activeCanvasButton) {
+    const { component } = activeCanvasButton;
+    releaseCanvasControls();
+    statusHoverEl.textContent = `${getCatalogItem(component.modelId).shortName}：已松开`;
     return;
   }
-  if (state.kind === 'play' && activePlayRfHold) {
-    const hold = activePlayRfHold;
-    activePlayRfHold = null;
-    const comp = components.find((c) => c.uid === hold.compUid);
-    if (comp) {
-      comp.customValue = (Math.round(comp.customValue ?? 0) & 0x0f) & ~(1 << hold.ch);
-      stepSimulation(0.016);
-      statusHoverEl.textContent = `📡 ${getCatalogItem(comp.modelId).shortName}：已松开键 ${['A', 'B', 'C', 'D'][hold.ch]}`;
-    }
-    domEl.style.cursor = 'grab';
+  if (activeRfHold?.fromCanvas) {
+    const { component, channel } = activeRfHold;
+    releaseCanvasControls();
+    statusHoverEl.textContent = `📡 ${getCatalogItem(component.modelId).shortName}：已松开键 ${['A', 'B', 'C', 'D'][channel]}`;
     return;
   }
-  if (state.kind === 'play' && activePlayPotDrag) {
-    const drag = activePlayPotDrag;
-    activePlayPotDrag = null;
+  if (activeCanvasDial) {
+    const drag = activeCanvasDial;
+    releaseCanvasControls();
     const comp = components.find((c) => c.uid === drag.compUid);
     if (comp && !drag.moved) {
       const sp = getCatalogItem(comp.modelId);
@@ -3407,6 +3498,17 @@ domEl.addEventListener('pointerup', (e) => {
           ? `${sp.shortName}：环境光照调至 ${comp.customValue}%`
           : `${sp.shortName}：旋钮调至 ${comp.customValue}%`;
     }
+    if (state.kind === 'inspect') syncInspectorUI();
+    return;
+  }
+
+  const pressedCarrier = carrierPress?.pointerId === e.pointerId ? carrierPress : null;
+  if (pressedCarrier) carrierPress = null;
+  const topDrag = topOrbitDrag?.pointerId === e.pointerId ? topOrbitDrag : null;
+  if (topDrag) topOrbitDrag = null;
+  if (domEl.hasPointerCapture(e.pointerId)) domEl.releasePointerCapture(e.pointerId);
+  simScene.controls.enabled = true;
+  if (topDrag && topDrag.pitchSign !== 0) {
     domEl.style.cursor = 'grab';
     return;
   }
@@ -3445,6 +3547,7 @@ domEl.addEventListener('pointerup', (e) => {
       });
       if (poseChanged) {
         simScene.syncCircuitGeometry(components, wires);
+        measurements.invalidate();
       } else {
         for (let i = 0; i < components.length; i++) {
           const original = committedParts[i];
@@ -3526,6 +3629,7 @@ domEl.addEventListener('pointerup', (e) => {
 
   switch (state.kind) {
     case 'inspect': {
+      if (measurements.pick(hit, xrayMode || altPeekActive)) return;
       const inspectClickHit = pickUnoccludedCompHit(hit, false);
       const inspectFrontDist = Math.min(inspectClickHit?.distance ?? Infinity, hit.boardHits[0]?.distance ?? Infinity);
       if (hit.wireHits.length > 0 && hit.wireHits[0].distance <= inspectFrontDist + 0.1) {
@@ -3545,6 +3649,7 @@ domEl.addEventListener('pointerup', (e) => {
         if (clickedCompUid) {
           const comp = components.find((c) => c.uid === clickedCompUid);
           if (comp) {
+            if (selectedCompUid === comp.uid) toggleCanvasActuator(comp);
             selectedCompUid = clickedCompUid;
             selectedWireUid = null;
             wireTraceMode = 'net';
@@ -3564,27 +3669,8 @@ domEl.addEventListener('pointerup', (e) => {
       // Clicking an operable component (switch / motor stall) triggers its physical action directly.
       const playClickHit = pickUnoccludedCompHit(hit, false);
       const clickedCompUid = playClickHit?.object.userData.compUid as string | undefined;
-      if (clickedCompUid) {
-        const comp = components.find((c) => c.uid === clickedCompUid);
-        if (comp) {
-          const spec = getCatalogItem(comp.modelId);
-          if (spec.kind === 'switch') {
-            comp.switchClosed = !(comp.switchClosed !== false);
-            stepSimulation(0.016);
-            statusHoverEl.textContent = `${spec.shortName} 已切换为 ${getSwitchPositionLabel(spec, comp.switchClosed !== false)}`;
-          } else if (spec.kind === 'dpdt') {
-            const cur = Math.round(comp.customValue ?? 0);
-            const next = cur < 0 ? 0 : cur === 0 ? 1 : -1;
-            comp.customValue = next;
-            stepSimulation(0.016);
-            statusHoverEl.textContent = `${spec.shortName} 已拨至 ${next < 0 ? '⬅ 左通' : next > 0 ? '右通 ➡' : '⏹ 中断'}`;
-          } else if (spec.kind === 'motor') {
-            comp.stalled = !comp.stalled;
-            stepSimulation(0.016);
-            statusHoverEl.textContent = `${spec.shortName}：${comp.stalled ? '🧱 已模拟堵转' : '⚙️ 已恢复自由转动'}`;
-          }
-        }
-      }
+      const comp = clickedCompUid && components.find((part) => part.uid === clickedCompUid);
+      if (comp) toggleCanvasActuator(comp);
       return;
     }
 
@@ -3693,7 +3779,7 @@ window.addEventListener('blur', () => {
   topOrbitDrag = null;
   clearCarrierDragGesture();
   endAltPeek();
-  releasePlayControls();
+  releaseComponentControls();
   cancelPalettePointerDrag();
   buzzerAudio.setLevel(0);
   if (state.kind === 'dragging-comp') {
@@ -3913,6 +3999,10 @@ window.addEventListener('keydown', (e) => {
     }
   }
   if (e.code === 'Escape') {
+    if (state.kind === 'inspect' && measurements.cancel()) {
+      domEl.style.cursor = 'grab';
+      return;
+    }
     clearCarrierDragGesture();
     if (palettePointerDrag) {
       cancelPalettePointerDrag();
@@ -4021,6 +4111,7 @@ function buildSceneRenderState(): SceneRenderState {
     draggingCompBlocked,
     selectedCompUid: state.kind === 'play' ? null : selectedCompUid,
     selectedWireUid: state.kind === 'play' ? null : selectedWireUid,
+    measurementWireUid: measurements.wireUid,
     hoveredCompUid,
     hoveredWireUid,
     hoveredPlug,
@@ -4034,6 +4125,7 @@ function syncOverlays() {
   // Read canvas viewport dimensions ONCE per frame (eliminates forced synchronous reflow per pin!)
   const canvasW = domEl.clientWidth;
   const canvasH = domEl.clientHeight;
+  measurements.syncMarkers(canvasW, canvasH);
 
   // Inspect mode single top probe badge (never shown in distraction-free Play mode!)
   if (state.kind === 'inspect' && selectedCompUid) {
@@ -4156,6 +4248,7 @@ function animate() {
   if (uiThrottleAccum >= 0.1) {
     uiThrottleAccum = 0;
     updateInspectorLiveNumbers(inspContent, selectedCompUid, selectedWireUid, lastSimResult);
+    measurements.update();
     updateAlertBanner(lastSimResult);
   }
 }

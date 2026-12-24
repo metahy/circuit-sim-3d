@@ -34,6 +34,57 @@ function fixture(components, ...nets) {
 const near = (actual, expected, tolerance) =>
   assert.ok(Math.abs(actual - expected) <= tolerance, `${actual} is not within ${tolerance} of ${expected}`);
 
+test('virtual probes read copper buses and exact wire ends with a shared reference', () => {
+  const solver = new CircuitMNASolver();
+  const pin = (compUid, pinId) => ({ type: 'pin', compUid, pinId });
+  const hole = (holeId) => ({ type: 'hole', boardUid: 'board', holeId });
+  const components = [
+    part('board', 'breadboard-400'),
+    part('source', 'bat-3v', { x: -8 }),
+    part('isolated', 'bat-3v', { x: 8 }),
+    part('load', 'res-1k', { z: 6 })
+  ];
+  const wires = [
+    { uid: 'feed', from: pin('source', 'pos'), to: hole('TP1'), color: 0 },
+    { uid: 'out', from: hole('TP3'), to: pin('load', 'a'), color: 0 },
+    { uid: 'return', from: pin('load', 'b'), to: pin('source', 'neg'), color: 0 }
+  ];
+  assert.equal(solver.measureVoltage(wires[0].from, wires[0].to), null);
+  const frame = solver.step(0.016, true, components, wires);
+  const drop = solver.measureVoltage(wires[0].from, wires[0].to);
+  assert.ok(drop > 0);
+  near(drop, frame.wires.feed.current * 0.04, 1e-9);
+  near(solver.measureVoltage(wires[0].to, wires[0].from), -drop, 1e-9);
+  assert.equal(solver.measureVoltage(hole('TP1'), hole('TP3')), 0);
+  assert.equal(solver.measureVoltage(hole('A10'), hole('B10')), 0);
+  assert.equal(solver.measureVoltage(hole('A10'), hole('A11')), null);
+  assert.equal(solver.measureVoltage(pin('source', 'neg'), pin('isolated', 'neg')), null);
+});
+
+test('voltage probes can read a breadboard strip connected through a component pin alone', () => {
+  const solver = new CircuitMNASolver();
+  const board = part('board', 'breadboard-400');
+  const hole = (holeId) => ({ type: 'hole', boardUid: board.uid, holeId });
+  const load = part('load', 'res-1k', { z: -3 * catalog.PITCH });
+  const parts = [board, load, part('power', 'bat-3v', { x: -8 })];
+  const loadPins = catalog.getCatalogItem(load.modelId).pins.map((pin) => {
+    const { x, z } = catalog.getPinWorldXZ(load.x, load.z, load.rotQuarter, pin.gx, pin.gz);
+    return breadboard.findNearestBoardHole([board], x, z, breadboard.HOLE_SNAP_RADIUS, 0).hole;
+  });
+  const [a, b] = loadPins;
+  const returnPin = { type: 'pin', compUid: load.uid, pinId: 'b' };
+  const negative = { type: 'pin', compUid: 'power', pinId: 'neg' };
+  const wires = [
+    { uid: 'feed', from: { type: 'pin', compUid: 'power', pinId: 'pos' }, to: hole(a.holeId), color: 0 },
+    { uid: 'return', from: returnPin, to: negative, color: 0 }
+  ];
+  solver.step(0.016, true, parts, wires);
+  const [freeHole] = breadboard.getBusHolesForHole(b.holeId).filter(({ holeId }) => holeId !== b.holeId);
+  const drop = solver.measureVoltage(returnPin, negative);
+  assert.ok(drop > 0);
+  assert.equal(solver.measureVoltage(hole(freeHole.holeId), negative), drop);
+});
+
 test('new packages seat in distinct breadboard buses and survive export and import', () => {
   const board = part('board', 'breadboard-400');
   const components = [

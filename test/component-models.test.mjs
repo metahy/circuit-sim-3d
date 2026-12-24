@@ -11,6 +11,7 @@ let drivetrain;
 let assembly;
 let projectStorage;
 let CircuitMNASolver;
+let formatCurrent;
 
 before(async () => {
   vite = await createServer({ configFile: false, server: { middlewareMode: true, ws: false, watch: null } });
@@ -22,6 +23,7 @@ before(async () => {
   assembly = await vite.ssrLoadModule('/src/simulator/mechanicalAssembly.ts');
   projectStorage = await vite.ssrLoadModule('/src/simulator/projectStorage.ts');
   ({ CircuitMNASolver } = await vite.ssrLoadModule('/src/simulator/mnaSolver.ts'));
+  ({ formatCurrent } = await vite.ssrLoadModule('/src/simulator/uiPanels.ts'));
 });
 after(async () => { await vite?.close(); });
 
@@ -350,6 +352,9 @@ test('tactile button pairs conduct when released and the contact closes only whe
   assert.deepEqual(net.highlightedWireUids, new Set(['feed', 'same-side']));
   const trace = circuitTrace.computeComponentInspectTrace('btn', components, wires);
   assert.ok(trace.compConnections.some(item => item.pinId === 'p1' && item.via === 'internal'));
+  const terminal = circuitTrace.getTerminalConnections(pin('btn', 'p1'), components, wires);
+  assert.deepEqual(terminal.pins.map(({ pinId }) => pinId).sort(), ['p1', 'p3']);
+  assert.deepEqual(Array.from(terminal.wires, ({ uid }) => uid).sort(), ['feed', 'same-side']);
   btn.switchClosed = true;
   result = solver.step(1 / 60, true, components, wires);
   assert.ok(result.components.load.current > 0.002);
@@ -384,4 +389,30 @@ test('the KL-YK04 pin order drives both directions through the L293D preset', ()
     direction.push(Math.sign(result.components.m1.motorRpm));
   }
   assert.equal(direction[0], -direction[1]);
+});
+
+test('the experiment 7 D1 jumper displays microamps while the motor draws milliamps', () => {
+  const { components, wires } = presets.SIM_PRESETS.find(({ id }) => id === 'wireless-hbridge').build();
+  const receiver = components.find(({ uid }) => uid === 'rf1');
+  const fromD1 = circuitTrace.getTerminalConnections(pin('rf1', 'd1'), components, wires);
+  const fromHole = circuitTrace.getTerminalConnections({ type: 'hole', boardUid: 'bb1', holeId: 'A16' }, components, wires);
+  for (const terminal of [fromD1, fromHole]) {
+    assert.deepEqual(Array.from(terminal.wires, ({ uid }) => uid), ['w14']);
+    assert.deepEqual(terminal.pins.map(({ compUid, pinId }) => [compUid, pinId]), [['rf1', 'd1']]);
+  }
+  const solver = new CircuitMNASolver();
+  const settle = () => {
+    let result;
+    for (let step = 0; step < 30; step++) result = solver.step(1 / 60, true, components, wires);
+    return result;
+  };
+
+  assert.equal(formatCurrent(settle().wires.w14.current), '0.0 mA');
+  receiver.customValue = 2;
+  const frame = settle();
+  const signalCurrent = frame.wires.w14.current;
+  assert.ok(signalCurrent > 40e-6 && signalCurrent < 55e-6);
+  assert.match(formatCurrent(signalCurrent), /^\d+\.\d µA$/);
+  assert.match(formatCurrent(-signalCurrent), /^-\d+\.\d µA$/);
+  assert.ok(Math.abs(frame.wires.w16.current) > 0.1);
 });

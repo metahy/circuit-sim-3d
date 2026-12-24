@@ -182,6 +182,8 @@ interface CompiledTopology {
   wireNodes: Int32Array;
   stampComponentIndices: number[];
   stampWireIndices: number[];
+  boardModelMap: Map<string, string>;
+  measurementNodes: Map<string, { index: number; island: string }>;
 }
 
 const SW_CLOSED_R = 0.03;
@@ -331,7 +333,7 @@ export class CircuitMNASolver {
 
     // 1. Register ONLY active component pins & breadboard buses actually touched by a pin or wire!
     // (Eliminates 64 empty bus nodes per breadboard from the O(N^3) MNA matrix!)
-    const activeTerminals: string[] = [];
+    const activeTerminals = new Set<string>();
 
     for (const comp of components) {
       const spec = getCatalogItem(comp.modelId);
@@ -344,7 +346,7 @@ export class CircuitMNASolver {
         uf.find(pk);
         islandUf.find(pk);
         if (pin.connectedTo) uf.union(pk, pinNodeKey(comp.uid, pin.connectedTo));
-        activeTerminals.push(pk);
+        activeTerminals.add(pk);
         // Keep galvanically isolated pin groups (relay coil vs contacts, DPDT pole 1 vs pole 2) in separate islands!
         const isSecondGroup =
           (spec.kind === 'relay' && pi >= 2) ||
@@ -366,6 +368,7 @@ export class CircuitMNASolver {
             const bk = busNodeKey(holeHit.boardUid, holeHit.hole.busId);
             uf.union(pk, bk);
             islandUf.union(pk, bk);
+            activeTerminals.add(bk);
           }
         }
       }
@@ -384,7 +387,8 @@ export class CircuitMNASolver {
       uf.find(fk);
       uf.find(tk);
       islandUf.union(fk, tk);
-      activeTerminals.push(fk, tk);
+      activeTerminals.add(fk);
+      activeTerminals.add(tk);
     }
 
     // 2. Pick one 0V Ground reference per electrically isolated island
@@ -442,7 +446,10 @@ export class CircuitMNASolver {
       return idx;
     };
 
-    for (const t of activeTerminals) getNodeIdx(t);
+    const measurementNodes: CompiledTopology['measurementNodes'] = new Map();
+    for (const key of activeTerminals) {
+      measurementNodes.set(key, { index: getNodeIdx(key), island: islandUf.find(key) });
+    }
 
     const stampComponentIndices: number[] = [];
     const compPinNodes: Int32Array[] = components.map((comp, ci) => {
@@ -470,7 +477,10 @@ export class CircuitMNASolver {
       }
     }
 
-    const topo: CompiledTopology = { key, nodeCount: nextIdx, compPinNodes, wireNodes, stampComponentIndices, stampWireIndices };
+    const topo: CompiledTopology = {
+      key, nodeCount: nextIdx, compPinNodes, wireNodes, stampComponentIndices, stampWireIndices,
+      boardModelMap, measurementNodes
+    };
     this.compiledTopo = topo;
 
     // Resize reusable flat buffers if needed & reset warm-start vector on topology change
@@ -481,6 +491,26 @@ export class CircuitMNASolver {
     else this.lastV.fill(0);
 
     return topo;
+  }
+
+  /** Read the latest solved potential difference without stamping a meter into the circuit. */
+  measureVoltage(positive: WireEndpoint, reference: WireEndpoint): number | null {
+    const topo = this.compiledTopo;
+    if (!topo) return null;
+    const key = (point: WireEndpoint): string | undefined => {
+      if (point.type === 'pin') return pinNodeKey(point.compUid, point.pinId);
+      const model = topo.boardModelMap.get(point.boardUid);
+      const hole = model && getBoardHoleDef(model, point.holeId);
+      return hole ? busNodeKey(point.boardUid, hole.busId) : undefined;
+    };
+    const aKey = key(positive);
+    const bKey = key(reference);
+    if (!aKey || !bKey) return null;
+    const a = topo.measurementNodes.get(aKey);
+    const b = topo.measurementNodes.get(bKey);
+    if (aKey === bKey && (a || positive.type === 'hole')) return 0;
+    if (!a || !b || a.island !== b.island) return null;
+    return (a.index < 0 ? 0 : this.lastV[a.index]) - (b.index < 0 ? 0 : this.lastV[b.index]);
   }
 
   /** Advance physics & circuit MNA equations by real frame dt (sub-stepped for numerical stability) */

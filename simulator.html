@@ -87,6 +87,11 @@
           <div id="sim-pin-labels" class="sim-pin-labels"></div>
           <div id="wire-target-tag" class="wire-target-tag hidden"></div>
           <div id="probe-badge" class="probe-badge hidden"></div>
+          <div id="measure-markers" class="measure-markers" aria-hidden="true">
+            <span class="measure-marker measure-positive" hidden>V+</span>
+            <span class="measure-marker measure-reference" hidden>COM</span>
+            <span class="measure-marker measure-flow" hidden>A</span>
+          </div>
           <div id="view-gizmo" class="view-gizmo"></div>
         </div>
 
@@ -107,13 +112,14 @@
 
       <!-- Right Live Inspector Panel -->
       <aside id="sim-inspector" class="sim-inspector">
+        <section id="measurement-tools" class="measurement-tools" aria-label="电路测量" hidden></section>
         <div class="insp-empty" id="insp-empty">
           <div class="insp-empty-icon">🔬</div>
           <h3>点击任意元器件或导线</h3>
           <p>查看实时电压、电流、功耗、温度（°C）与故障诊断；可调电阻值、拨动开关或模拟马达堵转。</p>
           <div class="insp-shortcuts">
             <div><kbd>E / I / P</kbd> 切换 编辑 / 检查 / 预览（Tab 循环切换）</div>
-            <div><kbd>检查模式 I</kbd> 点击元件看电学 1 跳连接，点击导线追踪等电位网络</div>
+            <div><kbd>检查模式 I</kbd> 点击查看连接，选中后可操作开关等元件</div>
             <div><kbd>预览模式 P</kbd> 隐藏两侧面板进入沉浸实景，直接操作开关/按键/电位器</div>
             <div><kbd>点击左侧导线色块</kbd> 选色并自动透视，连续点两点连线（Esc/右键退出）</div>
             <div><kbd>拖动导线端点</kbd> 直接拔起改接（同孔防重插）</div>

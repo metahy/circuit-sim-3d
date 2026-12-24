@@ -157,6 +157,43 @@ function buildTopologyIndex(components: SimComponentInstance[], wires: SimWireIn
   return { compMap, boardModelMap, wireMap, pinPlacements, busPins, busWires, pinWires, pinLinks };
 }
 
+/** Find the terminals tied by copper strips or permanent pin links, stopping at wire and device branches. */
+export function getTerminalConnections(endpoint: WireEndpoint, components: SimComponentInstance[], wires: SimWireInstance[]) {
+  const index = buildTopologyIndex(components, wires);
+  const pins: PinPlacement[] = [];
+  const adjacentWires = new Map<string, SimWireInstance>();
+  const visitedPins = new Set<string>();
+  const visitedBuses = new Set<string>();
+
+  const visitPin = (key: string) => {
+    if (visitedPins.has(key)) return;
+    visitedPins.add(key);
+    const pin = index.pinPlacements.get(key);
+    if (pin) pins.push(pin);
+    for (const { wire } of index.pinWires.get(key) ?? []) adjacentWires.set(wire.uid, wire);
+  };
+  const visitBus = (key: string) => {
+    if (visitedBuses.has(key)) return;
+    visitedBuses.add(key);
+    for (const pin of index.busPins.get(key) ?? []) visitPin(pinKey(pin.compUid, pin.pinId));
+    for (const { wire } of index.busWires.get(key) ?? []) adjacentWires.set(wire.uid, wire);
+  };
+
+  if (endpoint.type === 'pin') visitPin(pinKey(endpoint.compUid, endpoint.pinId));
+  else {
+    const model = index.boardModelMap.get(endpoint.boardUid);
+    const hole = model && getBoardHoleDef(model, endpoint.holeId);
+    if (hole) visitBus(busKey(endpoint.boardUid, hole.busId));
+  }
+  for (let i = 0; i < pins.length; i++) {
+    const pin = pins[i];
+    if (pin.boardUid && pin.busId) visitBus(busKey(pin.boardUid, pin.busId));
+    const links = index.pinLinks.get(pinKey(pin.compUid, pin.pinId));
+    for (const otherPinId of links ?? []) visitPin(pinKey(pin.compUid, otherPinId));
+  }
+  return { pins, wires: adjacentWires.values() };
+}
+
 function addBusHighlightHoles(
   map: Map<string, TraceBusHighlight>,
   boardUid: string,

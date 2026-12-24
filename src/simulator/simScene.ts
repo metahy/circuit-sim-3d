@@ -96,6 +96,33 @@ interface WireVisual {
   plugHits: THREE.Mesh[];
 }
 
+interface TraceRing {
+  x: number;
+  y: number;
+  z: number;
+  color: number;
+}
+
+interface TraceSegment extends TraceRing {
+  length: number;
+  angle: number;
+}
+
+interface BoardTrace {
+  rings: TraceRing[];
+  segments: TraceSegment[];
+}
+
+function createTraceMaterial(opacity: number): THREE.MeshBasicMaterial {
+  return new THREE.MeshBasicMaterial({
+    transparent: true,
+    opacity,
+    side: THREE.DoubleSide,
+    forceSinglePass: true,
+    depthWrite: false
+  });
+}
+
 type CameraAnimation = {
   startTarget: THREE.Vector3;
   endTarget: THREE.Vector3;
@@ -206,12 +233,12 @@ export class SimulatorScene3D {
   private activeHighlightKeySet = new Set<string>();
 
   // Observation-mode glowing copper bus strips & active hole rings
-  private traceBusGroup = new THREE.Group();
-  private traceRingGeo = (() => {
-    const g = new THREE.RingGeometry(0.056, 0.108, 20);
-    g.rotateX(-Math.PI / 2);
-    return g;
-  })();
+  private readonly traceBusGroup = new THREE.Group();
+  private readonly traceRingGeo = new THREE.RingGeometry(0.056, 0.108, 20).rotateX(-Math.PI / 2);
+  private readonly traceSegmentGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+  private readonly traceRingMat = createTraceMaterial(0.96);
+  private readonly traceGlowMat = createTraceMaterial(0.28);
+  private readonly traceCoreMat = createTraceMaterial(0.92);
   private activeTraceKeySet = new Set<string>();
   private lastTraceBusSig = '';
 
@@ -1907,6 +1934,10 @@ export class SimulatorScene3D {
     return this.wireNodes.get(uid)?.clearanceConflict === true;
   }
 
+  getMeasurementWireCurve(uid: string): THREE.CurvePath<THREE.Vector3> | undefined {
+    return this.wireNodes.get(uid)?.curve;
+  }
+
   private getEndpointAnchor(ep: WireEndpoint, components: ReadonlyMap<string, SimComponentInstance>): THREE.Vector3 | null {
     if (ep.type === 'pin') return this.compNodes.get(ep.compUid)?.pinAnchors.get(ep.pinId)?.worldPos ?? null;
     const board = components.get(ep.boardUid);
@@ -1946,141 +1977,91 @@ export class SimulatorScene3D {
     this.renderDirty = true;
     this.lastTraceBusSig = sig;
 
-    // Dispose old strip materials & geometries cleanly (keep shared traceRingGeo intact, dedupe shared mats)
-    const disposedMats = new Set<THREE.Material>();
-    while (this.traceBusGroup.children.length > 0) {
-      const child = this.traceBusGroup.children[0] as THREE.Mesh;
-      this.traceBusGroup.remove(child);
-      if (child.geometry && child.geometry !== this.traceRingGeo) {
-        child.geometry.dispose();
-      }
-      const mats = Array.isArray(child.material) ? child.material : [child.material];
-      for (const m of mats) {
-        if (!disposedMats.has(m)) {
-          disposedMats.add(m);
-          m.dispose();
-        }
-      }
-    }
+    for (const batch of this.traceBusGroup.children) (batch as THREE.InstancedMesh).dispose();
+    this.traceBusGroup.clear();
     this.activeTraceKeySet.clear();
 
-    if (highlights.length === 0) return;
-
+    const tracesByBoard = new Map<string, BoardTrace>();
     highlights.forEach((h, stripIdx) => {
       const board = boardMap.get(h.boardUid);
       if (!board) return;
 
-      const pts: { holeId: string; x: number; y: number; z: number }[] = [];
+      const pts: { x: number; y: number; z: number }[] = [];
       for (const holeId of h.holeIds) {
         const wp = getHoleWorldPos(board, holeId);
-        if (wp) pts.push({ holeId, ...wp });
+        if (wp) pts.push(wp);
       }
       if (pts.length === 0) return;
 
+      let trace = tracesByBoard.get(board.uid);
+      if (!trace) {
+        trace = { rings: [], segments: [] };
+        tracesByBoard.set(board.uid, trace);
+      }
       const yLayer = (stripIdx % 3) * 0.0006;
-      // Breadboard hole caps sit at topY + 0.0145 (center +0.002, height 0.025).
-      // Place all trace layers strictly above 0.0145 with generous Z-buffer separation to eliminate Z-fighting!
-      const glowY = 0.018 + yLayer;
-      const coreY = 0.020 + yLayer;
-      const ringY = 0.022 + yLayer;
-
-      // 1) Ring around each participating hole (leaves center black hole 100% open for vertical leads!)
-      const ringMat = new THREE.MeshBasicMaterial({
-        color: h.color,
-        transparent: true,
-        opacity: 0.96,
-        side: THREE.DoubleSide,
-        depthTest: true,
-        depthWrite: false
-      });
       for (const p of pts) {
         this.activeTraceKeySet.add(this.quantizeHoleXYZ(p.x, p.y, p.z));
-        const ring = new THREE.Mesh(this.traceRingGeo, ringMat);
-        ring.position.set(p.x, p.y + ringY, p.z);
-        ring.renderOrder = 21;
-        this.traceBusGroup.add(ring);
+        trace.rings.push({ x: p.x, y: p.y + yLayer, z: p.z, color: h.color });
       }
 
-      // 2) Glowing copper trace segments bridging strictly between outer edges of consecutive active hole rings
-      //    (never cuts across the open black hole centers!)
-      if (pts.length >= 2) {
-        let pA = pts[0];
-        let pB = pts[1];
-        let maxDistSq = -1;
-        for (let i = 0; i < pts.length; i++) {
-          for (let j = i + 1; j < pts.length; j++) {
-            const dx = pts[j].x - pts[i].x;
-            const dz = pts[j].z - pts[i].z;
-            const d2 = dx * dx + dz * dz;
-            if (d2 > maxDistSq) {
-              maxDistSq = d2;
-              pA = pts[i];
-              pB = pts[j];
-            }
-          }
-        }
-        const totalLen = Math.sqrt(maxDistSq);
-        if (totalLen > 0.02) {
-          const dirX = (pB.x - pA.x) / totalLen;
-          const dirZ = (pB.z - pA.z) / totalLen;
-          const angle = Math.atan2(dirZ, dirX);
+      if (pts.length < 2) return;
+      // Each strip stays axis-aligned after the board's quarter turns.
+      const axis = pts[0].x === pts[1].x ? 'z' : 'x';
+      const angle = axis === 'z' ? -Math.PI / 2 : 0;
+      pts.sort((a, b) => a[axis] - b[axis]);
 
-          // Sort all participating holes monotonically along the straight copper bus axis
-          const sorted = [...pts].sort(
-            (u, v) =>
-              (u.x - pA.x) * dirX +
-              (u.z - pA.z) * dirZ -
-              ((v.x - pA.x) * dirX + (v.z - pA.z) * dirZ)
-          );
-
-          const glowMat = new THREE.MeshBasicMaterial({
-            color: h.color,
-            transparent: true,
-            opacity: 0.28,
-            side: THREE.DoubleSide,
-            depthTest: true,
-            depthWrite: false
-          });
-          const coreMat = new THREE.MeshBasicMaterial({
-            color: h.color,
-            transparent: true,
-            opacity: 0.92,
-            side: THREE.DoubleSide,
-            depthTest: true,
-            depthWrite: false
-          });
-
-          // Trim each segment to stop cleanly at the ring outer edge (0.098 < outer radius 0.108)
-          const ringTrim = 0.098;
-          for (let k = 0; k < sorted.length - 1; k++) {
-            const u = sorted[k];
-            const v = sorted[k + 1];
-            const segDist = Math.hypot(v.x - u.x, v.z - u.z);
-            const innerLen = segDist - ringTrim * 2;
-            if (innerLen <= 0.005) continue;
-
-            const midX = (u.x + v.x) * 0.5;
-            const midZ = (u.z + v.z) * 0.5;
-
-            const glowGeo = new THREE.PlaneGeometry(innerLen + 0.016, 0.13);
-            glowGeo.rotateX(-Math.PI / 2);
-            const glowBar = new THREE.Mesh(glowGeo, glowMat);
-            glowBar.position.set(midX, u.y + glowY, midZ);
-            glowBar.rotation.y = -angle;
-            glowBar.renderOrder = 19;
-            this.traceBusGroup.add(glowBar);
-
-            const coreGeo = new THREE.PlaneGeometry(innerLen + 0.008, 0.058);
-            coreGeo.rotateX(-Math.PI / 2);
-            const coreBar = new THREE.Mesh(coreGeo, coreMat);
-            coreBar.position.set(midX, u.y + coreY, midZ);
-            coreBar.rotation.y = -angle;
-            coreBar.renderOrder = 20;
-            this.traceBusGroup.add(coreBar);
-          }
-        }
+      // The copper stops at the outer rim of each hole ring.
+      const ringTrim = 0.098;
+      for (let k = 1; k < pts.length; k++) {
+        const a = pts[k - 1];
+        const b = pts[k];
+        const length = b[axis] - a[axis] - ringTrim * 2;
+        if (length <= 0.005) continue;
+        trace.segments.push({
+          x: (a.x + b.x) * 0.5,
+          y: a.y + yLayer,
+          z: (a.z + b.z) * 0.5,
+          length,
+          angle,
+          color: h.color
+        });
       }
     });
+
+    const transform = new THREE.Object3D();
+    const color = new THREE.Color();
+    const addLayer = <T extends TraceRing>(
+      instances: T[], geometry: THREE.BufferGeometry, material: THREE.MeshBasicMaterial,
+      renderOrder: number, height: number, setup: (instance: T) => void
+    ) => {
+      if (instances.length === 0) return;
+      const mesh = new THREE.InstancedMesh(geometry, material, instances.length);
+      mesh.renderOrder = renderOrder;
+      instances.forEach((instance, index) => {
+        transform.position.set(instance.x, instance.y + height, instance.z);
+        setup(instance);
+        transform.updateMatrix();
+        mesh.setMatrixAt(index, transform.matrix);
+        mesh.setColorAt(index, color.setHex(instance.color));
+      });
+      this.traceBusGroup.add(mesh);
+    };
+
+    // Keep the glow, core, and rings in their original depth order. Batch separately per board for transparency sorting.
+    for (const trace of tracesByBoard.values()) {
+      addLayer(trace.rings, this.traceRingGeo, this.traceRingMat, 21, 0.022, () => {
+        transform.scale.set(1, 1, 1);
+        transform.rotation.y = 0;
+      });
+      addLayer(trace.segments, this.traceSegmentGeo, this.traceGlowMat, 19, 0.018, (segment) => {
+        transform.scale.set(segment.length + 0.016, 1, 0.13);
+        transform.rotation.y = segment.angle;
+      });
+      addLayer(trace.segments, this.traceSegmentGeo, this.traceCoreMat, 20, 0.020, (segment) => {
+        transform.scale.set(segment.length + 0.008, 1, 0.058);
+        transform.rotation.y = segment.angle;
+      });
+    }
   }
 
   /**
@@ -2582,6 +2563,7 @@ export class SimulatorScene3D {
       previous.draggingCompBlocked === next.draggingCompBlocked &&
       previous.selectedCompUid === next.selectedCompUid &&
       previous.selectedWireUid === next.selectedWireUid &&
+      previous.measurementWireUid === next.measurementWireUid &&
       previous.hoveredCompUid === next.hoveredCompUid &&
       previous.hoveredWireUid === next.hoveredWireUid &&
       previous.hoveredPlug?.wireUid === next.hoveredPlug?.wireUid &&
@@ -3178,6 +3160,7 @@ export class SimulatorScene3D {
       const isTraceWire = trace !== null && trace.highlightedWireUids.has(wn.uid);
       const isSecondaryNetWire = isTraceWire && focusWire !== null && focusWire !== wn.uid;
       const isPrimarySelectedWire = isTraceWire && focusWire !== null && focusWire === wn.uid;
+      const isMeasuredWire = rs.measurementWireUid === wn.uid;
       const isFocused = trace !== null ? isTraceWire : focusWire === wn.uid;
       const wt = sim.wires[wn.uid];
       const wireTemp = wt?.temperature ?? 25;
@@ -3195,7 +3178,7 @@ export class SimulatorScene3D {
         }
 
         if (!hidePulledPlug) {
-          const plugOpacity = trace !== null
+          const plugOpacity = isMeasuredWire ? 1 : trace !== null
             ? isSecondaryNetWire
               ? 0.72
               : isTraceWire
@@ -3236,7 +3219,7 @@ export class SimulatorScene3D {
       const isHoveredWire =
         rs.hoveredWireUid === wn.uid ||
         (rs.hoveredPlug !== null && rs.hoveredPlug.wireUid === wn.uid);
-      const showXraySilhouette = isTraceWire || focusWire === wn.uid || isHoveredWire;
+      const showXraySilhouette = isMeasuredWire || isTraceWire || focusWire === wn.uid || isHoveredWire;
       wn.xrayMesh.visible = showXraySilhouette;
       if (showXraySilhouette) {
         if (wireHealth === 'burned') {
@@ -3250,7 +3233,7 @@ export class SimulatorScene3D {
       }
       // Unify fading: dim non-focused wires consistently during Observation trace, wire-focus, X-Ray, AND dragging!
       // In full-net wire trace, keep the clicked measured wire 100% solid & gently boosted while sibling net wires sit at 72%.
-      const targetOpacity = trace !== null
+      const targetOpacity = isMeasuredWire ? 1 : trace !== null
         ? isSecondaryNetWire
           ? 0.72
           : isTraceWire
@@ -3282,7 +3265,7 @@ export class SimulatorScene3D {
         if (wireHealth === 'hot') {
           wn.normalMat.emissive.setHex(0x991b1b);
           wn.normalMat.emissiveIntensity = Math.min(0.85, (wireTemp - 70) / 80);
-        } else if (isPrimarySelectedWire) {
+        } else if (isMeasuredWire || isPrimarySelectedWire) {
           // Subtle self-luminous boost so the measured wire stands out cleanly from sibling net wires (even dark GND!)
           wn.normalMat.emissive.setHex(0x38bdf8);
           wn.normalMat.emissiveIntensity = 0.22;

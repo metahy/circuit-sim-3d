@@ -120,6 +120,11 @@ export type WireEndpoint =
   | { type: 'pin'; compUid: string; pinId: string }
   | { type: 'hole'; boardUid: string; holeId: string };
 
+export function endpointsEqual(a: WireEndpoint, b: WireEndpoint): boolean {
+  if (a.type === 'pin' && b.type === 'pin') return a.compUid === b.compUid && a.pinId === b.pinId;
+  return a.type === 'hole' && b.type === 'hole' && a.boardUid === b.boardUid && a.holeId === b.holeId;
+}
+
 export interface SimWireInstance {
   uid: string;
   from: WireEndpoint;
@@ -214,6 +219,7 @@ export interface SceneRenderState {
   draggingCompBlocked?: boolean;
   selectedCompUid: string | null;
   selectedWireUid: string | null;
+  measurementWireUid: string | null;
   hoveredCompUid: string | null;
   hoveredWireUid: string | null;
   hoveredPlug: { wireUid: string; end: 'from' | 'to' } | null;
