@@ -10,8 +10,11 @@ import { formatCurrent, MIN_DISPLAY_CURRENT } from './uiPanels';
 type MeterMode = 'current' | 'voltage';
 type PickSlot = 'branch' | 'positive' | 'reference';
 type Point = WireEndpoint | { type: 'wire-end'; uid: string; end: 'from' | 'to' };
+type VoltageProbe = { point: Point; endpoint: WireEndpoint; anchor: Vector3 | null };
 type Branch = { kind: 'wire' | 'component'; uid: string };
 type Hit = ReturnType<SimulatorScene3D['raycastWorkbench']>;
+
+const meterNames: Record<MeterMode, string> = { current: '电流', voltage: '电压' };
 
 const twoTerminalBranches = new Set([
   'battery', 'resistor', 'led', 'diode', 'capacitor', 'motor', 'switch', 'button', 'ldr', 'buzzer', 'piezo'
@@ -24,28 +27,32 @@ function getBranchPins(modelId: string) {
 }
 
 function formatVoltage(volts: number): string {
-  if (volts !== 0 && Math.abs(volts) < 0.01) return `${(volts * 1000).toFixed(1)} mV`;
+  const magnitude = Math.abs(volts);
+  if (magnitude < 0.00005) return '0.00 V';
+  if (magnitude < 0.01) return `${(volts * 1000).toFixed(1)} mV`;
   return `${volts.toFixed(2)} V`;
 }
 
 export class MeasurementTools {
   private mode: MeterMode | null = null;
   private picking: PickSlot | null = null;
-  private active = false;
-  private points: Record<'positive' | 'reference', Point | null> = { positive: null, reference: null };
+  private pickRevision = 0;
+  private points: Record<'positive' | 'reference', VoltageProbe | null> = { positive: null, reference: null };
   private branch: Branch | null = null;
   private current: number | undefined;
   private voltage: number | null | undefined;
-  private readonly controls: HTMLButtonElement[];
+  private readonly controls: Record<MeterMode, HTMLButtonElement>;
+  private readonly readouts: Record<MeterMode, { value: HTMLElement; status: HTMLElement }>;
   private readonly rows: Record<PickSlot, HTMLButtonElement>;
-  private readonly readout: HTMLElement;
-  private readonly status: HTMLElement;
+  private readonly heading: HTMLElement;
   private readonly hint: HTMLElement;
   private readonly choices: HTMLElement;
   private readonly swap: HTMLButtonElement;
+  private readonly clear: HTMLButtonElement;
   private readonly card: HTMLElement;
   private readonly tip = new Vector3();
   private readonly directionPoint = new Vector3();
+  private flowReady = false;
 
   constructor(
     private readonly panel: HTMLElement,
@@ -53,50 +60,66 @@ export class MeasurementTools {
     private readonly scene: SimulatorScene3D,
     private readonly solver: CircuitMNASolver,
     private readonly getProject: () => SimProjectSnapshot,
-    private readonly getFrame: () => SimFrameResult
+    private readonly getFrame: () => SimFrameResult,
+    private readonly canPick: () => boolean
   ) {
     panel.innerHTML = `
-      <div class="measure-modes">
-        <button type="button" data-meter="current" aria-pressed="false">电流表 <b>A</b></button>
-        <button type="button" data-meter="voltage" aria-pressed="false">电压表 <b>V</b></button>
+      <div class="measure-dock">
+        <button type="button" data-meter="current" aria-expanded="false" aria-controls="measure-settings" aria-keyshortcuts="A" title="测电流 (A)">
+          <span class="measure-caption"><b>电流</b><span class="measure-status"></span></span>
+          <span class="measure-value">—</span>
+        </button>
+        <button type="button" data-meter="voltage" aria-expanded="false" aria-controls="measure-settings" aria-keyshortcuts="V" title="测电压 (V)">
+          <span class="measure-caption"><b>电压</b><span class="measure-status"></span></span>
+          <span class="measure-value">—</span>
+        </button>
       </div>
-      <div class="measure-card" hidden>
-        <header class="measure-display">
-          <output class="measure-value">—</output>
-          <span class="measure-status"></span>
+      <div class="measure-card" id="measure-settings" hidden>
+        <header class="measure-header">
+          <strong></strong>
+          <button type="button" data-close aria-label="收起测量设置" title="收起 (Esc)">×</button>
         </header>
-        <button class="measure-row" type="button" data-pick="branch"><b>A</b><span></span></button>
-        <button class="measure-row" type="button" data-pick="positive"><b>V+</b><span></span></button>
-        <button class="measure-row" type="button" data-pick="reference"><b>COM</b><span></span></button>
-        <p class="measure-hint"></p>
-        <div class="measure-choices" hidden></div>
+        <button class="measure-row" type="button" data-pick="branch" aria-pressed="false"><b>A</b><span></span></button>
+        <button class="measure-row" type="button" data-pick="positive" aria-pressed="false"><b>V+</b><span></span></button>
+        <button class="measure-row" type="button" data-pick="reference" aria-pressed="false"><b>COM</b><span></span></button>
+        <p class="measure-hint" role="status"></p>
+        <div class="measure-choices" role="group" aria-label="可测支路" hidden></div>
         <footer class="measure-actions">
-          <button type="button" data-swap>交换表笔</button>
+          <button type="button" data-swap>⇄ 交换表笔</button>
           <button type="button" data-clear>清空测点</button>
         </footer>
       </div>`;
-    this.controls = Array.from(panel.querySelectorAll<HTMLButtonElement>('[data-meter]'));
+    this.controls = {
+      current: panel.querySelector('[data-meter="current"]')!,
+      voltage: panel.querySelector('[data-meter="voltage"]')!
+    };
+    const getReadout = (button: HTMLButtonElement) => ({
+      value: button.querySelector<HTMLElement>('.measure-value')!,
+      status: button.querySelector<HTMLElement>('.measure-status')!
+    });
+    this.readouts = { current: getReadout(this.controls.current), voltage: getReadout(this.controls.voltage) };
     this.rows = {
       branch: panel.querySelector('[data-pick="branch"]')!,
       positive: panel.querySelector('[data-pick="positive"]')!,
       reference: panel.querySelector('[data-pick="reference"]')!
     };
     this.card = panel.querySelector('.measure-card')!;
-    this.readout = panel.querySelector('.measure-value')!;
-    this.status = panel.querySelector('.measure-status')!;
+    this.heading = panel.querySelector('.measure-header strong')!;
     this.hint = panel.querySelector('.measure-hint')!;
     this.choices = panel.querySelector('.measure-choices')!;
     this.swap = panel.querySelector('[data-swap]')!;
-    for (const control of this.controls) control.addEventListener('click', () => this.selectMode(control.dataset.meter as MeterMode));
+    this.clear = panel.querySelector('[data-clear]')!;
+    this.controls.current.addEventListener('click', () => this.toggle('current'));
+    this.controls.voltage.addEventListener('click', () => this.toggle('voltage'));
     for (const [slot, button] of Object.entries(this.rows)) {
       button.addEventListener('click', () => this.arm(slot as PickSlot));
     }
     this.swap.addEventListener('click', () => {
       [this.points.positive, this.points.reference] = [this.points.reference, this.points.positive];
       if (typeof this.voltage === 'number') this.voltage = -this.voltage;
-      this.finishPick();
+      this.close(true);
     });
-    panel.querySelector('[data-clear]')!.addEventListener('click', () => {
+    this.clear.addEventListener('click', () => {
       if (this.mode === 'current') {
         this.branch = null;
         this.current = undefined;
@@ -104,47 +127,51 @@ export class MeasurementTools {
         this.points = { positive: null, reference: null };
         this.voltage = undefined;
       }
-      this.arm(this.mode === 'current' ? 'branch' : 'positive');
+      this.close(true);
     });
+    panel.querySelector('[data-close]')!.addEventListener('click', () => this.close(true));
+    this.update();
   }
 
-  get isPicking(): boolean { return this.active && this.picking !== null; }
+  get isPicking(): boolean { return this.picking !== null; }
+  get pickSession(): number | null { return this.isPicking ? this.pickRevision : null; }
   get wireUid(): string | null {
-    return this.active && this.mode === 'current' && this.branch?.kind === 'wire' ? this.branch.uid : null;
+    return this.canPick() && this.branch?.kind === 'wire' ? this.branch.uid : null;
   }
 
-  setInspect(active: boolean) {
-    if (this.active === active) return;
-    this.active = active;
-    this.panel.hidden = !active;
-    this.finishPick();
-    if (!active) for (const marker of this.markers) marker.hidden = true;
-  }
-
-  cancel(): boolean {
-    if (!this.active || !this.mode) return false;
-    if (!this.picking && this.choices.hidden) this.mode = null;
-    this.finishPick();
+  close(restoreFocus = false): boolean {
+    if (!this.mode) return false;
+    const button = this.controls[this.mode];
+    if (restoreFocus && this.card.contains(document.activeElement)) button.focus({ preventScroll: true });
+    this.mode = null;
+    this.renderSelection(null);
     return true;
   }
 
+  closeSettingsOnOutsideClick(target: EventTarget | null) {
+    if (this.mode && !this.isPicking && target instanceof Node && !this.panel.contains(target)) this.close();
+  }
+
   invalidate() {
-    this.current = this.voltage = undefined;
     const project = this.getProject();
     for (const slot of ['positive', 'reference'] as const) {
-      const point = this.points[slot];
-      if (point && !this.resolvePoint(point, project)) this.points[slot] = null;
+      const probe = this.points[slot];
+      if (probe) this.points[slot] = this.bindProbe(probe.point, project);
     }
     if (this.branch && !this.branchEnds(this.branch, project)) this.branch = null;
-    this.finishPick();
+    // Keep the last readings through continuous editing while their targets still exist.
+    const refreshNow = this.canPick();
+    if (refreshNow || !this.branch) this.current = undefined;
+    if (refreshNow || !this.points.positive || !this.points.reference) this.voltage = undefined;
+    this.updateFlowAnchor(project);
+    if (!this.close()) this.renderSelection(null);
   }
 
   reset() {
     this.points = { positive: null, reference: null };
     this.branch = null;
     this.current = this.voltage = undefined;
-    this.mode = null;
-    this.finishPick();
+    if (!this.close()) this.renderSelection(null);
   }
 
   pick(hit: Hit, xray: boolean): boolean {
@@ -167,7 +194,10 @@ export class MeasurementTools {
     if (this.picking === 'branch') {
       if (wire) this.selectBranch({ kind: 'wire', uid: wire.uid });
       else if (endpoint) this.pickBranchAt(endpoint, project);
-      else this.hint.textContent = '点一根导线、插孔或引脚来选支路。';
+      else {
+        this.clearChoices();
+        this.hint.textContent = '此处没有测点。请点导线、插孔或引脚。';
+      }
     } else {
       let point: Point | null = endpoint;
       if (wire && wireHit) {
@@ -176,13 +206,14 @@ export class MeasurementTools {
         const end = from && to && wireHit.point.distanceToSquared(to) < wireHit.point.distanceToSquared(from) ? 'to' : 'from';
         point = { type: 'wire-end', uid: wire.uid, end };
       }
-      if (point) {
+      const probe = point && this.bindProbe(point, project);
+      if (probe) {
         const slot = this.picking;
-        this.points[slot] = point;
+        this.points[slot] = probe;
         this.voltage = undefined;
         if (slot === 'positive' && !this.points.reference) this.arm('reference');
-        else this.finishPick();
-      } else this.hint.textContent = '点插孔、引脚或导线，放置当前表笔。';
+        else this.close(true);
+      } else this.hint.textContent = '此处没有测点。请点导线、插孔或引脚。';
     }
     return true;
   }
@@ -194,113 +225,111 @@ export class MeasurementTools {
   }
 
   private captureVoltage() {
-    if (!this.points.positive || !this.points.reference) return;
-    const project = this.getProject();
-    const positive = this.resolvePoint(this.points.positive, project);
-    const reference = this.resolvePoint(this.points.reference, project);
-    this.voltage = positive && reference ? this.solver.measureVoltage(positive, reference) : undefined;
+    const { positive, reference } = this.points;
+    if (positive && reference) this.voltage = this.solver.measureVoltage(positive.endpoint, reference.endpoint);
   }
 
   freeze() {
+    if (!this.canPick()) return;
     this.captureCurrent(this.getFrame());
     this.captureVoltage();
   }
 
   update() {
-    if (!this.active || !this.mode) return;
     const frame = this.getFrame();
-    const isCurrent = this.mode === 'current';
-    if (frame.running) {
-      if (isCurrent) this.captureCurrent(frame);
-      else this.captureVoltage();
+    const hasVoltagePoints = this.points.positive !== null && this.points.reference !== null;
+    const available = this.canPick();
+    const disabled = !available;
+    if (this.controls.current.disabled !== disabled) {
+      this.controls.current.disabled = this.controls.voltage.disabled = disabled;
     }
-    const value = isCurrent ? this.current : this.voltage;
-    const display = typeof value === 'number' ? (isCurrent ? formatCurrent(value) : formatVoltage(value)) : '—';
-    const status = value === null ? '无共同参考' : value === undefined
-      ? (!frame.running ? '等待运行' : '等待测点')
-      : frame.running ? '实时' : '已暂停';
-    if (this.readout.textContent !== display) this.readout.textContent = display;
-    if (this.status.textContent !== status) this.status.textContent = status;
+    if (frame.running && available) {
+      this.captureCurrent(frame);
+      this.captureVoltage();
+    }
+    const state = frame.running ? available ? '实时' : '保持' : '暂停';
+    const waiting = available ? '待运行' : '编辑中';
+    const branchPrompt = available ? '选支路' : '编辑中';
+    const voltagePrompt = available ? this.points.positive ? '选 COM' : '选测点' : '编辑中';
+    this.renderReadout('current', this.current === undefined ? '—' : formatCurrent(this.current),
+      this.branch ? this.current === undefined ? waiting : state : branchPrompt);
+    this.renderReadout('voltage', typeof this.voltage === 'number' ? formatVoltage(this.voltage) : '—',
+      !hasVoltagePoints ? voltagePrompt : this.voltage === null ? '无参考' : this.voltage === undefined ? waiting : state);
+  }
+
+  private renderReadout(mode: MeterMode, value: string, status: string) {
+    const readout = this.readouts[mode];
+    if (readout.value.textContent !== value) {
+      readout.value.textContent = value;
+      readout.value.title = value;
+    }
+    if (readout.status.textContent !== status) {
+      readout.status.textContent = status;
+      this.controls[mode].classList.toggle('is-live', status === '实时');
+    }
   }
 
   syncMarkers(width: number, height: number) {
-    if (!this.active || !this.mode) return;
+    if (!this.branch && !this.points.positive && !this.points.reference) return;
     const [positive, reference, flow] = this.markers;
-    if (this.mode === 'voltage') {
-      flow.hidden = true;
-      const project = this.getProject();
-      const a = this.points.positive && this.resolvePoint(this.points.positive, project);
-      const b = this.points.reference && this.resolvePoint(this.points.reference, project);
-      const p = this.placeMarker(positive, a ? this.anchor(a, project) : null, width, height);
-      const r = this.placeMarker(reference, b ? this.anchor(b, project) : null, width, height);
+    if (!this.canPick()) {
+      for (const marker of this.markers) if (!marker.hidden) marker.hidden = true;
+      return;
+    }
+    if (this.points.positive || this.points.reference) {
+      const p = this.placeMarker(positive, this.points.positive?.anchor ?? null, width, height);
+      const r = this.placeMarker(reference, this.points.reference?.anchor ?? null, width, height);
       const offset = p && r && Math.abs(p.x - r.x) < 37 && Math.abs(p.y - r.y) < 24
         ? (p.x <= r.x ? -20 : 20)
         : 0;
-      positive.style.setProperty('--measure-offset', `${offset}px`);
-      reference.style.setProperty('--measure-offset', `${-offset}px`);
-      return;
+      this.setMarkerOffset(positive, offset);
+      this.setMarkerOffset(reference, -offset);
     }
-    positive.hidden = reference.hidden = true;
-    if (!this.branch) {
-      flow.hidden = true;
-      return;
-    }
-    const path = this.branch.kind === 'wire' ? this.scene.getMeasurementWireCurve(this.branch.uid) : undefined;
-    if (path) {
-      path.getPointAt(0.5, this.tip);
-      path.getPointAt(0.53, this.directionPoint);
-    } else {
-      const project = this.getProject();
-      const ends = this.branchEnds(this.branch, project);
-      const a = ends ? this.anchor(ends[0], project) : null;
-      const b = ends ? this.anchor(ends[1], project) : null;
-      if (!a || !b) {
-        flow.hidden = true;
-        return;
-      }
-      this.tip.copy(a).lerp(b, 0.5);
-      this.directionPoint.copy(b);
-    }
+    if (!this.branch || !this.flowReady) return;
     const center = this.placeMarker(flow, this.tip, width, height);
     const moving = Math.abs(this.current ?? 0) >= MIN_DISPLAY_CURRENT;
     const symbol = moving ? '➜' : 'A';
-    if (flow.textContent !== symbol) flow.textContent = symbol;
+    const glyph = flow.firstElementChild as HTMLElement;
+    if (glyph.textContent !== symbol) glyph.textContent = symbol;
     if (center && moving) {
       const next = this.scene.projectToCanvas(this.directionPoint, width, height);
       const angle = Math.atan2(next.y - center.y, next.x - center.x) + ((this.current ?? 0) < 0 ? Math.PI : 0);
-      flow.style.rotate = `${angle}rad`;
-    } else flow.style.rotate = '';
+      const rotation = `${angle.toFixed(3)}rad`;
+      if (glyph.style.rotate !== rotation) glyph.style.rotate = rotation;
+    } else if (glyph.style.rotate) glyph.style.rotate = '';
   }
 
-  private selectMode(mode: MeterMode) {
+  toggle(mode: MeterMode, focusControl = false) {
+    if (!this.canPick()) return;
+    if (focusControl) this.controls[mode].focus({ preventScroll: true });
     if (this.mode === mode) {
-      this.mode = null;
-      this.finishPick();
+      this.close();
       return;
     }
     this.mode = mode;
-    if (mode === 'current' && !this.branch) this.arm('branch');
-    else if (mode === 'voltage' && !this.points.positive) this.arm('positive');
-    else if (mode === 'voltage' && !this.points.reference) this.arm('reference');
-    else this.finishPick();
+    if (mode === 'current') this.arm('branch');
+    else if (!this.points.positive) this.arm('positive');
+    else if (!this.points.reference) this.arm('reference');
+    else this.renderSelection(null);
   }
 
   private arm(slot: PickSlot) {
-    this.clearChoices();
-    this.picking = slot;
-    this.renderControls();
-    this.refreshMarkers();
+    if (this.canPick()) this.renderSelection(slot);
   }
 
-  private finishPick() {
+  private renderSelection(slot: PickSlot | null) {
     this.clearChoices();
-    this.picking = null;
-    if (!this.mode) for (const marker of this.markers) marker.hidden = true;
+    this.picking = slot;
+    this.pickRevision++;
     this.renderControls();
     this.refreshMarkers();
   }
 
   private refreshMarkers() {
+    const [positive, reference, flow] = this.markers;
+    if (!this.points.positive) positive.hidden = true;
+    if (!this.points.reference) reference.hidden = true;
+    if (!this.branch || !this.flowReady) flow.hidden = true;
     const canvas = this.scene.renderer.domElement;
     this.syncMarkers(canvas.clientWidth, canvas.clientHeight);
   }
@@ -313,7 +342,27 @@ export class MeasurementTools {
   private selectBranch(branch: Branch) {
     this.branch = branch;
     this.current = undefined;
-    this.finishPick();
+    this.updateFlowAnchor(this.getProject());
+    this.close(true);
+  }
+
+  private updateFlowAnchor(project: SimProjectSnapshot) {
+    this.flowReady = false;
+    if (!this.branch) return;
+    const path = this.branch.kind === 'wire' ? this.scene.getMeasurementWireCurve(this.branch.uid) : undefined;
+    if (path) {
+      path.getPointAt(0.5, this.tip);
+      path.getPointAt(0.53, this.directionPoint);
+    } else {
+      const ends = this.branchEnds(this.branch, project);
+      if (!ends) return;
+      const from = this.anchor(ends[0], project);
+      const to = this.anchor(ends[1], project);
+      if (!from || !to) return;
+      this.tip.copy(from).lerp(to, 0.5);
+      this.directionPoint.copy(to);
+    }
+    this.flowReady = true;
   }
 
   private pickBranchAt(endpoint: WireEndpoint, project: SimProjectSnapshot) {
@@ -347,28 +396,38 @@ export class MeasurementTools {
 
   private renderControls() {
     this.card.hidden = !this.mode;
-    this.panel.classList.toggle('is-measuring', this.mode !== null);
-    for (const control of this.controls) control.setAttribute('aria-pressed', String(control.dataset.meter === this.mode));
+    this.controls.current.setAttribute('aria-expanded', String(this.mode === 'current'));
+    this.controls.voltage.setAttribute('aria-expanded', String(this.mode === 'voltage'));
+    this.card.dataset.kind = this.mode ?? '';
+    this.update();
     if (!this.mode) return;
+    this.heading.textContent = `${meterNames[this.mode]}表`;
     const project = this.getProject();
     this.rows.branch.hidden = this.mode !== 'current';
     this.rows.positive.hidden = this.rows.reference.hidden = this.mode !== 'voltage';
-    this.rows.branch.lastElementChild!.textContent = this.branch ? this.branchLabel(this.branch, project) : '选择支路';
-    for (const slot of ['positive', 'reference'] as const) {
-      const point = this.points[slot];
-      const endpoint = point && this.resolvePoint(point, project);
-      const suffix = point?.type === 'wire-end' ? ` · 导线${point.end === 'from' ? '起端' : '末端'}` : '';
-      this.rows[slot].lastElementChild!.textContent = endpoint ? this.endpointLabel(endpoint, project) + suffix : '选择测点';
+    if (this.mode === 'current') {
+      this.rows.branch.lastElementChild!.textContent = this.branch ? this.branchLabel(this.branch, project) : '选择支路';
+    } else {
+      for (const slot of ['positive', 'reference'] as const) {
+        const probe = this.points[slot];
+        const point = probe?.point;
+        const suffix = point?.type === 'wire-end' ? ` · 导线${point.end === 'from' ? '起端' : '末端'}` : '';
+        this.rows[slot].lastElementChild!.textContent = probe ? this.endpointLabel(probe.endpoint, project) + suffix : '选择测点';
+      }
     }
-    for (const [slot, row] of Object.entries(this.rows)) row.classList.toggle('is-picking', slot === this.picking);
+    for (const [slot, row] of Object.entries(this.rows)) row.setAttribute('aria-pressed', String(slot === this.picking));
     this.swap.hidden = this.mode !== 'voltage';
     this.swap.disabled = !this.points.positive || !this.points.reference;
-    this.hint.textContent = this.picking === 'branch' ? '在场景中点导线、插孔或引脚。'
-      : this.picking === 'positive' ? '在场景中放置红表笔 V+。'
-      : this.picking === 'reference' ? '在场景中放置黑表笔 COM。'
-      : this.mode === 'voltage' ? '读数为 V+ 与 COM 的电位差。'
-      : this.branch ? '正值沿上方所列方向流动。' : '点击「选择支路」开始。';
-    this.update();
+    this.clear.disabled = this.mode === 'current' ? !this.branch : !this.points.positive && !this.points.reference;
+    this.hint.textContent = this.picking === 'branch' ? '点导线、插孔或引脚选支路。'
+      : this.picking === 'positive' ? '点导线、插孔或引脚放置红表笔。'
+      : this.picking === 'reference' ? '点导线、插孔或引脚放置黑表笔。'
+      : this.voltage === null ? '两个测点没有共同参考。' : '点任一表笔更换测点。';
+  }
+
+  private bindProbe(point: Point, project: SimProjectSnapshot): VoltageProbe | null {
+    const endpoint = this.resolvePoint(point, project);
+    return endpoint && { point, endpoint, anchor: this.anchor(endpoint, project) };
   }
 
   private resolvePoint(point: Point, project: SimProjectSnapshot): WireEndpoint | null {
@@ -424,12 +483,16 @@ export class MeasurementTools {
 
   private placeMarker(marker: HTMLElement, point: Vector3 | null, width: number, height: number) {
     const screen = point && this.scene.projectToCanvas(point, width, height);
-    marker.hidden = !screen || !screen.visible || screen.x < 0 || screen.x > width || screen.y < 0 || screen.y > height;
-    if (!marker.hidden && screen) {
-      marker.style.left = `${screen.x}px`;
-      marker.style.top = `${screen.y}px`;
-      return screen;
-    }
-    return null;
+    const visible = !!screen && screen.visible && screen.x >= 0 && screen.x <= width && screen.y >= 0 && screen.y <= height;
+    if (marker.hidden === visible) marker.hidden = !visible;
+    if (!visible || !screen) return null;
+    const position = `${Math.round(screen.x)}px ${Math.round(screen.y)}px`;
+    if (marker.style.translate !== position) marker.style.translate = position;
+    return screen;
+  }
+
+  private setMarkerOffset(marker: HTMLElement, offset: number) {
+    const value = `${offset}px`;
+    if (marker.style.getPropertyValue('--measure-offset') !== value) marker.style.setProperty('--measure-offset', value);
   }
 }

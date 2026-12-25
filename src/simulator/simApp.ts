@@ -403,7 +403,8 @@ const measurements = new MeasurementTools(
   document.getElementById('measure-markers')!.children as HTMLCollectionOf<HTMLElement>,
   simScene, solver,
   () => ({ components, wires }),
-  () => lastSimResult
+  () => lastSimResult,
+  () => !palettePointerDrag && state.kind !== 'wiring' && state.kind !== 'replugging' && state.kind !== 'dragging-comp'
 );
 
 const updateAlertBanner = createAlertStackUpdater(alertStack);
@@ -966,6 +967,7 @@ function syncPaletteUI() {
     onStartDragPart: (modelId, e) => {
       if (!isEditFamily()) return;
       if (state.kind !== 'edit-idle') transitionTo({ kind: 'edit-idle' });
+      measurements.close();
       palettePointerDrag = {
         modelId,
         startX: e.clientX,
@@ -1182,7 +1184,7 @@ function transitionTo(next: InteractionState) {
   cancelPalettePointerDrag();
   hidePaletteTooltip();
   state = next;
-  measurements.setInspect(next.kind === 'inspect');
+  if (!measurements.close()) measurements.update();
 
   // Cleanly roll back an aborted component drag & always clear the temporary drag elevation plane!
   if (prevState.kind === 'dragging-comp' && next.kind !== 'dragging-comp') {
@@ -2403,6 +2405,7 @@ const pointerNDC = new THREE.Vector2();
 const ORBIT_DRAG_THRESHOLD_PX = 6;
 const CARRIER_DOUBLE_CLICK_MS = 350;
 let pointerDownScreen = { x: 0, y: 0 };
+let measurementPress: { pointerId: number; session: number; moved: boolean } | null = null;
 
 function updateNDCFromClient(clientX: number, clientY: number) {
   const rect = domEl.getBoundingClientRect();
@@ -2578,6 +2581,7 @@ window.addEventListener('pointermove', (e) => {
 });
 
 window.addEventListener('pointerdown', (e) => {
+  measurements.closeSettingsOnOutsideClick(e.target);
   if (e.target !== domEl) clearCarrierDragGesture();
   if (palettePointerDrag && e.button === 2) {
     e.preventDefault();
@@ -2598,6 +2602,7 @@ function appendPlacedComponent(component: SimComponentInstance): boolean {
 
 window.addEventListener('pointerup', (e) => {
   if (canvasControlPointerId === e.pointerId && e.button === 0) releaseCanvasControls();
+  if (measurementPress?.pointerId === e.pointerId && e.button === 0) measurementPress = null;
   if (!palettePointerDrag) return;
   const drag = palettePointerDrag;
   palettePointerDrag = null;
@@ -2725,6 +2730,17 @@ function startReplugging(
   return true;
 }
 
+function startTopOrbitDrag(e: PointerEvent) {
+  if (!(simScene.camera instanceof THREE.OrthographicCamera) || !simScene.controls.enabled || e.pointerType === 'touch') return;
+  topOrbitDrag = {
+    pointerId: e.pointerId,
+    x: e.clientX,
+    y: e.clientY,
+    radiansPerPixel: (2 * Math.PI) / Math.max(1, domEl.clientHeight),
+    pitchSign: 0
+  };
+}
+
 domEl.addEventListener('pointerdown', (e) => {
   if (canvasControlPointerId !== null) return;
   const previousCarrierClick = carrierClick;
@@ -2743,9 +2759,16 @@ domEl.addEventListener('pointerdown', (e) => {
     }
     return;
   }
-  if (e.button !== 0) return;
+  if (e.button !== 0 || !e.isPrimary) return;
 
   pointerDownScreen = { x: e.clientX, y: e.clientY };
+  const pickSession = measurements.pickSession;
+  if (pickSession !== null) {
+    measurementPress = { pointerId: e.pointerId, session: pickSession, moved: false };
+    startTopOrbitDrag(e);
+    domEl.style.cursor = 'crosshair';
+    return;
+  }
   updateNDCFromClient(e.clientX, e.clientY);
   const hit = simScene.raycastWorkbench(pointerNDC, components);
   const frontCompHit = pickUnoccludedCompHit(hit, false);
@@ -2769,20 +2792,7 @@ domEl.addEventListener('pointerdown', (e) => {
   }
 
   const orbitBlockedByWire = editIdle ? plugHit || frontWire : hit.handleHits.length > 0 || hit.wireHits.length > 0;
-  if (
-    simScene.camera instanceof THREE.OrthographicCamera &&
-    simScene.controls.enabled &&
-    e.pointerType !== 'touch' &&
-    (!frontCompHit || carrierHit) && !moveCarrier && !orbitBlockedByWire
-  ) {
-    topOrbitDrag = {
-      pointerId: e.pointerId,
-      x: e.clientX,
-      y: e.clientY,
-      radiansPerPixel: (2 * Math.PI) / Math.max(1, domEl.clientHeight),
-      pitchSign: 0
-    };
-  }
+  if ((!frontCompHit || carrierHit) && !moveCarrier && !orbitBlockedByWire) startTopOrbitDrag(e);
 
   switch (state.kind) {
     case 'wire-focus': {
@@ -2882,7 +2892,7 @@ domEl.addEventListener('pointerdown', (e) => {
     case 'play': {
       const clickedCompUid = frontCompHit?.object.userData.compUid as string | undefined;
       if (state.kind === 'inspect' &&
-          (measurements.isPicking || clickedCompUid !== selectedCompUid || frontWire)) {
+          (clickedCompUid !== selectedCompUid || frontWire)) {
         domEl.style.cursor = 'grabbing';
         return;
       }
@@ -3087,6 +3097,9 @@ domEl.addEventListener('pointermove', (e) => {
   }
   if ((e.buttons & 2) !== 0 && simScene.controls.enabled) return;
   if ((e.buttons & 1) !== 0 && state.kind !== 'dragging-comp' && state.kind !== 'replugging') {
+    if (measurementPress?.pointerId === e.pointerId && !measurementPress.moved) {
+      measurementPress.moved = Math.hypot(e.clientX - pointerDownScreen.x, e.clientY - pointerDownScreen.y) > ORBIT_DRAG_THRESHOLD_PX;
+    }
     const drag = topOrbitDrag;
     if (drag?.pointerId === e.pointerId) {
       const dx = e.clientX - drag.x;
@@ -3106,6 +3119,8 @@ domEl.addEventListener('pointermove', (e) => {
   }
   if (measurements.isPicking) {
     hoveredCompUid = hoveredWireUid = null;
+    hoveredPlug = null;
+    simScene.showBreadboardBusHighlights([]);
     statusHoverEl.textContent = '';
     domEl.style.cursor = 'crosshair';
     return;
@@ -3444,6 +3459,7 @@ domEl.addEventListener('lostpointercapture', (e) => {
 
 window.addEventListener('pointercancel', (e) => {
   if (canvasControlPointerId === e.pointerId) releaseCanvasControls();
+  if (measurementPress?.pointerId === e.pointerId) measurementPress = null;
 });
 
 domEl.addEventListener('pointercancel', (e) => {
@@ -3466,8 +3482,10 @@ domEl.addEventListener('pointercancel', (e) => {
 
 domEl.addEventListener('pointerup', (e) => {
   if (palettePointerDrag) return;
-  if (e.button !== 0) return;
+  if (e.button !== 0 || !e.isPrimary) return;
   if (canvasControlPointerId !== null && canvasControlPointerId !== e.pointerId) return;
+  const probe = measurementPress?.pointerId === e.pointerId ? measurementPress : null;
+  if (probe) measurementPress = null;
 
   // Finish a captured control before classifying the release as a click or orbit.
   if (activeCanvasButton) {
@@ -3510,6 +3528,17 @@ domEl.addEventListener('pointerup', (e) => {
   simScene.controls.enabled = true;
   if (topDrag && topDrag.pitchSign !== 0) {
     domEl.style.cursor = 'grab';
+    return;
+  }
+
+  // A probe gesture owns the release even if the user closes or switches meters while holding it.
+  if (probe) {
+    const distance = Math.hypot(e.clientX - pointerDownScreen.x, e.clientY - pointerDownScreen.y);
+    if (!probe.moved && distance <= ORBIT_DRAG_THRESHOLD_PX && probe.session === measurements.pickSession) {
+      updateNDCFromClient(e.clientX, e.clientY);
+      measurements.pick(simScene.raycastWorkbench(pointerNDC, components), xrayMode || altPeekActive);
+    }
+    domEl.style.cursor = measurements.isPicking ? 'crosshair' : 'grab';
     return;
   }
 
@@ -3629,7 +3658,6 @@ domEl.addEventListener('pointerup', (e) => {
 
   switch (state.kind) {
     case 'inspect': {
-      if (measurements.pick(hit, xrayMode || altPeekActive)) return;
       const inspectClickHit = pickUnoccludedCompHit(hit, false);
       const inspectFrontDist = Math.min(inspectClickHit?.distance ?? Infinity, hit.boardHits[0]?.distance ?? Infinity);
       if (hit.wireHits.length > 0 && hit.wireHits[0].distance <= inspectFrontDist + 0.1) {
@@ -3777,6 +3805,7 @@ function endAltPeek() {
 
 window.addEventListener('blur', () => {
   topOrbitDrag = null;
+  measurementPress = null;
   clearCarrierDragGesture();
   endAltPeek();
   releaseComponentControls();
@@ -3973,6 +4002,7 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (e.code === 'Tab') {
+    if ((e.target as HTMLElement)?.closest?.('#measurement-tools')) return;
     e.preventDefault();
     if (state.kind === 'inspect') transitionTo({ kind: 'play' });
     else if (state.kind === 'play') transitionTo({ kind: 'edit-idle' });
@@ -3980,6 +4010,10 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (e.code === 'KeyA' || e.code === 'KeyV') {
+      if (!e.repeat) measurements.toggle(e.code === 'KeyA' ? 'current' : 'voltage', true);
+      return;
+    }
     if (e.code === 'KeyE') {
       transitionTo({ kind: 'edit-idle' });
       return;
@@ -3999,7 +4033,7 @@ window.addEventListener('keydown', (e) => {
     }
   }
   if (e.code === 'Escape') {
-    if (state.kind === 'inspect' && measurements.cancel()) {
+    if (measurements.close(true)) {
       domEl.style.cursor = 'grab';
       return;
     }
