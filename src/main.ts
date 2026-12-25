@@ -141,7 +141,7 @@ const chassis = createCarChassis();
 scene.add(chassis.root);
 
 const componentsRig = createElectronicComponents();
-scene.add(componentsRig.root);
+scene.add(componentsRig.root, componentsRig.lampEffects);
 
 const flyingWires = createFlyingWires(componentsRig.pinRegistry);
 scene.add(flyingWires.root);
@@ -1447,7 +1447,7 @@ function animate() {
   }
 
   // Update floating motor rotation direction tags
-  if (driveDir !== 0) {
+  if (showComponentBadges && driveDir !== 0) {
     const dp = projectToScreen(componentsRig.getDriveMotorTagPos());
     driveMotorTagEl.style.display = dp.visible ? 'block' : 'none';
     driveMotorTagEl.className = driveDir === 1 ? 'motor-tag fwd' : 'motor-tag rev';
@@ -1460,7 +1460,7 @@ function animate() {
     driveMotorTagEl.style.display = 'none';
   }
 
-  if (steerDir !== 0) {
+  if (showComponentBadges && steerDir !== 0) {
     const sp = projectToScreen(componentsRig.getSteerMotorTagPos());
     steerMotorTagEl.style.display = sp.visible ? 'block' : 'none';
     steerMotorTagEl.textContent = steerDir === -1 ? '↺ 转向电机左转 (CCW)' : '↻ 转向电机右转 (CW)';

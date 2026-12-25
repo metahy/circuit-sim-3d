@@ -295,6 +295,33 @@ test('headlights and same-side turn lamps have complete, independently switched 
   }
 });
 
+test('lamp optics clear the shell and harness, and only powered outputs show light effects', () => {
+  const chassis = createCarChassis();
+  chassis.root.updateMatrixWorld(true);
+  const shell = chassis.shellGroup.getObjectByName('rc-car-shell');
+  const wires = harness.root.children.filter((mesh) => mesh.visible && mesh.geometry.type === 'TubeGeometry');
+  harness.root.updateMatrixWorld(true);
+  for (const { id } of circuit.LAMP_ASSEMBLIES) {
+    const lamp = electronics.components[id].group.getObjectByName('lamp-optics');
+    for (const mesh of lamp.children) {
+      assert.ok(!meshesCross(mesh, shell), `${id} intersects the shell`);
+      for (const wire of wires) {
+        assert.ok(!meshesCross(mesh, wire), `${id} intersects ${wire.name}`);
+      }
+    }
+  }
+
+  const visibleEffects = (state) => {
+    electronics.updateLamps(state);
+    return electronics.lampEffects.children.filter((channel) => channel.visible).map((channel) => channel.name);
+  };
+  const powered = { powerOn: true, headlights: true, indicator: 'left', blinkOn: true };
+  assert.deepEqual(visibleEffects(powered), ['lamp-effects:head', 'lamp-effects:left']);
+  assert.deepEqual(visibleEffects({ ...powered, blinkOn: false }), ['lamp-effects:head']);
+  assert.deepEqual(visibleEffects({ ...powered, headlights: false, indicator: 'right' }), ['lamp-effects:right']);
+  assert.deepEqual(visibleEffects({ ...powered, powerOn: false }), []);
+});
+
 test('wire pulses keep moving between input changes and remain inside their culling bounds', () => {
   const id = 'light-rearLeftLamps-1';
   const state = { powerOn: true, headlights: false, indicator: 'left', blinkOn: true, w: false, a: false, s: false, d: false };

@@ -2,8 +2,8 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
-  COMPONENT_SPECS, ComponentId, isLampOn, LAMP_ASSEMBLIES, LAMP_CONNECTOR,
-  LampChannel, LampControls, lampAssemblyTerminal, lampTerminalX, MOTOR_BUFFER_X
+  COMPONENT_SPECS, ComponentId, LAMP_ASSEMBLIES, LAMP_CONNECTOR,
+  LampControls, lampAssemblyTerminal, lampTerminalX, MOTOR_BUFFER_X
 } from '../circuit/circuitData';
 import {
   buildBatteryCellLatheGeo, buildCeramic104Geo, buildConcaveRockerGeo, buildDipBodyGeo, buildElectrolyticCanLatheGeo,
@@ -13,6 +13,7 @@ import {
   createTo220Texture, flattenMotorCan, TO220_TAB_BEVEL
 } from './componentAppearance';
 import { POWER_FILTER, REAR_DRIVE, STEERING } from './carLayout';
+import { createCarLamps } from './carLamps';
 
 export interface PinAnchor {
   key: string;
@@ -37,6 +38,7 @@ export interface Component3DHandle {
 
 export interface ElectronicComponentsRig {
   root: THREE.Group;
+  lampEffects: THREE.Group;
   components: Record<ComponentId, Component3DHandle>;
   pinRegistry: Map<string, PinAnchor>;
   pinHitMeshes: THREE.Object3D[];
@@ -137,29 +139,6 @@ function createPcbArtwork(width: number, depth: number, title: string, titleAt: 
   ctx.font = 'bold 23px monospace';
   ctx.fillText(title, pixelX(titleAt[0]), pixelY(titleAt[1]));
 
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = 4;
-  return texture;
-}
-
-function createLensOptics() {
-  const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 96;
-  const ctx = canvas.getContext('2d')!;
-  const tint = ctx.createLinearGradient(0, 0, 0, canvas.height);
-  tint.addColorStop(0, '#fff');
-  tint.addColorStop(0.55, '#f0f4f8');
-  tint.addColorStop(1, '#b4bdc5');
-  ctx.fillStyle = tint;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  for (let x = 12; x < canvas.width; x += 17) {
-    ctx.fillStyle = '#d1d7de';
-    ctx.fillRect(x, 9, 2, 78);
-    ctx.fillStyle = '#fff';
-    ctx.fillRect(x + 2, 9, 2, 78);
-  }
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.anisotropy = 4;
@@ -1038,37 +1017,17 @@ export function createElectronicComponents(): ElectronicComponentsRig {
     registerComponent('lampController', board, new THREE.Vector3(LAMP_CONNECTOR.x, 1.15, board.position.z), [pcb]);
   }
 
-  const optics = createLensOptics();
-  const lensMaterial = (color: number, emissive: number) => new THREE.MeshStandardMaterial({
-    color, map: optics, emissive, emissiveMap: optics, emissiveIntensity: 0, roughness: 0.25, metalness: 0.14
-  });
-  const lensMats: Record<LampChannel, THREE.MeshStandardMaterial> = {
-    head: lensMaterial(0x91abc0, 0xd7f4ff),
-    left: lensMaterial(0xb47722, 0xff9d1f),
-    right: lensMaterial(0xb47722, 0xff9d1f)
-  };
-  const housingGeo = new RoundedBoxGeometry(0.48, 0.36, 0.9, 2, 0.075);
-  const rearHousingGeo = new RoundedBoxGeometry(0.48, 0.36, 0.59, 2, 0.075);
-  const lensGeo = new RoundedBoxGeometry(0.22, 0.21, 0.34, 2, 0.06);
-  const bezelGeo = new RoundedBoxGeometry(0.13, 0.235, 0.39, 1, 0.044);
-  const reflectorMat = new THREE.MeshStandardMaterial({ color: 0x687983, metalness: 0.83, roughness: 0.3 });
+  const lamps = createCarLamps();
+  const frontConnector = new RoundedBoxGeometry(0.38, 0.12, 0.64, 1, 0.035);
+  const rearConnector = new RoundedBoxGeometry(0.38, 0.12, 0.44, 1, 0.035);
   for (const { id, end, side, turn } of LAMP_ASSEMBLIES) {
     const front = end === 1;
     const group = new THREE.Group();
     group.position.set(end * 5.42, 1.166, side * (front ? 1.52 : 1.40));
-    const housing = new THREE.Mesh(front ? housingGeo : rearHousingGeo, mountMat.clone());
-    group.add(housing);
-    const connector = new THREE.Mesh(new RoundedBoxGeometry(0.38, 0.12, front ? 0.64 : 0.44, 1, 0.035), housing.material);
+    const { model, housing } = lamps.build(group.position, end, side, turn, mountMat.clone());
+    const connector = new THREE.Mesh(front ? frontConnector : rearConnector, housing.material);
     connector.position.set(-end * 0.26, -0.09, 0);
-    group.add(connector);
-    const channels: LampChannel[] = front ? ['head', turn] : [turn];
-    for (const channel of channels) {
-      const lens = new THREE.Mesh(lensGeo, lensMats[channel]);
-      lens.position.set(end * 0.205, 0.115, front ? side * (channel === 'head' ? -0.21 : 0.21) : 0);
-      const bezel = new THREE.Mesh(bezelGeo, reflectorMat);
-      bezel.position.set(end * 0.18, lens.position.y, lens.position.z);
-      group.add(bezel, lens);
-    }
+    group.add(model, connector);
     for (const pin of COMPONENT_SPECS[id].pins) {
       const { x, z } = lampAssemblyTerminal(end, side, pin.num);
       addLampTerminal(id, pin.num, group, x, 1.02, z);
@@ -1156,16 +1115,13 @@ export function createElectronicComponents(): ElectronicComponentsRig {
 
   return {
     root,
+    lampEffects: lamps.effects,
     components,
     pinRegistry,
     pinHitMeshes,
     setHoveredComponent,
     setPinHighlights,
-    updateLamps(state) {
-      for (const channel of ['head', 'left', 'right'] as const) {
-        lensMats[channel].emissiveIntensity = isLampOn(state, channel) ? 3.2 : 0;
-      }
-    },
+    updateLamps: lamps.update,
     getDriveMotorTagPos: () => new THREE.Vector3(REAR_DRIVE.motorX, 2.28, 0),
     getSteerMotorTagPos: () => new THREE.Vector3(4.15, 2.7, 0),
     updateAnimations(dt, elapsed, powerOn, driveDir, steerDir, wheelAngularVel, steerAngle) {
