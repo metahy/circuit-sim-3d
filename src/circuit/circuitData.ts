@@ -1,3 +1,18 @@
+import { POWER_FILTER } from '../scene/carLayout';
+
+export const LAMP_ASSEMBLIES = [
+  { id: 'frontLeftLamps', label: '左前灯组', end: 1, side: -1, turn: 'left' },
+  { id: 'frontRightLamps', label: '右前灯组', end: 1, side: 1, turn: 'right' },
+  { id: 'rearLeftLamps', label: '左后转向灯', end: -1, side: -1, turn: 'left' },
+  { id: 'rearRightLamps', label: '右后转向灯', end: -1, side: 1, turn: 'right' }
+] as const;
+
+export const LAMP_CONNECTOR = { x: 3.40, z: 1.54, spacing: 0.21 };
+export const MOTOR_BUFFER_X = 2.46;
+
+export type LampChannel = 'head' | 'left' | 'right';
+type LampAssemblyId = (typeof LAMP_ASSEMBLIES)[number]['id'];
+
 export type ComponentId =
   | 'battery'
   | 'switch'
@@ -12,16 +27,30 @@ export type ComponentId =
   | 'capDrive'
   | 'steerRes'
   | 'steerMotor'
-  | 'capSteer';
+  | 'capSteer'
+  | 'lampController'
+  | LampAssemblyId;
 
-export type WireCategory = 'gnd' | 'vbat' | 'v5' | 'rf' | 'ctrl' | 'drv' | 'str';
+export type WireCategory = 'gnd' | 'vbat' | 'v5' | 'rf' | 'ctrl' | 'drv' | 'str' | 'light';
 
-export interface ControlState {
+export interface LampControls {
   powerOn: boolean;
+  headlights: boolean;
+  indicator: 'left' | 'right' | null;
+  blinkOn: boolean;
+}
+
+export interface ControlState extends LampControls {
   w: boolean;
   s: boolean;
   a: boolean;
   d: boolean;
+}
+
+export const TURN_BLINK_HALF_PERIOD = 1 / 3;
+
+export function isLampOn(state: LampControls, channel: LampChannel): boolean {
+  return state.powerOn && (channel === 'head' ? state.headlights : state.indicator === channel && state.blinkOn);
 }
 
 export interface PinLiveState {
@@ -64,8 +93,7 @@ export interface WireSpec {
   baseHeight: number;
   /** Optional heavy-current visual gauge boost */
   heavyGauge?: boolean;
-  viaOffset?: { x?: number; z?: number };
-  /** Explicit pin-free intermediate [x, z] waypoints to guarantee zero vertical-riser crossings */
+  /** Axis-aligned [x, z] waypoints. Omit for a straight run or a single X-then-Z elbow. */
   routeXZ?: [number, number][];
   getFlow: (state: ControlState) => {
     direction: -1 | 0 | 1;
@@ -89,6 +117,46 @@ export function getSteerDir(state: ControlState): -1 | 0 | 1 {
 }
 
 const OFF_STATE: PinLiveState = { text: '0V 断电', cssClass: 'st-low' };
+
+const LAMP_CHANNELS: Record<LampChannel, { pin: number; name: string; color: number; pulse: number }> = {
+  head: { pin: 3, name: '大灯', color: 0x60a5fa, pulse: 0xdbeafe },
+  left: { pin: 4, name: '左转向', color: 0xf59e0b, pulse: 0xfcd34d },
+  right: { pin: 5, name: '右转向', color: 0xf97316, pulse: 0xfdba74 }
+};
+
+function lampOutputPin(num: number, channel: LampChannel, role: string): PinSpec {
+  return {
+    num,
+    name: LAMP_CHANNELS[channel].name + '+',
+    role,
+    getLiveState: (state) => isLampOn(state, channel)
+      ? { text: '5V 点亮', cssClass: 'st-high' }
+      : OFF_STATE
+  };
+}
+
+function lampGroundPin(num: number, role: string): PinSpec {
+  return { num, name: 'GND', role, getLiveState: () => ({ text: '0V 地', cssClass: 'st-gnd' }) };
+}
+
+function lampAssemblySpec({ id, label, end, turn }: (typeof LAMP_ASSEMBLIES)[number]): ComponentSpec {
+  return {
+    id,
+    name: label,
+    shortLabel: label,
+    model: end === 1 ? '5V 白光 / 琥珀双色灯组' : '5V 琥珀转向灯',
+    packageName: '带限流电阻的 LED 灯组',
+    priceText: '视选用灯组而定',
+    searchKeyword: '5V 遥控车 LED 灯组 带限流',
+    plainRole: end === 1 ? '白光照明和琥珀色转向提示' : '向车辆后方显示同侧转向信号',
+    description: '每颗 LED 各自串有限流电阻，接至对应的 5V 开关输出。灯组共用回流端。',
+    pins: [
+      ...(end === 1 ? [lampOutputPin(1, 'head', '白光 LED 的 5V 输入')] : []),
+      lampOutputPin(end === 1 ? 2 : 1, turn, '琥珀色 LED 的 5V 输入'),
+      lampGroundPin(end === 1 ? 3 : 2, '返回灯控模块')
+    ]
+  };
+}
 
 export const COMPONENT_SPECS: Record<ComponentId, ComponentSpec> = {
   battery: {
@@ -836,7 +904,30 @@ export const COMPONENT_SPECS: Record<ComponentId, ComponentSpec> = {
         getLiveState: (st) => (getSteerDir(st) !== 0 ? { text: '滤波吸收中', cssClass: 'st-sig' } : { text: '待机', cssClass: 'st-low' })
       }
     ]
-  }
+  },
+  lampController: {
+    id: 'lampController',
+    name: '车灯控制模块',
+    shortLabel: '车灯控制',
+    model: '7.4V 输入 / 5V 三路车灯控制',
+    packageName: '6-Pin 功能模块',
+    priceText: '视选用模块而定',
+    searchKeyword: '遥控车 2S 大灯 转向灯 控制 模块',
+    plainRole: '给大灯和两路转向灯稳压供电，独立开关和闪烁',
+    description: '模块接总开关后的电池电源，内部稳压至 5V，再由三路开关控制带限流的 LED 灯组。同侧前后转向灯并联，内部闪烁器同时驱动两灯。H/Q/E 在演示中直接向模块发出车灯指令。',
+    pins: [
+      { num: 1, name: 'VIN', role: '总开关后的 7.4V 输入', getLiveState: (state) => state.powerOn ? { text: '7.4V', cssClass: 'st-pwr' } : OFF_STATE },
+      lampGroundPin(2, '接电池负极'),
+      lampOutputPin(3, 'head', '接左右前大灯'),
+      lampOutputPin(4, 'left', '接左前和左后转向灯'),
+      lampOutputPin(5, 'right', '接右前和右后转向灯'),
+      lampGroundPin(6, '灯组公共回流，在模块内与电源地相连')
+    ]
+  },
+  frontLeftLamps: lampAssemblySpec(LAMP_ASSEMBLIES[0]),
+  frontRightLamps: lampAssemblySpec(LAMP_ASSEMBLIES[1]),
+  rearLeftLamps: lampAssemblySpec(LAMP_ASSEMBLIES[2]),
+  rearRightLamps: lampAssemblySpec(LAMP_ASSEMBLIES[3])
 };
 
 /**
@@ -844,7 +935,7 @@ export const COMPONENT_SPECS: Record<ComponentId, ComponentSpec> = {
  * - ALL GND wires fly cleanly UNDERNEATH the open chassis frame (plane: 'below', Y = 0.28 ~ 0.44):
  *     * Low-current logic/regulator GNDs daisy-chain locally to minimize wiring clutter.
  *     * High-current L293D motor GND runs independently straight to BAT- (Star Ground isolation!).
- * - Overhead wires (plane: 'above', Y = 1.62 ~ 3.24):
+ * - Supply, control and output wires follow the top of the chassis:
  *     * 5V low-current logic rail (~30mA) daisy-chains cleanly: LM7805 OUT -> C2+ -> YK04 5V -> STC VCC -> L293D VCC1.
  *     * 7.4V high-current motor power splits at KCD1 switch: dedicated thick rail straight to L293D VCC2,
  *       separate branch to C1+ -> LM7805 IN.
@@ -853,8 +944,8 @@ export const COMPONENT_SPECS: Record<ComponentId, ComponentSpec> = {
 export const WIRE_SPECS: WireSpec[] = [
   // ========= UNDERSIDE LAYER (plane: 'below'): ALL GND WIRES (Y = 0.22 - 0.44) =========
   // Pin coords reminder (bottomWorld):
-  //   battery:2=(-1.03,-1.58), capIn:2=(-1.12,1.62), regulator:2=(-0.52,1.66), capOut:2=(0.08,1.62)
-  //   receiver:1=(0.01,-1.16), mcu:8=(1.80,-0.05), driver:4=(2.76,0.56)
+  //   battery:2=(-1.03,-1.58), capOut:2=(-0.12,1.09)
+  //   receiver:1=(0.36,0.74), mcu:8=(1.80,-0.05), driver:4=(2.76,0.56)
   // 1) Low-current logic daisy-chain (STC -> YK04 -> BAT-): exits cleanly away from pin rows
   {
     id: 'gnd-mcu-rf',
@@ -867,11 +958,7 @@ export const WIRE_SPECS: WireSpec[] = [
     color: 0x475569,
     pulseColor: 0x94a3b8,
     baseHeight: 0.44,
-    routeXZ: [
-      [1.8, 0.22],
-      [0.24, 0.22],
-      [0.24, -1.16]
-    ],
+    routeXZ: [[0.36, -0.05]],
     getFlow: (st) => ({ direction: st.powerOn ? 1 : 0, speed: 0.75 })
   },
   {
@@ -886,12 +973,12 @@ export const WIRE_SPECS: WireSpec[] = [
     pulseColor: 0x94a3b8,
     baseHeight: 0.44,
     routeXZ: [
-      [-0.22, -1.16],
-      [-0.22, -1.58]
+      [-0.27, 0.74],
+      [-0.27, -1.58]
     ],
     getFlow: (st) => ({ direction: st.powerOn ? 1 : 0, speed: 0.85 })
   },
-  // 2) Regulator + C1/C2 local ground daisy-chain -> BAT- (enter LM7805 GND cleanly from left & right!)
+  // 2) Regulator + C1/C2 local ground daisy-chain -> BAT-
   {
     id: 'gnd-c2-reg',
     label: '滤波地(就近串联): C2负极 → LM7805 GND(2)',
@@ -903,11 +990,6 @@ export const WIRE_SPECS: WireSpec[] = [
     color: 0x475569,
     pulseColor: 0x94a3b8,
     baseHeight: 0.44,
-    routeXZ: [
-      [0.08, 1.82],
-      [-0.36, 1.82],
-      [-0.36, 1.66]
-    ],
     getFlow: (st) => ({ direction: st.powerOn ? 1 : 0, speed: 0.65 })
   },
   {
@@ -921,11 +1003,6 @@ export const WIRE_SPECS: WireSpec[] = [
     color: 0x475569,
     pulseColor: 0x94a3b8,
     baseHeight: 0.44,
-    routeXZ: [
-      [-1.12, 1.82],
-      [-0.68, 1.82],
-      [-0.68, 1.66]
-    ],
     getFlow: (st) => ({ direction: st.powerOn ? 1 : 0, speed: 0.65 })
   },
   {
@@ -940,9 +1017,7 @@ export const WIRE_SPECS: WireSpec[] = [
     pulseColor: 0x94a3b8,
     baseHeight: 0.34,
     routeXZ: [
-      [-0.52, 1.96],
-      [-0.78, 1.96],
-      [-0.78, -1.58]
+      [POWER_FILTER.regulator.x, -1.58]
     ],
     getFlow: (st) => ({ direction: st.powerOn ? 1 : 0, speed: 0.85 })
   },
@@ -959,11 +1034,6 @@ export const WIRE_SPECS: WireSpec[] = [
     pulseColor: 0xe2e8f0,
     baseHeight: 0.34,
     heavyGauge: true,
-    routeXZ: [
-      [3.56, 1.56],
-      [3.04, 1.56],
-      [3.04, 0.56]
-    ],
     getFlow: (st) => {
       if (!st.powerOn) return { direction: 0, speed: 0 };
       const active = getDriveDir(st) !== 0 || getSteerDir(st) !== 0;
@@ -983,10 +1053,7 @@ export const WIRE_SPECS: WireSpec[] = [
     baseHeight: 0.22,
     heavyGauge: true,
     routeXZ: [
-      [2.76, 0.88],
-      [1.98, 0.88],
-      [1.98, -1.82],
-      [-1.03, -1.82]
+      [2.76, -1.58]
     ],
     getFlow: (st) => {
       if (!st.powerOn) return { direction: 0, speed: 0 };
@@ -995,9 +1062,8 @@ export const WIRE_SPECS: WireSpec[] = [
     }
   },
 
-  // ========= OVERHEAD LAYER 1: 7.4V BATTERY POWER (Split at Switch) =========
+  // 7.4V BATTERY POWER (split at switch)
   // battery:1=(-1.03,-0.92), switch:1=(-2.29,1.06), switch:2=(-1.81,1.06)
-  // capIn:1=(-1.12,1.34), regulator:1=(-0.78,1.66), driver:8=(3.56,0.56)
   {
     id: 'vbat-bat-sw',
     label: '7.4V 总干线: BAT+ → KCD1 船型开关 IN',
@@ -1010,10 +1076,8 @@ export const WIRE_SPECS: WireSpec[] = [
     pulseColor: 0xff6b81,
     baseHeight: 1.84,
     heavyGauge: true,
-    routeXZ: [
-      [-1.03, 0.65],
-      [-2.29, 0.65]
-    ],
+    // Keep the main feed clear of the battery label and cross the motor pair squarely.
+    routeXZ: [[-1.03, 0.65], [-2.29, 0.65]],
     getFlow: (st) => {
       if (!st.powerOn) return { direction: 0, speed: 0 };
       const load = getDriveDir(st) !== 0 || getSteerDir(st) !== 0;
@@ -1031,10 +1095,6 @@ export const WIRE_SPECS: WireSpec[] = [
     color: 0xef4444,
     pulseColor: 0xff6b81,
     baseHeight: 1.72,
-    routeXZ: [
-      [-1.81, 0.92],
-      [-1.12, 0.92]
-    ],
     getFlow: (st) => ({ direction: st.powerOn ? 1 : 0, speed: 0.95 })
   },
   {
@@ -1048,11 +1108,6 @@ export const WIRE_SPECS: WireSpec[] = [
     color: 0xef4444,
     pulseColor: 0xff6b81,
     baseHeight: 1.72,
-    routeXZ: [
-      [-0.95, 1.34],
-      [-0.95, 1.84],
-      [-0.78, 1.84]
-    ],
     getFlow: (st) => ({ direction: st.powerOn ? 1 : 0, speed: 0.95 })
   },
   {
@@ -1068,9 +1123,8 @@ export const WIRE_SPECS: WireSpec[] = [
     baseHeight: 1.94,
     heavyGauge: true,
     routeXZ: [
-      [-1.81, 2.12],
-      [3.88, 2.12],
-      [3.88, 1.06]
+      [-1.81, 1.93],
+      [MOTOR_BUFFER_X, 1.93]
     ],
     getFlow: (st) => {
       if (!st.powerOn) return { direction: 0, speed: 0 };
@@ -1090,7 +1144,6 @@ export const WIRE_SPECS: WireSpec[] = [
     pulseColor: 0xff5252,
     baseHeight: 1.72,
     heavyGauge: true,
-    routeXZ: [],
     getFlow: (st) => {
       if (!st.powerOn) return { direction: 0, speed: 0 };
       const load = getDriveDir(st) !== 0 || getSteerDir(st) !== 0;
@@ -1098,8 +1151,8 @@ export const WIRE_SPECS: WireSpec[] = [
     }
   },
 
-  // ========= OVERHEAD LAYER 2: 5V LOGIC RAIL (Zero crossings with YK04 #3~#7!) =========
-  // regulator:3=(-0.26,1.66), capOut:1=(0.08,1.34), receiver:2=(0.01,-1.00)
+  // 5V LOGIC RAIL
+  // capOut:1=(-0.12,0.81), receiver:2=(0.52,0.74)
   // mcu:6=(1.40,-0.05), driver:16=(2.16,-0.20)
   {
     id: 'v5-reg-c2',
@@ -1112,14 +1165,8 @@ export const WIRE_SPECS: WireSpec[] = [
     color: 0xd97706,
     pulseColor: 0xfbbf24,
     baseHeight: 1.72,
-    routeXZ: [
-      [-0.26, 1.84],
-      [-0.08, 1.84],
-      [-0.08, 1.34]
-    ],
     getFlow: (st) => ({ direction: st.powerOn ? 1 : 0, speed: 1.0 })
   },
-  // Routes behind YK04 pin column at X = -0.22, entering YK04 #2 perpendicularly from -X (ZERO crossing with #3~#7!)
   {
     id: 'v5-c2-rf',
     label: '5V 逻辑链(省线串联): C2(+) → YK04 5V(2)',
@@ -1130,15 +1177,10 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0xf59e0b,
     pulseColor: 0xfde047,
-    baseHeight: 2.06,
-    routeXZ: [
-      [0.08, 1.12],
-      [-0.24, 1.12],
-      [-0.24, -1.0]
-    ],
+    baseHeight: 1.47,
     getFlow: (st) => ({ direction: st.powerOn ? 1 : 0, speed: 1.0 })
   },
-  // Exits YK04 #2 perpendicularly +X to pin-free corridor X=0.22, then Z=+0.18 into STC #6 from +Z side!
+  // Run the supply around the receiver header to keep it out of the five signal branches.
   {
     id: 'v5-rf-mcu',
     label: '5V 逻辑链(省线串联): YK04 5V(2) → STC8G1K08 VCC(6)',
@@ -1149,15 +1191,15 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0xf59e0b,
     pulseColor: 0xfde047,
-    baseHeight: 2.18,
+    baseHeight: 1.52,
     routeXZ: [
-      [0.24, -1.0],
-      [0.24, 0.16],
-      [1.4, 0.16]
+      [0.52, 0.94],
+      [1.53, 0.94],
+      [1.53, -0.05]
     ],
     getFlow: (st) => ({ direction: st.powerOn ? 1 : 0, speed: 0.95 })
   },
-  // Exits STC #6 (+Z side) via pin-free corridor X=1.96 to -Z side, entering L293D #16 (-Z side) cleanly!
+  // Take the shortest orthogonal run across the tops of the intervening pin positions.
   {
     id: 'v5-mcu-drv',
     label: '5V 逻辑链(省线串联): STC8G1K08 VCC(6) → L293D VCC1(16)',
@@ -1168,19 +1210,12 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0xf59e0b,
     pulseColor: 0xfde047,
-    baseHeight: 2.06,
-    routeXZ: [
-      [1.4, 0.28],
-      [1.96, 0.28],
-      [1.96, -0.44],
-      [2.16, -0.44]
-    ],
+    baseHeight: 1.40,
     getFlow: (st) => ({ direction: st.powerOn ? 1 : 0, speed: 0.9 })
   },
 
-  // ========= OVERHEAD LAYER 3: YK04 (#3~#7) → STC8G1K08 (#1~#5, +Z side) =========
-  // Every wire exits YK04 perpendicularly +X into empty corridor X=0.20, turns +Z to its own lane,
-  // and enters STC #1~#5 strictly from the +Z side (ZERO crossings with YK04 or STC opposite pins!)
+  // YK04 (#3~#7) → STC8G1K08 (#1~#5, +Z side)
+  // Stagger the 90° offsets between the facing headers to keep the RF links parallel.
   {
     id: 'rf-d0-mcu',
     label: 'D0 前进信号: YK04(3) → STC8G1K08 P1.0(1)',
@@ -1191,12 +1226,8 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0x0891b2,
     pulseColor: 0xfde047,
-    baseHeight: 2.3,
-    routeXZ: [
-      [0.2, -0.84],
-      [0.2, 0.34],
-      [0.4, 0.34]
-    ],
+    baseHeight: 1.44,
+    routeXZ: [[0.68, 0.58], [0.40, 0.58]],
     getFlow: (st) => ({ direction: getDriveDir(st) === 1 ? 1 : 0, speed: 2.5 })
   },
   {
@@ -1209,12 +1240,8 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0x0891b2,
     pulseColor: 0xfb7185,
-    baseHeight: 2.41,
-    routeXZ: [
-      [0.2, -0.68],
-      [0.2, 0.46],
-      [0.6, 0.46]
-    ],
+    baseHeight: 1.44,
+    routeXZ: [[0.84, 0.48], [0.60, 0.48]],
     getFlow: (st) => ({ direction: getDriveDir(st) === -1 ? 1 : 0, speed: 2.5 })
   },
   {
@@ -1227,12 +1254,8 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0x06b6d4,
     pulseColor: 0x2dd4bf,
-    baseHeight: 2.52,
-    routeXZ: [
-      [0.2, -0.52],
-      [0.2, 0.58],
-      [0.8, 0.58]
-    ],
+    baseHeight: 1.44,
+    routeXZ: [[1.00, 0.38], [0.80, 0.38]],
     getFlow: (st) => ({ direction: getSteerDir(st) === -1 ? 1 : 0, speed: 2.5 })
   },
   {
@@ -1245,12 +1268,8 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0x06b6d4,
     pulseColor: 0xf472b6,
-    baseHeight: 2.63,
-    routeXZ: [
-      [0.2, -0.36],
-      [0.2, 0.7],
-      [1.0, 0.7]
-    ],
+    baseHeight: 1.44,
+    routeXZ: [[1.16, 0.28], [1.00, 0.28]],
     getFlow: (st) => ({ direction: getSteerDir(st) === 1 ? 1 : 0, speed: 2.5 })
   },
   {
@@ -1263,12 +1282,8 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0x0284c7,
     pulseColor: 0x38bdf8,
-    baseHeight: 2.74,
-    routeXZ: [
-      [0.2, -0.2],
-      [0.2, 0.82],
-      [1.2, 0.82]
-    ],
+    baseHeight: 1.44,
+    routeXZ: [[1.32, 0.18], [1.20, 0.18]],
     getFlow: (st) => {
       if (!st.powerOn) return { direction: 0, speed: 0 };
       const any = getDriveDir(st) !== 0 || getSteerDir(st) !== 0;
@@ -1276,10 +1291,9 @@ export const WIRE_SPECS: WireSpec[] = [
     }
   },
 
-  // ========= OVERHEAD LAYER 4: STC8G1K08 (#11~#16, -Z side) → L293D =========
-  // All 6 wires exit STC strictly toward -Z (never touching STC +Z pins!).
-  // Wires to L293D +Z pins (#1, #2, #7) cross cleanly through pin-free X=1.98 to +Z side!
-  // Wires to L293D -Z pins (#9, #10, #15) stay on -Z side and enter directly from -Z!
+  // STC8G1K08 (#11~#16, -Z side) → L293D
+  // Run the three rear-drive controls past the adjoining package ends.
+  // The steering controls remain on the outer side of both DIP packages.
   {
     id: 'ctrl-en12',
     label: 'PWM 驱动使能: STC P3.5(14) → L293D 1,2EN(1)',
@@ -1290,12 +1304,11 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0x9333ea,
     pulseColor: 0xe879f9,
-    baseHeight: 2.86,
+    baseHeight: 1.52,
     routeXZ: [
-      [0.8, -1.04],
-      [1.98, -1.04],
-      [1.98, 0.84],
-      [2.16, 0.84]
+      [0.80, -1.09],
+      [1.86, -1.09],
+      [1.86, 0.56]
     ],
     getFlow: (st) => ({ direction: getDriveDir(st) !== 0 ? 1 : 0, speed: 2.8 })
   },
@@ -1309,12 +1322,12 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0xa855f7,
     pulseColor: 0xfde047,
-    baseHeight: 2.97,
+    baseHeight: 1.66,
     routeXZ: [
-      [1.4, -1.16],
-      [1.98, -1.16],
-      [1.98, 0.98],
-      [2.36, 0.98]
+      [1.40, -0.93],
+      [1.99, -0.93],
+      [1.99, 0.68],
+      [2.36, 0.68]
     ],
     getFlow: (st) => ({ direction: getDriveDir(st) === 1 ? 1 : 0, speed: 2.4 })
   },
@@ -1328,12 +1341,12 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0xa855f7,
     pulseColor: 0xfb7185,
-    baseHeight: 3.08,
+    baseHeight: 1.78,
     routeXZ: [
-      [1.2, -1.28],
-      [1.98, -1.28],
-      [1.98, 1.12],
-      [3.36, 1.12]
+      [1.20, -1.03],
+      [2.12, -1.03],
+      [2.12, 0.79],
+      [3.36, 0.79]
     ],
     getFlow: (st) => ({ direction: getDriveDir(st) === -1 ? 1 : 0, speed: 2.4 })
   },
@@ -1347,10 +1360,10 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0x7c3aed,
     pulseColor: 0x38bdf8,
-    baseHeight: 2.42,
+    baseHeight: 1.50,
     routeXZ: [
-      [0.6, -1.42],
-      [3.56, -1.42]
+      [0.60, -1.21],
+      [3.56, -1.21]
     ],
     getFlow: (st) => ({ direction: getSteerDir(st) !== 0 ? 1 : 0, speed: 2.8 })
   },
@@ -1364,10 +1377,10 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0x8b5cf6,
     pulseColor: 0x2dd4bf,
-    baseHeight: 2.54,
+    baseHeight: 1.61,
     routeXZ: [
-      [1.0, -1.54],
-      [3.36, -1.54]
+      [1.00, -1.35],
+      [3.36, -1.35]
     ],
     getFlow: (st) => ({ direction: getSteerDir(st) === -1 ? 1 : 0, speed: 2.4 })
   },
@@ -1381,15 +1394,15 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0x8b5cf6,
     pulseColor: 0xf472b6,
-    baseHeight: 2.66,
+    baseHeight: 1.38,
     routeXZ: [
-      [0.4, -1.66],
-      [2.36, -1.66]
+      [0.40, -1.48],
+      [2.36, -1.48]
     ],
     getFlow: (st) => ({ direction: getSteerDir(st) === 1 ? 1 : 0, speed: 2.4 })
   },
 
-  // ========= OVERHEAD LAYER 5: MOTOR OUTPUTS + PROTECTION R1 / C3 / C4 =========
+  // MOTOR OUTPUTS + PROTECTION R1 / C3 / C4
   // L293D +Z pins: 1Y(3)=(2.56,0.56), 2Y(6)=(3.16,0.56) -> exit +Z cleanly, never cross L293D -Z pins!
   {
     id: 'drv-m-plus',
@@ -1401,12 +1414,12 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0xeab308,
     pulseColor: 0xfef08a,
-    baseHeight: 3.2,
+    baseHeight: 1.88,
     heavyGauge: true,
     routeXZ: [
-      [2.56, 1.32],
-      [-2.58, 1.32],
-      [-2.58, -0.24]
+      [2.56, 0.94],
+      [-2.61, 0.94],
+      [-2.61, -0.24]
     ],
     getFlow: (st) => {
       const d = getDriveDir(st);
@@ -1425,12 +1438,12 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0xca8a04,
     pulseColor: 0xfde047,
-    baseHeight: 3.34,
+    baseHeight: 2.00,
     heavyGauge: true,
     routeXZ: [
-      [3.16, 1.54],
-      [-2.42, 1.54],
-      [-2.42, 0.24]
+      [3.16, 1.09],
+      [-2.48, 1.09],
+      [-2.48, 0.24]
     ],
     getFlow: (st) => {
       const d = getDriveDir(st);
@@ -1450,10 +1463,7 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0xf59e0b,
     pulseColor: 0xfef08a,
-    baseHeight: 1.82,
-    routeXZ: [
-      [-2.82, -0.24]
-    ],
+    baseHeight: 1.74,
     getFlow: (st) => ({ direction: getDriveDir(st) !== 0 ? 1 : 0, speed: 1.2 })
   },
   {
@@ -1466,10 +1476,7 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0xf59e0b,
     pulseColor: 0xfef08a,
-    baseHeight: 1.82,
-    routeXZ: [
-      [-2.82, 0.24]
-    ],
+    baseHeight: 1.74,
     getFlow: (st) => ({ direction: getDriveDir(st) !== 0 ? -1 : 0, speed: 1.2 })
   },
   // L293D -Z pins: 3Y(11)=(3.16,-0.20) -> R1(1)=(3.22,-0.96), R1(2)=(3.90,-0.96) -> steerMotor:1=(3.97,-0.18)
@@ -1483,12 +1490,8 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0x14b8a6,
     pulseColor: 0x5eead4,
-    baseHeight: 2.18,
+    baseHeight: 1.46,
     heavyGauge: true,
-    routeXZ: [
-      [3.16, -0.7],
-      [3.22, -0.7]
-    ],
     getFlow: (st) => {
       const s = getSteerDir(st);
       if (s === -1) return { direction: 1, speed: 2.4, overridePulseColor: 0x5eead4 };
@@ -1506,12 +1509,8 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0x14b8a6,
     pulseColor: 0x5eead4,
-    baseHeight: 2.48,
+    baseHeight: 2.37,
     heavyGauge: true,
-    routeXZ: [
-      [3.9, -0.58],
-      [3.97, -0.58]
-    ],
     getFlow: (st) => {
       const s = getSteerDir(st);
       if (s === -1) return { direction: 1, speed: 2.4, overridePulseColor: 0x5eead4 };
@@ -1519,7 +1518,7 @@ export const WIRE_SPECS: WireSpec[] = [
       return { direction: 0, speed: 0 };
     }
   },
-  // L293D 4Y(14)=(2.56,-0.20) exits -Z to -0.52, travels +X past L293D to pin-free X=3.80, turns +Z to +0.52, enters S-(3.97,+0.18)!
+  // Bypass the DIP pins first, then enter the motor beside the suppression capacitor.
   {
     id: 'str-s-minus',
     label: '前轮转向负线: L293D 4Y(14) ↔ 130马达 S-',
@@ -1530,13 +1529,12 @@ export const WIRE_SPECS: WireSpec[] = [
     plane: 'above',
     color: 0x0d9488,
     pulseColor: 0x99f6e4,
-    baseHeight: 2.74,
+    baseHeight: 2.40,
     heavyGauge: true,
     routeXZ: [
-      [2.56, -0.52],
-      [3.8, -0.52],
-      [3.8, 0.52],
-      [3.97, 0.52]
+      [2.56, -0.47],
+      [3.76, -0.47],
+      [3.76, 0.18]
     ],
     getFlow: (st) => {
       const s = getSteerDir(st);
@@ -1557,9 +1555,6 @@ export const WIRE_SPECS: WireSpec[] = [
     color: 0x2dd4bf,
     pulseColor: 0x5eead4,
     baseHeight: 2.38,
-    routeXZ: [
-      [3.66, -0.18]
-    ],
     getFlow: (st) => ({ direction: getSteerDir(st) !== 0 ? 1 : 0, speed: 1.2 })
   },
   {
@@ -1573,9 +1568,93 @@ export const WIRE_SPECS: WireSpec[] = [
     color: 0x2dd4bf,
     pulseColor: 0x5eead4,
     baseHeight: 2.38,
-    routeXZ: [
-      [3.66, 0.18]
-    ],
     getFlow: (st) => ({ direction: getSteerDir(st) !== 0 ? -1 : 0, speed: 1.2 })
-  }
+  },
+  ...buildLampHarness()
 ];
+
+export function lampTerminalX(pin: number) {
+  return LAMP_CONNECTOR.x + (pin - 3.5) * LAMP_CONNECTOR.spacing;
+}
+
+export function lampAssemblyTerminal(end: number, side: number, pin: number) {
+  return { x: end * 5.02, z: side * (1.31 + (pin - 1) * 0.22) };
+}
+
+function buildLampHarness(): WireSpec[] {
+  const controllerPin = (pin: number) => ({ comp: 'lampController' as const, pin });
+  const feed: WireSpec = {
+    id: 'light-feed',
+    label: '开关后电源：C5 正极 → 车灯控制 VIN',
+    from: { comp: 'capMotor', pin: 1 },
+    to: controllerPin(1),
+    category: 'light',
+    kind: 'current',
+    plane: 'above',
+    color: 0xe75b60,
+    pulseColor: 0xfda4af,
+    baseHeight: 1.61,
+    getFlow: (state) => ({ direction: state.powerOn ? 1 : 0, speed: 0.75 })
+  };
+  const ground: WireSpec = {
+    ...feed,
+    id: 'light-ground',
+    label: '车灯控制 GND → 功率地',
+    from: controllerPin(2),
+    to: { comp: 'capMotor', pin: 2 },
+    plane: 'below',
+    color: 0x55728a,
+    pulseColor: 0xa8c7df,
+    baseHeight: 0.42,
+  };
+
+  const branches = LAMP_ASSEMBLIES.flatMap(({ id, label, end, side, turn }) => {
+    const front = end === 1;
+    const branch = (pin: number, channel?: LampChannel): WireSpec => {
+      const driver = channel ? LAMP_CHANNELS[channel] : null;
+      const modulePin = driver?.pin ?? 6;
+      const { z } = lampAssemblyTerminal(end, side, pin);
+      const lampPin = { comp: id, pin };
+      const frontLamp = { comp: side < 0 ? 'frontLeftLamps' : 'frontRightLamps' } as const;
+      let route: WireSpec['routeXZ'];
+      if (driver && front && side < 0) {
+        // Leave either side of the header before crossing in front of the steering axle.
+        const terminalX = lampTerminalX(modulePin);
+        route = channel === 'head'
+          ? [[terminalX, 1.31], [4.77, 1.31], [4.77, z]]
+          : [[terminalX, 1.72], [4.92, 1.72], [4.92, z]];
+      } else if (channel === 'head') {
+        route = [[lampTerminalX(modulePin), 1.84], [4.88, 1.84], [4.88, z]];
+      } else if (driver && !front) {
+        // Feed the rear turn lamp onward from the same-side front lamp's positive pin.
+        const lane = side * 2.03;
+        route = [[5.02, lane], [-5.02, lane]];
+      } else if (!driver && front && side < 0) {
+        route = [[lampTerminalX(modulePin), z]];
+      } else if (!driver && !front) {
+        const lane = side * 1.79;
+        route = [[-5.02, lane], [5.02, lane]];
+      }
+      return {
+        id: `light-${id}-${pin}`,
+        label: driver ? `${front ? driver.name + '输出' : '同侧前灯转向焊点'} → ${label}` : `${label} → ${front ? '灯控公共回流' : '同侧前灯接地焊点'}`,
+        from: driver ? (front ? controllerPin(modulePin) : { ...frontLamp, pin: 2 }) : lampPin,
+        to: driver ? lampPin : (front ? controllerPin(modulePin) : { ...frontLamp, pin: 3 }),
+        category: 'light',
+        kind: 'current',
+        plane: driver ? 'above' : 'below',
+        color: driver?.color ?? 0x55728a,
+        pulseColor: driver?.pulse ?? 0xa8c7df,
+        baseHeight: driver ? (front ? 1.18 : 1.25) : 0.43,
+        routeXZ: route,
+        getFlow: (state) => {
+          const on = channel ? isLampOn(state, channel) : isLampOn(state, turn) || (front && isLampOn(state, 'head'));
+          return { direction: on ? 1 : 0, speed: 1.4 };
+        }
+      };
+    };
+    // Each circuit follows its own longitudinal lane, then turns in toward the controller.
+    return front ? [branch(1, 'head'), branch(2, turn), branch(3)] : [branch(1, turn), branch(2)];
+  });
+  return [feed, ground, ...branches];
+}

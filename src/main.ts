@@ -1,17 +1,24 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import './style.css';
 import {
   COMPONENT_SPECS,
   ComponentId,
   ControlState,
+  LAMP_ASSEMBLIES,
+  LampChannel,
+  TURN_BLINK_HALF_PERIOD,
+  WireCategory,
   getDriveDir,
-  getSteerDir
+  getSteerDir,
+  isLampOn
 } from './circuit/circuitData';
 import { createCarChassis } from './scene/carChassis';
 import { createElectronicComponents, PinAnchor, pinKey } from './scene/components3d';
 import { createFlyingWires, WireEndpointInfo } from './scene/flyingWires';
 import { initSchematicModal } from './ui/schematicModal';
+import { perspectiveFrameDistance } from './simulator/cameraFraming';
 
 // ============================================================================
 // 1. Scene, Camera, Renderer, Lighting
@@ -20,12 +27,10 @@ const container = document.getElementById('canvas-container')!;
 const labelsLayer = document.getElementById('labels-layer')!;
 
 const scene = new THREE.Scene();
-scene.fog = new THREE.FogExp2(0x090d16, 0.022);
+scene.fog = new THREE.FogExp2(0x0a131d, 0.016);
 
-const camera = new THREE.PerspectiveCamera(44, window.innerWidth / window.innerHeight, 0.1, 120);
-const DEFAULT_CAM_POS = new THREE.Vector3(6.8, 7.6, 11.4);
-const DEFAULT_CAM_TARGET = new THREE.Vector3(0.0, 1.9, 0.0);
-camera.position.copy(DEFAULT_CAM_POS);
+const camera = new THREE.PerspectiveCamera(41, window.innerWidth / window.innerHeight, 0.1, 120);
+camera.position.set(6, 9, 14);
 
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -33,26 +38,32 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.18;
+renderer.toneMappingExposure = 1.06;
 container.appendChild(renderer.domElement);
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.07;
-controls.target.copy(DEFAULT_CAM_TARGET);
+controls.target.set(0, 1.9, 0);
 controls.minDistance = 4.5;
-controls.maxDistance = 26;
+controls.maxDistance = 44;
 controls.maxPolarAngle = Math.PI * 0.78; // Allow orbiting below chassis to inspect underside GND wires
 
-// Studio 3-point + hemisphere lighting
-const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.85);
+// Softbox reflections give machined metal, brushed cans, and rubber distinct finishes.
+const room = new RoomEnvironment();
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(room, 0.05).texture;
+scene.environmentIntensity = 0.56;
+room.dispose();
+pmrem.dispose();
+
+const hemiLight = new THREE.HemisphereLight(0xe4f4ff, 0x52647a, 0.9);
 scene.add(hemiLight);
 
-const keyLight = new THREE.DirectionalLight(0xffffff, 1.55);
+const keyLight = new THREE.DirectionalLight(0xf7fbff, 1.95);
 keyLight.position.set(9, 15, 10);
 keyLight.castShadow = true;
-keyLight.shadow.mapSize.width = 2048;
-keyLight.shadow.mapSize.height = 2048;
+keyLight.shadow.mapSize.set(1024, 1024);
 keyLight.shadow.camera.near = 2;
 keyLight.shadow.camera.far = 36;
 keyLight.shadow.camera.left = -9;
@@ -62,30 +73,42 @@ keyLight.shadow.camera.bottom = -9;
 keyLight.shadow.bias = -0.0005;
 scene.add(keyLight);
 
-const fillLight = new THREE.DirectionalLight(0x7dd3fc, 0.72);
+const fillLight = new THREE.DirectionalLight(0x88ccf4, 0.56);
 fillLight.position.set(-10, 8, -8);
 scene.add(fillLight);
 
-const rimLight = new THREE.PointLight(0x38bdf8, 0.9, 25);
-rimLight.position.set(0, 7.5, -5);
+const rimLight = new THREE.DirectionalLight(0x9eeeff, 0.85);
+rimLight.position.set(1, 5, -9);
 scene.add(rimLight);
 
 // Lab floor grid + soft shadow receiver (FrontSide only so looking from underneath is unobstructed!)
-const floorGeo = new THREE.CircleGeometry(24, 64);
+const floorGeo = new THREE.PlaneGeometry(120, 120);
 const floorMat = new THREE.MeshStandardMaterial({
-  color: 0x0b1220,
+  color: 0x0d1926,
   roughness: 0.9,
   metalness: 0.1,
   side: THREE.FrontSide
 });
 const floor = new THREE.Mesh(floorGeo, floorMat);
 floor.rotation.x = -Math.PI / 2;
+floor.position.y = -0.012;
 floor.receiveShadow = true;
 scene.add(floor);
 
-const grid = new THREE.GridHelper(28, 28, 0x1e3a5f, 0x132036);
+const grid = new THREE.GridHelper(26, 26, 0x28435a, 0x1b2e40);
 grid.position.y = 0.005;
 scene.add(grid);
+
+const stageCorners: number[] = [];
+for (const x of [-6.6, 6.6]) {
+  for (const z of [-4.25, 4.25]) {
+    stageCorners.push(x, 0.013, z, x - Math.sign(x) * 0.72, 0.013, z, x, 0.013, z, x, 0.013, z - Math.sign(z) * 0.72);
+  }
+}
+const stageGeometry = new THREE.BufferGeometry();
+stageGeometry.setAttribute('position', new THREE.Float32BufferAttribute(stageCorners, 3));
+const stageOutline = new THREE.LineSegments(stageGeometry, new THREE.LineBasicMaterial({ color: 0x4e9bac }));
+scene.add(stageOutline);
 
 // Subtle front/rear orientation markers on the studio floor
 function createFloorDirectionArrow(x: number, text: string, color: string) {
@@ -93,24 +116,23 @@ function createFloorDirectionArrow(x: number, text: string, color: string) {
   canvas.width = 256;
   canvas.height = 64;
   const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = 'rgba(0,0,0,0)';
-  ctx.fillRect(0, 0, 256, 64);
   ctx.fillStyle = color;
-  ctx.font = 'bold 28px sans-serif';
+  ctx.font = 'bold 27px monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(text, 128, 32);
   const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
   const plane = new THREE.Mesh(
-    new THREE.PlaneGeometry(3.2, 0.8),
+    new THREE.PlaneGeometry(2.35, 0.59),
     new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false })
   );
   plane.rotation.x = -Math.PI / 2;
   plane.position.set(x, 0.02, 4.35);
   scene.add(plane);
 }
-createFloorDirectionArrow(4.5, '车头 FRONT ▶', '#38bdf8');
-createFloorDirectionArrow(-4.5, '◀ 车尾 REAR', '#94a3b8');
+createFloorDirectionArrow(5.05, '车头 →', '#85dceb');
+createFloorDirectionArrow(-5.05, '← 车尾', '#829fb3');
 
 // ============================================================================
 // 2. Build RC Car Chassis, Electronic Components & Non-Crossing Flying Wires
@@ -124,32 +146,172 @@ scene.add(componentsRig.root);
 const flyingWires = createFlyingWires(componentsRig.pinRegistry);
 scene.add(flyingWires.root);
 
+const viewDirections = {
+  overview: new THREE.Vector3(0.46, 0.75, 1).normalize(),
+  top: new THREE.Vector3(0, 1, 0.003).normalize(),
+  under: new THREE.Vector3(0.3, -0.84, 1).normalize(),
+  differential: new THREE.Vector3(-0.46, 0.92, -0.59).normalize()
+};
+type CameraView = keyof typeof viewDirections;
+const viewButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-camera-view]'));
+const legendButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-wire-category]'));
+const header = document.querySelector<HTMLElement>('.hud-header')!;
+const legend = document.querySelector<HTMLElement>('.hud-legend')!;
+const controlPad = document.querySelector<HTMLElement>('.wasd-panel')!;
+const differentialTelemetry = document.getElementById('differential-telemetry')!;
+const bounds = new THREE.Box3().setFromObject(chassis.root).expandByObject(componentsRig.root).expandByObject(flyingWires.root);
+const viewTarget = bounds.getCenter(new THREE.Vector3());
+const differentialTarget = chassis.rearDifferential.root.position.clone().add(new THREE.Vector3(0.19, 0, 0));
+const differentialBounds = new THREE.Box3().setFromCenterAndSize(differentialTarget, new THREE.Vector3(2.15, 1.18, 2.32));
+const framingCamera = new THREE.PerspectiveCamera();
+let activeView: CameraView | null = 'overview';
+let focusedWireCategory: WireCategory | null = null;
+let framingView = false;
+const defaultOrbitMinDistance = controls.minDistance;
+
+function focusWireCategory(category: WireCategory | null) {
+  focusedWireCategory = category;
+  for (const button of legendButtons) button.setAttribute('aria-pressed', String(button.dataset.wireCategory === category));
+}
+
+for (const button of legendButtons) {
+  button.addEventListener('click', () => {
+    const category = button.dataset.wireCategory as WireCategory;
+    focusWireCategory(focusedWireCategory === category ? null : category);
+  });
+}
+
+function frameCamera(view: CameraView) {
+  const direction = viewDirections[view];
+  const isDifferential = view === 'differential';
+  const target = isDifferential ? differentialTarget : viewTarget;
+  const distance = perspectiveFrameDistance(isDifferential ? differentialBounds : bounds, target, direction, framingCamera);
+  framingView = true;
+  controls.enableDamping = false;
+  controls.update();
+  camera.position.copy(target).addScaledVector(direction, distance);
+  controls.target.copy(target);
+  controls.minDistance = isDifferential ? 1.55 : defaultOrbitMinDistance;
+  controls.maxDistance = Math.max(44, distance * 1.4);
+  controls.update();
+  controls.enableDamping = true;
+  framingView = false;
+}
+
+function refreshViewButtons() {
+  for (const button of viewButtons) button.setAttribute('aria-pressed', String(button.dataset.cameraView === activeView));
+}
+
+for (const button of viewButtons) {
+  button.addEventListener('click', () => {
+    activeView = button.dataset.cameraView as CameraView;
+    differentialTelemetry.hidden = activeView !== 'differential';
+    if (activeView === 'differential' && chassis.isShellVisible()) toggleShell(false);
+    frameCamera(activeView);
+    refreshViewButtons();
+  });
+}
+controls.addEventListener('change', () => {
+  if (framingView || activeView === null) return;
+  activeView = null;
+  refreshViewButtons();
+});
+
+function resizeScene() {
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  const headerBottom = Math.ceil(header.getBoundingClientRect().bottom);
+  const padRect = controlPad.getBoundingClientRect();
+  document.documentElement.style.setProperty('--hud-top', `${headerBottom + 12}px`);
+  document.documentElement.style.setProperty('--controls-clearance', `${Math.ceil(height - padRect.top + 8)}px`);
+
+  // Frame inside the canvas area left visible by the interface panels.
+  const compact = width <= 760;
+  const left = compact ? 10 : legend.getBoundingClientRect().right + 16;
+  const right = !compact && width <= 1100 ? padRect.left - 9 : width - 24;
+  const top = Math.min(headerBottom + 35, height * 0.34);
+  const bottom = height - Math.min(72, height * 0.12);
+  const availableHeight = bottom - top;
+  framingCamera.zoom = 0.84;
+  framingCamera.aspect = (right - left) / availableHeight;
+  framingCamera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(
+    Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * availableHeight / height
+  ));
+  camera.setViewOffset(width, height, (width - left - right) / 2, (height - top - bottom) / 2, width, height);
+  renderer.setSize(width, height);
+  if (activeView) frameCamera(activeView);
+}
+
 const audit = flyingWires.getCrossingAudit();
-console.info(`[FlyingWires] Routed ${audit.totalWires} overhead wires, same-layer crossings: ${audit.sameLayerCrossings}`);
+console.info(`[FlyingWires] Routed ${audit.totalWires} wires, same-layer crossings: ${audit.sameLayerCrossings}`);
 
 // ============================================================================
 // 3. Control State (WASD + Power Switch)
 // ============================================================================
-const controlState: ControlState = {
+let controlState: Readonly<ControlState> = {
   powerOn: true,
+  headlights: false,
+  indicator: null,
+  blinkOn: false,
   w: false,
   s: false,
   a: false,
   d: false
 };
 
-const keyButtons: Record<'w' | 'a' | 's' | 'd', HTMLButtonElement> = {
+type DriveKey = 'w' | 'a' | 's' | 'd';
+const driveKeys = ['w', 'a', 's', 'd'] as const;
+const oppositeKey: Record<DriveKey, DriveKey> = { w: 's', s: 'w', a: 'd', d: 'a' };
+const keyButtons: Record<DriveKey, HTMLButtonElement> = {
   w: document.getElementById('key-w') as HTMLButtonElement,
   a: document.getElementById('key-a') as HTMLButtonElement,
   s: document.getElementById('key-s') as HTMLButtonElement,
   d: document.getElementById('key-d') as HTMLButtonElement
 };
 const latchCheckbox = document.getElementById('chk-latch') as HTMLInputElement;
+const lampButtons = document.querySelectorAll<HTMLButtonElement>('[data-lamp]');
+const lampShortcuts: Partial<Record<string, LampChannel>> = { KeyH: 'head', KeyQ: 'left', KeyE: 'right' };
+let blinkStartedAt = 0;
+
+function syncLampOutputs() {
+  componentsRig.updateLamps(controlState);
+  for (const button of lampButtons) {
+    button.dataset.lit = String(isLampOn(controlState, button.dataset.lamp as LampChannel));
+  }
+  schematicCtrl.updateLampState(controlState);
+}
+
+function syncLampControls() {
+  for (const button of lampButtons) {
+    const channel = button.dataset.lamp;
+    const selected = channel === 'head' ? controlState.headlights : controlState.indicator === channel;
+    button.disabled = !controlState.powerOn;
+    button.setAttribute('aria-pressed', String(selected));
+  }
+  syncLampOutputs();
+}
+
+function toggleLamp(channel: LampChannel) {
+  if (!controlState.powerOn) return;
+  if (channel === 'head') {
+    controlState = { ...controlState, headlights: !controlState.headlights };
+  } else {
+    const indicator = controlState.indicator === channel ? null : channel;
+    blinkStartedAt = performance.now();
+    controlState = { ...controlState, indicator, blinkOn: indicator !== null };
+  }
+  syncLampControls();
+  refreshLampInspectorReadings();
+}
+
+for (const button of lampButtons) {
+  button.addEventListener('click', () => toggleLamp(button.dataset.lamp as LampChannel));
+}
 
 function syncKeycapUI() {
-  (['w', 'a', 's', 'd'] as const).forEach((k) => {
+  for (const k of driveKeys) {
     keyButtons[k].classList.toggle('pressed', controlState[k]);
-  });
+  }
   updateTelemetryUI();
   if (selectedComponent) {
     renderPinoutCardBody(selectedComponent);
@@ -158,14 +320,14 @@ function syncKeycapUI() {
   syncVisualHighlights();
 }
 
-function setKeyState(key: 'w' | 'a' | 's' | 'd', pressed: boolean) {
-  if (controlState[key] === pressed) return;
-  controlState[key] = pressed;
+function setDriveKeys(next: Record<DriveKey, boolean>) {
+  if (driveKeys.every((key) => controlState[key] === next[key])) return;
+  controlState = { ...controlState, w: next.w, a: next.a, s: next.s, d: next.d };
   syncKeycapUI();
 }
 
 // Keyboard listeners (W/A/S/D + Arrow keys)
-const KEY_MAP: Record<string, 'w' | 'a' | 's' | 'd'> = {
+const KEY_MAP: Partial<Record<string, DriveKey>> = {
   KeyW: 'w',
   ArrowUp: 'w',
   KeyS: 's',
@@ -175,6 +337,27 @@ const KEY_MAP: Record<string, 'w' | 'a' | 's' | 'd'> = {
   KeyD: 'd',
   ArrowRight: 'd'
 };
+const heldKeyboard = new Map<string, DriveKey>();
+const heldPointers = new Map<number, DriveKey>();
+
+function syncHeldDriveKeys() {
+  const next = { w: false, a: false, s: false, d: false };
+  for (const key of heldKeyboard.values()) next[key] = true;
+  for (const key of heldPointers.values()) next[key] = true;
+  setDriveKeys(next);
+}
+
+function clearHeldDriveKeys() {
+  heldKeyboard.clear();
+  heldPointers.clear();
+  syncHeldDriveKeys();
+}
+
+function toggleDriveKey(key: DriveKey) {
+  const next = { ...controlState, [key]: !controlState[key] };
+  if (next[key]) next[oppositeKey[key]] = false;
+  setDriveKeys(next);
+}
 
 window.addEventListener('keydown', (e) => {
   if (e.code === 'Escape') {
@@ -186,88 +369,63 @@ window.addEventListener('keydown', (e) => {
       bomModal.classList.add('hidden');
       return;
     }
+    focusWireCategory(null);
     clearAllSelections();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey ||
+      (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.matches('input:not([type="checkbox"]), textarea, select')))) return;
+  const lamp = lampShortcuts[e.code];
+  if (lamp) {
+    e.preventDefault();
+    if (!e.repeat) toggleLamp(lamp);
     return;
   }
   const mapped = KEY_MAP[e.code];
   if (!mapped) return;
-  if (e.repeat) return;
   e.preventDefault();
-  if (latchCheckbox.checked) {
-    // Latch toggle mode: tap toggles the key, mutually exclusive for W/S and A/D
-    const next = !controlState[mapped];
-    if (next) {
-      if (mapped === 'w') controlState.s = false;
-      if (mapped === 's') controlState.w = false;
-      if (mapped === 'a') controlState.d = false;
-      if (mapped === 'd') controlState.a = false;
-    }
-    controlState[mapped] = next;
-    syncKeycapUI();
-  } else {
-    setKeyState(mapped, true);
+  if (e.repeat) return;
+  if (latchCheckbox.checked) toggleDriveKey(mapped);
+  else {
+    heldKeyboard.set(e.code, mapped);
+    syncHeldDriveKeys();
   }
 });
 
 window.addEventListener('keyup', (e) => {
-  const mapped = KEY_MAP[e.code];
-  if (!mapped) return;
-  if (latchCheckbox.checked) return;
-  setKeyState(mapped, false);
+  if (heldKeyboard.delete(e.code)) syncHeldDriveKeys();
 });
 
 window.addEventListener('blur', () => {
-  if (!latchCheckbox.checked) {
-    controlState.w = false;
-    controlState.a = false;
-    controlState.s = false;
-    controlState.d = false;
-    syncKeycapUI();
-  }
+  if (!latchCheckbox.checked) clearHeldDriveKeys();
 });
 
 // Mouse / touch interaction on on-screen WASD keycaps
-(['w', 'a', 's', 'd'] as const).forEach((k) => {
+for (const k of driveKeys) {
   const btn = keyButtons[k];
   btn.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
     e.preventDefault();
-    if (latchCheckbox.checked) {
-      const next = !controlState[k];
-      if (next) {
-        if (k === 'w') controlState.s = false;
-        if (k === 's') controlState.w = false;
-        if (k === 'a') controlState.d = false;
-        if (k === 'd') controlState.a = false;
-      }
-      controlState[k] = next;
-      syncKeycapUI();
-    } else {
+    if (latchCheckbox.checked) toggleDriveKey(k);
+    else {
       btn.setPointerCapture(e.pointerId);
-      setKeyState(k, true);
+      heldPointers.set(e.pointerId, k);
+      syncHeldDriveKeys();
     }
   });
 
-  const release = () => {
-    if (!latchCheckbox.checked) {
-      setKeyState(k, false);
-    }
+  const release = (e: PointerEvent) => {
+    if (heldPointers.delete(e.pointerId)) syncHeldDriveKeys();
   };
   btn.addEventListener('pointerup', release);
   btn.addEventListener('pointercancel', release);
-});
+  btn.addEventListener('lostpointercapture', release);
+}
 
-latchCheckbox.addEventListener('change', () => {
-  if (!latchCheckbox.checked) {
-    controlState.w = false;
-    controlState.a = false;
-    controlState.s = false;
-    controlState.d = false;
-    syncKeycapUI();
-  }
-});
+latchCheckbox.addEventListener('change', clearHeldDriveKeys);
 
 // ============================================================================
-// 4. Header Buttons (Power, Shell, Labels, Reset Camera)
+// 4. Header Buttons (Power, Shell, Labels)
 // ============================================================================
 const btnSchematic = document.getElementById('btn-schematic') as HTMLButtonElement;
 const schematicStatusText = document.getElementById('schematic-status-text')!;
@@ -281,12 +439,14 @@ const btnShell = document.getElementById('btn-shell') as HTMLButtonElement;
 const shellStatusText = document.getElementById('shell-status-text')!;
 const btnLabels = document.getElementById('btn-labels') as HTMLButtonElement;
 const labelsStatusText = document.getElementById('labels-status-text')!;
-const btnResetCam = document.getElementById('btn-reset-cam') as HTMLButtonElement;
 
 let showComponentBadges = true;
 
 function togglePower() {
-  controlState.powerOn = !controlState.powerOn;
+  const powerOn = !controlState.powerOn;
+  blinkStartedAt = performance.now();
+  controlState = { ...controlState, powerOn, blinkOn: powerOn && controlState.indicator !== null };
+  syncLampControls();
   btnPower.classList.toggle('active', controlState.powerOn);
   btnPower.classList.toggle('off', !controlState.powerOn);
   powerStatusText.textContent = controlState.powerOn ? 'ON (7.4V)' : 'OFF (已断电)';
@@ -300,8 +460,8 @@ function toggleShell(force?: boolean) {
   const next = force !== undefined ? force : !chassis.isShellVisible();
   chassis.setShellVisible(next);
   shellStatusText.textContent = next ? '半透明显示' : '已隐藏';
-  btnShell.classList.toggle('active', !next);
-  shellHintEl.style.display = next ? 'block' : 'none';
+  btnShell.classList.toggle('active', next);
+  btnShell.setAttribute('aria-pressed', String(next));
 }
 
 btnPower.addEventListener('click', togglePower);
@@ -309,13 +469,21 @@ btnShell.addEventListener('click', () => toggleShell());
 btnLabels.addEventListener('click', () => {
   showComponentBadges = !showComponentBadges;
   btnLabels.classList.toggle('active', showComponentBadges);
+  btnLabels.setAttribute('aria-pressed', String(showComponentBadges));
   labelsStatusText.textContent = showComponentBadges ? '开启' : '隐藏';
 });
-btnResetCam.addEventListener('click', () => {
-  camera.position.copy(DEFAULT_CAM_POS);
-  controls.target.copy(DEFAULT_CAM_TARGET);
+
+function focusComponentView(id: ComponentId) {
+  if (chassis.isShellVisible()) toggleShell(false);
+  activeView = null;
+  differentialTelemetry.hidden = true;
+  controls.minDistance = defaultOrbitMinDistance;
+  refreshViewButtons();
+  const anchor = componentsRig.components[id].labelAnchor;
+  controls.target.set(anchor.x, Math.max(1.2, anchor.y - 0.5), anchor.z);
   controls.update();
-});
+  selectComponent(id);
+}
 
 // Populate beginner-friendly BOM modal table
 (Object.keys(COMPONENT_SPECS) as ComponentId[]).forEach((id) => {
@@ -331,30 +499,21 @@ btnResetCam.addEventListener('click', () => {
   `;
   tr.addEventListener('click', () => {
     bomModal.classList.add('hidden');
-    if (chassis.isShellVisible()) toggleShell(false);
-    const anchor = componentsRig.components[id].labelAnchor;
-    controls.target.set(anchor.x, Math.max(1.2, anchor.y - 0.5), anchor.z);
-    controls.update();
-    selectComponent(id);
+    focusComponentView(id);
   });
   bomTbody.appendChild(tr);
 });
 
 // Initialize interactive 2D circuit schematic switch & modal
 const schematicCtrl = initSchematicModal(
-  (compId) => {
-    if (chassis.isShellVisible()) toggleShell(false);
-    const anchor = componentsRig.components[compId].labelAnchor;
-    controls.target.set(anchor.x, Math.max(1.2, anchor.y - 0.5), anchor.z);
-    controls.update();
-    selectComponent(compId);
-  },
+  focusComponentView,
   (open) => {
     btnSchematic.classList.toggle('active', open);
     schematicStatusText.textContent = open ? '已打开' : '关闭';
   }
 );
 schematicCtrl.updateLiveState(controlState);
+syncLampControls();
 
 btnSchematic.addEventListener('click', () => {
   bomModal.classList.add('hidden');
@@ -378,6 +537,7 @@ bomModal.addEventListener('click', (e) => {
 const stateDriveEl = document.getElementById('state-drive')!;
 const stateSteerEl = document.getElementById('state-steer')!;
 const stateLogicEl = document.getElementById('state-logic')!;
+const rearSpeedEl = document.getElementById('state-rear-speed')!;
 const signalFlowEl = document.getElementById('signal-flow-text')!;
 
 function updateTelemetryUI() {
@@ -388,7 +548,7 @@ function updateTelemetryUI() {
     stateSteerEl.className = 't-val off';
     stateLogicEl.textContent = '0V (SW1 断开)';
     stateLogicEl.className = 't-val off';
-    signalFlowEl.textContent = '电源总开关 SW1 处于 OFF 状态：电池主干路已断开，无电流与控制信号传输。点击开关或右上角按钮恢复通电。';
+    signalFlowEl.textContent = '总开关 SW1 已断开。点击电源按钮恢复通电。';
     return;
   }
 
@@ -433,7 +593,7 @@ function updateTelemetryUI() {
   }
 
   if (chains.length === 0) {
-    signalFlowEl.textContent = '通电待机：7.4V → KCD1 船型开关 → C1/LM7805/C2 稳压滤波输出 +5V 给 YK04、STC8G1K08 与 L293D；GND 走底盘下方（L293D 功率地独立直回 BAT-）。按下 W/A/S/D 演示控制与电流流向。';
+    signalFlowEl.textContent = '按方向键或 W/A/S/D 查看从无线接收到电机的信号与电流。';
   } else {
     signalFlowEl.textContent = chains.join(' ｜ ');
   }
@@ -444,20 +604,28 @@ updateTelemetryUI();
 // ============================================================================
 // 6. 3D Projected Labels, Pin Callouts & Floating Pinout Inspector Card
 // ============================================================================
-const compBadgeEls = new Map<ComponentId, HTMLDivElement>();
+const compBadgeEls = new Map<ComponentId, HTMLButtonElement>();
+const overviewBadges: Partial<Record<ComponentId, string>> = {
+  battery: '电池', receiver: 'YK04', mcu: 'STC8G',
+  driver: 'L293D', driveMotor: '驱动电机', steerMotor: '转向电机'
+};
 (Object.keys(COMPONENT_SPECS) as ComponentId[]).forEach((id) => {
   const spec = COMPONENT_SPECS[id];
-  const el = document.createElement('div');
+  const el = document.createElement('button');
+  el.type = 'button';
   el.className = 'comp-badge';
-  el.innerHTML = `${spec.shortLabel}<span class="badge-sub">${spec.pins.length}P</span>`;
+  el.textContent = overviewBadges[id] ?? spec.shortLabel;
+  el.dataset.component = id;
+  el.addEventListener('click', () => selectComponent(id));
+  el.addEventListener('pointerleave', () => {
+    if (hoverBadgeComp === id) {
+      hoverBadgeComp = null;
+      syncVisualHighlights();
+    }
+  });
   labelsLayer.appendChild(el);
   compBadgeEls.set(id, el);
 });
-
-const shellHintEl = document.createElement('div');
-shellHintEl.className = 'shell-hint-tag';
-shellHintEl.textContent = '半透明车壳 · 点击可隐藏';
-labelsLayer.appendChild(shellHintEl);
 
 const driveMotorTagEl = document.createElement('div');
 driveMotorTagEl.className = 'motor-tag fwd';
@@ -504,26 +672,16 @@ function renderWireCardBody(wireId: string): WireEndpointInfo | null {
 
   wcTitle.textContent = info.spec.label;
   wcKind.textContent =
-    info.spec.plane === 'below'
+    info.spec.category === 'light'
+      ? '车灯线束'
+      : info.spec.plane === 'below'
       ? '⬇ 底盘下方 GND 线'
       : info.spec.kind === 'current'
         ? '⚡ 上方电源/驱动线'
         : '📡 上方控制信号线';
 
   const flow = info.spec.getFlow(controlState);
-  let flowText = '⏸ 当前待机 / 无电流或信号通过';
-  let flowColor = '#94a3b8';
-  if (flow.direction === 1) {
-    flowText =
-      info.spec.kind === 'current'
-        ? '⬇ 当前电流方向：端点 A ━━▶ 端点 B'
-        : '⬇ 当前控制信号：端点 A ━━▶ 端点 B';
-    flowColor = '#fde047';
-  } else if (flow.direction === -1) {
-    flowText = '⬆ 当前电流方向（反向）：端点 B ━━▶ 端点 A';
-    flowColor = '#fda4af';
-  }
-
+  const { text: flowText, color: flowColor } = wireFlowLabel(info, flow.direction);
   wcBody.innerHTML = `
     <div class="wc-ep ep-a">
       <span class="wc-ep-tag">端点 A</span>
@@ -532,7 +690,7 @@ function renderWireCardBody(wireId: string): WireEndpointInfo | null {
         <div class="wc-ep-role">${pinA?.role ?? ''}</div>
       </div>
     </div>
-    <div class="wc-flow" style="color:${flowColor}">${flowText}</div>
+    <div class="wc-flow" data-flow-wire="${wireId}" style="color:${flowColor}">${flowText}</div>
     <div class="wc-ep ep-b">
       <span class="wc-ep-tag">端点 B</span>
       <div>
@@ -546,6 +704,45 @@ function renderWireCardBody(wireId: string): WireEndpointInfo | null {
   addEndpointBadge(info.fromPin, 'A', 'ep-a', 0);
   addEndpointBadge(info.toPin, 'B', 'ep-b', 0);
   return info;
+}
+
+function wireFlowLabel(info: WireEndpointInfo, direction: -1 | 0 | 1) {
+  let flowText = '⏸ 当前待机 / 无电流或信号通过';
+  let flowColor = '#94a3b8';
+  if (direction === 1) {
+    flowText =
+      info.spec.kind === 'current'
+        ? '⬇ 当前电流方向：端点 A ━━▶ 端点 B'
+        : '⬇ 当前控制信号：端点 A ━━▶ 端点 B';
+    flowColor = '#fde047';
+  } else if (direction === -1) {
+    flowText = '⬆ 当前电流方向（反向）：端点 B ━━▶ 端点 A';
+    flowColor = '#fda4af';
+  }
+
+  return { text: flowText, color: flowColor };
+}
+
+function refreshLampInspectorReadings() {
+  const updatePinReading = (cell: HTMLElement) => {
+    const anchor = componentsRig.pinRegistry.get(cell.dataset.livePin!);
+    if (!anchor || (anchor.compId !== 'lampController' && !LAMP_ASSEMBLIES.some((lamp) => lamp.id === anchor.compId))) return;
+    const pin = COMPONENT_SPECS[anchor.compId].pins.find((spec) => spec.num === anchor.pinNum);
+    if (!pin) return;
+    const live = pin.getLiveState(controlState);
+    cell.className = live.cssClass;
+    cell.textContent = cell.tagName === 'SPAN' ? `(${live.text})` : live.text;
+  };
+  if (selectedComponent) pcTbody.querySelectorAll<HTMLElement>('[data-live-pin]').forEach(updatePinReading);
+  if (wireCard.classList.contains('hidden')) return;
+  wcBody.querySelectorAll<HTMLElement>('[data-live-pin]').forEach(updatePinReading);
+  const wireReading = wcBody.querySelector<HTMLElement>('[data-flow-wire]');
+  const wire = wireReading && flyingWires.getWireInfo(wireReading.dataset.flowWire!);
+  if (wireReading && wire?.spec.category === 'light') {
+    const { text, color } = wireFlowLabel(wire, wire.spec.getFlow(controlState).direction);
+    wireReading.textContent = text;
+    wireReading.style.color = color;
+  }
 }
 
 function renderPinInspectCard(pKey: string) {
@@ -568,7 +765,7 @@ function renderPinInspectCard(pKey: string) {
     `<div class="wc-ep ep-a">
       <span class="wc-ep-tag">本脚</span>
       <div>
-        <div class="wc-ep-name">#${anchor.pinNum} ${anchor.pinName} <span class="${live?.cssClass ?? ''}">(${live?.text ?? ''})</span></div>
+        <div class="wc-ep-name">#${anchor.pinNum} ${anchor.pinName} <span data-live-pin="${pKey}" class="${live?.cssClass ?? ''}">(${live?.text ?? ''})</span></div>
         <div class="wc-ep-role">${pinSpec?.role ?? ''}</div>
       </div>
     </div>`
@@ -676,7 +873,8 @@ const pcTbody = document.getElementById('pc-tbody')!;
 type PinGroupFilter = 'all' | 'power' | 'input' | 'output';
 
 function classifyWireForComponent(w: WireEndpointInfo, compId: ComponentId): 'power' | 'input' | 'output' {
-  if (w.spec.category === 'gnd' || w.spec.category === 'vbat' || w.spec.category === 'v5') {
+  if (w.spec.plane === 'below' || w.spec.category === 'vbat' || w.spec.category === 'v5' ||
+      (w.spec.category === 'light' && w.spec.to.comp === 'lampController')) {
     return 'power';
   }
   if (w.spec.kind === 'signal') {
@@ -779,7 +977,7 @@ function renderPinoutCardBody(compId: ComponentId) {
       <td>${pin.num}</td>
       <td>${pin.name}</td>
       <td>${pin.role}</td>
-      <td class="${live.cssClass}">${live.text}</td>
+      <td data-live-pin="${pKey}" class="${live.cssClass}">${live.text}</td>
     `;
 
     // Hovering a table row immediately isolates that pin's wire(s) & full 3D endpoint names!
@@ -830,6 +1028,8 @@ let activeHighlightedWireIds: Set<string> | null = null;
 let pointerDownPos = { x: 0, y: 0 };
 let isDraggingOrbit = false;
 let lastPointerClient = { x: 0, y: 0 };
+const pendingHover = new THREE.Vector2();
+let hoverPending = false;
 
 const allComponentHitMeshes: THREE.Object3D[] = [];
 (Object.keys(componentsRig.components) as ComponentId[]).forEach((id) => {
@@ -1022,33 +1222,41 @@ function selectComponent(compId: ComponentId) {
   syncVisualHighlights();
 }
 
+function pickSceneTarget(clientX: number, clientY: number) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointerNDC.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
+  raycaster.setFromCamera(pointerNDC, camera);
+
+  const pin = raycaster.intersectObjects(componentsRig.pinHitMeshes, false)[0];
+  const wire = raycaster.intersectObjects(flyingWires.hitMeshes, false)[0];
+  const component = raycaster.intersectObjects(allComponentHitMeshes, false)[0];
+  if (!pin && !wire && !component) return null;
+
+  // Allow inspection through the shell while accounting for the solid chassis.
+  raycaster.far = Math.max(pin?.distance ?? 0, wire?.distance ?? 0, component?.distance ?? 0);
+  const chassisDistance = raycaster.intersectObjects(chassis.opaqueMeshes, false)[0]?.distance ?? Infinity;
+  raycaster.far = Infinity;
+  const bodyDistance = component?.distance ?? Infinity;
+
+  // Keep generous pin hitboxes from stealing clicks through a component body.
+  if (pin && pin.distance <= chassisDistance && pin.distance <= Math.min(wire?.distance ?? Infinity, bodyDistance) + 0.12) {
+    return { kind: 'pin', key: pin.object.userData.pinKey as string } as const;
+  }
+  if (wire && wire.distance <= chassisDistance && wire.distance <= bodyDistance + 0.07) {
+    return { kind: 'wire', key: wire.object.userData.wireId as string } as const;
+  }
+  return component && bodyDistance <= chassisDistance
+    ? { kind: 'component', key: component.object.userData.componentId as ComponentId } as const
+    : null;
+}
+
 function updateHover(clientX: number, clientY: number) {
   if (isDraggingOrbit) return;
   lastPointerClient = { x: clientX, y: clientY };
-  const rect = renderer.domElement.getBoundingClientRect();
-  pointerNDC.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-  pointerNDC.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-
-  raycaster.setFromCamera(pointerNDC, camera);
-  const pinHits = raycaster.intersectObjects(componentsRig.pinHitMeshes, false);
-  const wireHits = raycaster.intersectObjects(flyingWires.hitMeshes, false);
-  const compHits = raycaster.intersectObjects(allComponentHitMeshes, false);
-
-  const pinDist = pinHits.length > 0 ? pinHits[0].distance : Infinity;
-  const wireDist = wireHits.length > 0 ? wireHits[0].distance : Infinity;
-  const compDist = compHits.length > 0 ? compHits[0].distance : Infinity;
-
-  let nextPinKey: string | null = null;
-  let nextWireId: string | null = null;
-  let nextCompBadge: ComponentId | null = null;
-
-  if (pinHits.length > 0 && pinDist <= wireDist + 0.35) {
-    nextPinKey = (pinHits[0].object.userData.pinKey as string) || null;
-  } else if (wireHits.length > 0 && wireDist <= compDist + 0.12) {
-    nextWireId = (wireHits[0].object.userData.wireId as string) || null;
-  } else if (compHits.length > 0) {
-    nextCompBadge = (compHits[0].object.userData.componentId as ComponentId) || null;
-  }
+  const hit = pickSceneTarget(clientX, clientY);
+  const nextPinKey = hit?.kind === 'pin' ? hit.key : null;
+  const nextWireId = hit?.kind === 'wire' ? hit.key : null;
+  const nextCompBadge = hit?.kind === 'component' ? hit.key : null;
 
   const changed =
     nextPinKey !== hoveredPinKey ||
@@ -1066,9 +1274,7 @@ function updateHover(clientX: number, clientY: number) {
   }
 
   // Cursor feedback
-  if (hoveredPinKey || hoveredWireId) {
-    renderer.domElement.style.cursor = 'pointer';
-  } else if (hoverBadgeComp) {
+  if (hit) {
     renderer.domElement.style.cursor = 'pointer';
   } else if (chassis.isShellVisible() && !selectedComponent && !selectedPinKey && !selectedWireId) {
     const shellHits = raycaster.intersectObjects(chassis.shellHitMeshes, false);
@@ -1079,57 +1285,27 @@ function updateHover(clientX: number, clientY: number) {
 }
 
 renderer.domElement.addEventListener('pointermove', (e) => {
-  updateHover(e.clientX, e.clientY);
+  if (isDraggingOrbit) return;
+  pendingHover.set(e.clientX, e.clientY);
+  hoverPending = true;
 });
 
 renderer.domElement.addEventListener('pointerdown', (e) => {
+  hoverPending = false;
   pointerDownPos = { x: e.clientX, y: e.clientY };
   isDraggingOrbit = true;
 });
 
 renderer.domElement.addEventListener('pointerup', (e) => {
   isDraggingOrbit = false;
-  const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
-  if (dist > 6) return; // Camera orbit drag, not a click
+  if (e.button !== 0 || !e.isPrimary || Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y) > 6) return;
 
-  const rect = renderer.domElement.getBoundingClientRect();
-  pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-  pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-  raycaster.setFromCamera(pointerNDC, camera);
-
-  const pinHits = raycaster.intersectObjects(componentsRig.pinHitMeshes, false);
-  const wireHits = raycaster.intersectObjects(flyingWires.hitMeshes, false);
-  const compHits = raycaster.intersectObjects(allComponentHitMeshes, false);
-
-  const pinDist = pinHits.length > 0 ? pinHits[0].distance : Infinity;
-  const wireDist = wireHits.length > 0 ? wireHits[0].distance : Infinity;
-  const compDist = compHits.length > 0 ? compHits[0].distance : Infinity;
-
-  // 1. Clicking a specific pin locks ONLY that pin's wires & endpoint names
-  if (pinHits.length > 0 && pinDist <= wireDist + 0.35 && pinDist <= compDist + 0.35) {
-    const pk = pinHits[0].object.userData.pinKey as string;
-    if (pk) {
-      selectPin(pk, e.clientX, e.clientY);
-      return;
-    }
-  }
-
-  // 2. Clicking a specific flying wire locks ONLY that wire & its 2 endpoint names!
-  if (wireHits.length > 0 && wireDist <= compDist + 0.12) {
-    const wid = wireHits[0].object.userData.wireId as string;
-    if (wid) {
-      selectWire(wid, e.clientX, e.clientY);
-      return;
-    }
-  }
-
-  // 3. Clicking a component body selects that component and slides open the right drawer
-  if (compHits.length > 0) {
-    const clickedCompId = (compHits[0].object.userData.componentId as ComponentId) || null;
-    if (clickedCompId) {
-      selectComponent(clickedCompId);
-      return;
-    }
+  const hit = pickSceneTarget(e.clientX, e.clientY);
+  if (hit) {
+    if (hit.kind === 'pin') selectPin(hit.key, e.clientX, e.clientY);
+    else if (hit.kind === 'wire') selectWire(hit.key, e.clientX, e.clientY);
+    else selectComponent(hit.key);
+    return;
   }
 
   // 4. Clicking anywhere else cancels any active selection (component, pin, or wire) and closes panels
@@ -1147,8 +1323,14 @@ renderer.domElement.addEventListener('pointerup', (e) => {
   }
 });
 
-renderer.domElement.addEventListener('pointerleave', () => {
-  hoverBadgeComp = null;
+renderer.domElement.addEventListener('pointercancel', () => { isDraggingOrbit = false; });
+
+renderer.domElement.addEventListener('pointerleave', (e) => {
+  hoverPending = false;
+  const next = e.relatedTarget;
+  hoverBadgeComp = next instanceof HTMLButtonElement && next.classList.contains('comp-badge')
+    ? next.dataset.component as ComponentId
+    : null;
   hoveredWireId = null;
   hoveredPinKey = null;
   syncVisualHighlights();
@@ -1161,7 +1343,7 @@ const projTmp = new THREE.Vector3();
 
 function projectToScreen(worldPos: THREE.Vector3): { x: number; y: number; visible: boolean } {
   projTmp.copy(worldPos).project(camera);
-  const visible = projTmp.z < 1 && projTmp.z > -1;
+  const visible = projTmp.z < 1 && projTmp.z > -1 && Math.abs(projTmp.x) <= 1 && Math.abs(projTmp.y) <= 1;
   return {
     x: (projTmp.x * 0.5 + 0.5) * window.innerWidth,
     y: (-projTmp.y * 0.5 + 0.5) * window.innerHeight,
@@ -1170,28 +1352,54 @@ function projectToScreen(worldPos: THREE.Vector3): { x: number; y: number; visib
 }
 
 const clock = new THREE.Clock();
-const SHELL_HINT_POS = new THREE.Vector3(-0.9, 4.45, 0);
+const radiansPerSecondToRpm = 60 / (2 * Math.PI);
+let lastLeftRpm = 0;
+let lastRightRpm = 0;
 
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
   const elapsed = clock.elapsedTime;
+  if (controlState.powerOn && controlState.indicator !== null) {
+    const phase = Math.floor((performance.now() - blinkStartedAt) / (TURN_BLINK_HALF_PERIOD * 1000));
+    const blinkOn = phase % 2 === 0;
+    if (blinkOn !== controlState.blinkOn) {
+      controlState = { ...controlState, blinkOn };
+      syncLampOutputs();
+      refreshLampInspectorReadings();
+    }
+  }
 
   controls.update();
+  const aboveStage = camera.position.y >= 0;
+  if (grid.visible !== aboveStage) grid.visible = stageOutline.visible = aboveStage;
 
   const driveDir = getDriveDir(controlState);
   const steerDir = getSteerDir(controlState);
 
   // Update car mechanical parts (wheels spin in place, front wheels steer, car stays stationary)
-  const { wheelAngularVel } = chassis.updateMechanics(dt, driveDir, steerDir);
+  const { wheelAngularVel, steerAngle, leftRearAngularVel, rightRearAngularVel } = chassis.updateMechanics(dt, driveDir, steerDir);
+  if (!differentialTelemetry.hidden) {
+    const leftRpm = Math.round(leftRearAngularVel * radiansPerSecondToRpm);
+    const rightRpm = Math.round(rightRearAngularVel * radiansPerSecondToRpm);
+    if (leftRpm !== lastLeftRpm || rightRpm !== lastRightRpm) {
+      rearSpeedEl.textContent = `左 ${leftRpm} · 右 ${rightRpm} rpm`;
+      lastLeftRpm = leftRpm;
+      lastRightRpm = rightRpm;
+    }
+  }
 
   // Update 3D components (motor shafts, rotation direction arrows, RF waves, switch slider, LEDs)
-  componentsRig.updateAnimations(dt, elapsed, controlState.powerOn, driveDir, steerDir, wheelAngularVel);
+  componentsRig.updateAnimations(dt, elapsed, controlState.powerOn, driveDir, steerDir, wheelAngularVel, steerAngle);
 
   // Update overhead & underside flying wires (non-glowing clean thickening on selection/hover)
-  flyingWires.updateFlow(dt, controlState, activeHighlightedWireIds);
+  flyingWires.updateFlow(dt, controlState, activeHighlightedWireIds, focusedWireCategory);
 
   renderer.render(scene, camera);
+  if (hoverPending) {
+    hoverPending = false;
+    updateHover(pendingHover.x, pendingHover.y);
+  }
 
   // Update 3D projected component badges (dim unrelated badges when focusing a component, wire, or pin)
   const isFocusingWireOrPin =
@@ -1202,21 +1410,18 @@ function animate() {
     selectedWireId !== null ||
     selectedPinKey !== null;
   compBadgeEls.forEach((el, id) => {
-    if (!showComponentBadges && id !== selectedComponent && id !== hoverBadgeComp) {
-      el.style.display = 'none';
+    if ((!showComponentBadges || !aboveStage || !overviewBadges[id]) && id !== selectedComponent && id !== hoverBadgeComp) {
+      if (!el.hidden) el.hidden = true;
       return;
     }
     const p = projectToScreen(componentsRig.components[id].labelAnchor);
-    if (!p.visible) {
-      el.style.display = 'none';
-      return;
-    }
-    el.style.display = 'block';
+    if (el.hidden === p.visible) el.hidden = !p.visible;
+    if (!p.visible) return;
     const dimBadge =
       isFocusingWireOrPin || (selectedComponent !== null && id !== selectedComponent);
-    el.style.opacity = dimBadge ? '0.32' : '1';
-    el.style.left = `${p.x}px`;
-    el.style.top = `${p.y}px`;
+    el.style.opacity = dimBadge && id !== selectedComponent && id !== hoverBadgeComp ? '0.25' : '1';
+    const position = `${Math.round(p.x)}px ${Math.round(p.y)}px`;
+    if (el.style.translate !== position) el.style.translate = position;
   });
 
   // Update 3D projected endpoint name badges for currently hovered wire or pin
@@ -1226,16 +1431,6 @@ function animate() {
     if (p.visible) {
       item.el.style.left = `${p.x}px`;
       item.el.style.top = `${p.y + item.offsetY}px`;
-    }
-  }
-
-  // Update shell hint badge
-  if (chassis.isShellVisible()) {
-    const sp = projectToScreen(SHELL_HINT_POS);
-    shellHintEl.style.display = sp.visible ? 'block' : 'none';
-    if (sp.visible) {
-      shellHintEl.style.left = `${sp.x}px`;
-      shellHintEl.style.top = `${sp.y}px`;
     }
   }
 
@@ -1278,10 +1473,9 @@ function animate() {
   }
 }
 
-window.addEventListener('resize', () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
-});
-
+window.addEventListener('resize', resizeScene);
+const headerObserver = new ResizeObserver(resizeScene);
+headerObserver.observe(header);
+headerObserver.observe(controlPad);
+resizeScene();
 animate();

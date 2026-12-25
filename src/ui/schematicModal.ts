@@ -1,19 +1,60 @@
-import { ComponentId, ControlState, getDriveDir, getSteerDir } from '../circuit/circuitData';
+import { ComponentId, ControlState, getDriveDir, getSteerDir, isLampOn, LAMP_ASSEMBLIES, LampChannel } from '../circuit/circuitData';
 
 export interface SchematicController {
   isOpen: () => boolean;
   setOpen: (open: boolean) => void;
   toggle: () => void;
   updateLiveState: (state: ControlState) => void;
+  updateLampState: (state: ControlState) => void;
 }
 
-/**
- * Generates a crisp, 100%-accurate 2D SVG circuit schematic matching all 13 components,
- * exact datasheet pin numbers/names, star-ground routing, and live WASD current/signal flow.
- */
+function buildLightingSchematic(): string {
+  const lamps = LAMP_ASSEMBLIES.map(({ id, label, end, turn }, index) => {
+    const front = end === 1;
+    const x = 376 + index * 193;
+    const turnName = turn === 'left' ? 'LEFT' : 'RIGHT';
+    return `
+      <g transform="translate(${x}, 747)">
+        ${front ? '<path data-lamp-net="head" class="sw sw-lamp-head" d="M 32 -17 V 0"/>' : ''}
+        <path data-lamp-net="${turn}" class="sw sw-lamp-${turn}" d="M 112 -17 V 0"/>
+        <path data-lamp-net="${id}" class="sw sw-gnd-pwr" d="M 81 83 V 68"/>
+        ${front ? '<text x="32" y="-22" class="c-mini-b" fill="#93c5fd">HEAD</text>' : ''}
+        <text x="112" y="-22" class="c-mini-b" fill="#fbbf24">${turnName}</text>
+        <text x="81" y="96" class="c-mini-b">LED−</text>
+        <g class="sch-comp" data-comp="${id}">
+          <rect width="161" height="68" rx="8" class="comp-box comp-power"/>
+          <text x="81" y="28" class="c-title">${label}</text>
+          <text x="81" y="49" class="c-sub">${front ? '白光 / 琥珀 LED · 各自限流' : '琥珀 LED · 串联限流'}</text>
+        </g>
+      </g>`;
+  }).join('');
+  return `
+    <rect x="20" y="680" width="1140" height="179" rx="12" class="zone-box zone-mcu"/>
+    <text x="34" y="705" class="zone-title" fill="#93c5fd">⑤ 车灯 · H 大灯 / Q 左转向 / E 右转向</text>
+    <text x="864" y="705" class="wire-note" fill="#a5bad2">同名端子相连 · 同侧转向灯并联</text>
+    <path data-lamp-net="power" class="sw sw-vbat" d="M 111 765 H 132"/>
+    <path data-lamp-net="power" class="sw sw-gnd-pwr" d="M 132 797 H 111"/>
+    <text x="105" y="769" class="pin-r" fill="#fca5a5">SW OUT</text>
+    <text x="105" y="801" class="pin-r">BAT−</text>
+    <path data-lamp-net="head" class="sw sw-lamp-head" d="M 168 741 V 730"/>
+    <path data-lamp-net="left" class="sw sw-lamp-left" d="M 234 741 V 730"/>
+    <path data-lamp-net="right" class="sw sw-lamp-right" d="M 300 741 V 730"/>
+    <path data-lamp-net="return" class="sw sw-gnd-pwr" d="M 234 830 V 818"/>
+    <text x="168" y="726" class="c-mini-b" fill="#93c5fd">HEAD</text>
+    <text x="234" y="726" class="c-mini-b" fill="#fbbf24">LEFT</text>
+    <text x="300" y="726" class="c-mini-b" fill="#fdba74">RIGHT</text>
+    <text x="234" y="845" class="c-mini-b">LED−</text>
+    <g class="sch-comp" data-comp="lampController">
+      <rect x="132" y="741" width="204" height="77" rx="8" class="comp-box comp-power"/>
+      <text x="234" y="771" class="c-title">车灯控制模块</text>
+      <text x="234" y="795" class="c-sub">7.4V → 5V · 三路开关 / 闪烁器</text>
+    </g>
+    ${lamps}`;
+}
+
 function buildSchematicSVG(): string {
   return `
-  <svg id="circuit-svg" class="schematic-svg" viewBox="0 0 1180 680" xmlns="http://www.w3.org/2000/svg">
+  <svg id="circuit-svg" class="schematic-svg" viewBox="0 0 1180 875" xmlns="http://www.w3.org/2000/svg">
     <defs>
       <marker id="arr-yellow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
         <path d="M 0 1 L 10 5 L 0 9 z" fill="#fde047"/>
@@ -53,6 +94,7 @@ function buildSchematicSVG(): string {
       <path data-net="vbat-drv" class="sw sw-vbat sw-thick" d="M 736 68 H 842 V 92"/>
       <text x="415" y="61" class="wire-note" fill="#fca5a5">7.4V 独立大电流粗线直达 L293D #8 VCC2 (配 C5 1000µF 缓冲)</text>
       <circle cx="232" cy="108" r="3.5" fill="#ef4444"/>
+      <text x="232" y="89" class="pin-r" fill="#fca5a5">SW OUT</text>
       <circle cx="244" cy="108" r="3.5" fill="#ef4444"/>
       <circle cx="736" cy="68" r="3.5" fill="#ef4444"/>
       <circle cx="736" cy="130" r="4" fill="#ef4444"/>
@@ -126,6 +168,7 @@ function buildSchematicSVG(): string {
       <path data-net="gnd-power" class="sw sw-gnd-pwr sw-thick" d="M 703 494 V 638 H 70 V 608"/>
       <circle cx="703" cy="638" r="3.5" fill="#cbd5e1"/>
       <circle cx="70" cy="608" r="5" fill="#e2e8f0" stroke="#0f172a" stroke-width="1.5"/>
+      <text x="61" y="612" class="pin-r">BAT−</text>
       <text x="355" y="656" class="wire-note" fill="#cbd5e1">★ 大电流功率地（星型接地：L293D GND 独立直回电池负极 BAT-，不干扰 5V 稳压与芯片）</text>
     </g>
 
@@ -289,6 +332,7 @@ function buildSchematicSVG(): string {
         <text x="8" y="104" class="pin-l" fill="#5eead4">#2 S-</text>
       </g>
     </g>
+    ${buildLightingSchematic()}
   </svg>
   `;
 }
@@ -303,6 +347,10 @@ export function initSchematicModal(
   const liveBanner = document.getElementById('sch-live-banner')!;
 
   container.innerHTML = buildSchematicSVG();
+  const lampNets = container.querySelectorAll<SVGPathElement>('[data-lamp-net]');
+  const lampReturns = new Map<string, (typeof LAMP_ASSEMBLIES)[number]>(
+    LAMP_ASSEMBLIES.map((lamp) => [lamp.id, lamp])
+  );
 
   // Wire up clicking any component inside the 2D schematic -> jump & highlight in 3D!
   container.querySelectorAll<SVGGElement>('.sch-comp').forEach((node) => {
@@ -334,6 +382,22 @@ export function initSchematicModal(
       else if (mode === 'rev') p.classList.add('flow-rev');
     });
   };
+
+  function updateLampState(state: ControlState) {
+    const head = isLampOn(state, 'head');
+    const left = isLampOn(state, 'left');
+    const right = isLampOn(state, 'right');
+    for (const path of lampNets) {
+      const net = path.dataset.lampNet!;
+      const lamp = lampReturns.get(net);
+      const active = lamp
+        ? (lamp.end === 1 && head) || (lamp.turn === 'left' ? left : right)
+        : net === 'power' ? state.powerOn
+        : net === 'return' ? head || left || right
+        : isLampOn(state, net as LampChannel);
+      path.classList.toggle('flow-fwd', active);
+    }
+  }
 
   function updateLiveState(state: ControlState) {
     const swText = document.getElementById('sch-sw-state');
@@ -431,6 +495,7 @@ export function initSchematicModal(
     isOpen: () => openState,
     setOpen,
     toggle: () => setOpen(!openState),
-    updateLiveState
+    updateLiveState,
+    updateLampState
   };
 }

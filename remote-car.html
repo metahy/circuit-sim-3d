@@ -13,83 +13,88 @@
     <!-- Top Header Bar -->
     <header class="hud-header">
       <div class="brand">
-        <div class="brand-badge">3D CIRCUIT LAB</div>
         <div>
-          <h1>玩具遥控车内部电路工作原理演示</h1>
-          <p class="subtitle">无 PCB 立体分层飞线 · 电流与控制信号实时可视化 · 拖拽旋转 / 滚轮缩放 / 点击元器件查看引脚</p>
+          <h1>遥控车电路演示</h1>
+          <p class="subtitle">立体布线 · 实时电流与控制信号</p>
         </div>
       </div>
       <div class="header-actions">
-        <a href="./" class="hud-btn" style="text-decoration:none;border-color:rgba(16,185,129,0.55);background:rgba(6,78,59,0.45);color:#a7f3d0" title="打开 3D 电路与面包板模拟器">
-          <span>🛠️ 打开电路模拟器</span>
+        <a href="./" class="hud-btn simulator-link" title="打开 3D 电路与面包板模拟器">
+          <span>电路模拟器</span>
         </a>
         <button id="btn-schematic" class="hud-btn schematic-btn" title="打开或关闭 2D 电子原理电路图（支持实时 WASD 流动与点击定位 3D 元件）">
-          <span>📐 电路图: <strong id="schematic-status-text">关闭</strong></span>
+          <span>电路图 <strong id="schematic-status-text">关闭</strong></span>
         </button>
         <button id="btn-bom" class="hud-btn bom-btn" title="查看全部常见低成本元器件型号、白话作用与淘宝/立创搜索词">
-          <span>📋 元器件清单 (约¥24.5)</span>
+          <span>元件清单</span>
         </button>
         <button id="btn-power" class="hud-btn active" title="点击切换总电源开关 (KCD1-101)">
           <span class="dot"></span>
           <span>电源: <strong id="power-status-text">ON (7.4V)</strong></span>
         </button>
-        <button id="btn-shell" class="hud-btn" title="隐藏或显示半透明车壳（也可直接点击3D车壳隐藏）">
+        <button id="btn-shell" class="hud-btn active" aria-pressed="true" title="隐藏或显示半透明车壳（也可直接点击3D车壳隐藏）">
           <span>车壳: <strong id="shell-status-text">半透明显示</strong></span>
         </button>
-        <button id="btn-labels" class="hud-btn active" title="显示或隐藏元器件名称标牌">
+        <button id="btn-labels" class="hud-btn active" aria-pressed="true" title="显示或隐藏核心元器件名称标牌">
           <span>标牌: <strong id="labels-status-text">开启</strong></span>
-        </button>
-        <button id="btn-reset-cam" class="hud-btn" title="重置相机视角">
-          <span>重置视角</span>
         </button>
       </div>
     </header>
 
+    <nav class="camera-views" aria-label="查看视角">
+      <button type="button" class="hud-btn" data-camera-view="overview" aria-pressed="true" title="重置总览视角">总览</button>
+      <button type="button" class="hud-btn" data-camera-view="top" aria-pressed="false" title="从车顶观察元器件和分层飞线">俯视</button>
+      <button type="button" class="hud-btn" data-camera-view="under" aria-pressed="false" title="从下方观察传动机构和地线">底盘</button>
+      <button type="button" class="hud-btn" data-camera-view="differential" aria-pressed="false" title="近看后桥差速器，按住 W 和 A 或 D 对比两侧转速">差速器</button>
+    </nav>
+    <div id="differential-telemetry" class="differential-telemetry" hidden>
+      <span class="t-key">后轮转速</span>
+      <output id="state-rear-speed" class="t-val idle" aria-live="off" title="左、右后轮转速，负值表示倒转">左 0 · 右 0 rpm</output>
+    </div>
+
     <!-- Left Legend & Telemetry Panel -->
     <aside class="hud-legend">
       <div class="panel-section">
-        <div class="panel-title">分层飞线与信号图例</div>
+        <div class="panel-title">线路图例</div>
         <div class="legend-grid">
-          <div class="legend-item">
+          <button type="button" class="legend-item" data-wire-category="gnd" aria-pressed="false">
             <span class="swatch swatch-gnd"></span>
-            <span class="legend-label">GND 地线（底盘下方，功率地独立）</span>
+            <span class="legend-label">GND 地线</span>
             <span class="layer-tag">底面</span>
-          </div>
-          <div class="legend-item">
+          </button>
+          <button type="button" class="legend-item" data-wire-category="vbat" aria-pressed="false">
             <span class="swatch swatch-vbat"></span>
-            <span class="legend-label">7.4V 电池主电源（大电流分路）</span>
-            <span class="layer-tag">L1</span>
-          </div>
-          <div class="legend-item">
+            <span class="legend-label">7.4V 电池主电源</span>
+          </button>
+          <button type="button" class="legend-item" data-wire-category="v5" aria-pressed="false">
             <span class="swatch swatch-v5"></span>
-            <span class="legend-label">5V 稳压逻辑链（小电流省线串联）</span>
-            <span class="layer-tag">L2</span>
-          </div>
-          <div class="legend-item">
+            <span class="legend-label">5V 稳压供电</span>
+          </button>
+          <button type="button" class="legend-item" data-wire-category="rf" aria-pressed="false">
             <span class="swatch swatch-rf"></span>
-            <span class="legend-label">YK04 无线按键信号 (D0-D3/VT)</span>
-            <span class="layer-tag">L3</span>
-          </div>
-          <div class="legend-item">
+            <span class="legend-label">YK04 无线接收</span>
+          </button>
+          <button type="button" class="legend-item" data-wire-category="ctrl" aria-pressed="false">
             <span class="swatch swatch-ctrl"></span>
-            <span class="legend-label">STC51 → L293D 调速/方向控制</span>
-            <span class="layer-tag">L4</span>
-          </div>
-          <div class="legend-item">
+            <span class="legend-label">STC → L293D 控制</span>
+          </button>
+          <button type="button" class="legend-item" data-wire-category="drv" aria-pressed="false">
             <span class="swatch swatch-drv"></span>
-            <span class="legend-label">后轮驱动电流 (+ C3 消火花)</span>
-            <span class="layer-tag">L5</span>
-          </div>
-          <div class="legend-item">
+            <span class="legend-label">后轮驱动</span>
+          </button>
+          <button type="button" class="legend-item" data-wire-category="str" aria-pressed="false">
             <span class="swatch swatch-str"></span>
-            <span class="legend-label">前轮转向电流 (+ R1 限流/C4)</span>
-            <span class="layer-tag">L5</span>
-          </div>
+            <span class="legend-label">前轮转向</span>
+          </button>
+          <button type="button" class="legend-item" data-wire-category="light" aria-pressed="false">
+            <span class="swatch swatch-light"></span>
+            <span class="legend-label">车灯线束</span>
+          </button>
         </div>
       </div>
 
       <div class="panel-section">
-        <div class="panel-title">实时电路工作状态</div>
+        <div class="panel-title">电路状态</div>
         <div id="telemetry-state" class="telemetry-box">
           <div class="telemetry-row">
             <span class="t-key">驱动通道</span>
@@ -109,18 +114,13 @@
         </div>
       </div>
 
-      <div class="panel-section tips-section">
-        <div class="tip-line">🖱️ <b>点击元器件</b>：右侧弹出详情，支持分组筛选与悬浮引脚行联动单线</div>
-        <div class="tip-line">⚡ <b>点击/悬浮单根飞线或针脚</b>：锁定加粗对应连线并亮出两端名称</div>
-        <div class="tip-line">❌ <b>点击空白处 / 按 Esc</b>：取消锁定高亮并收起右侧面板</div>
-        <div class="tip-line">🚗 <b>点击半透明车壳</b>：隐藏车壳；翻到底盘下方可清晰查看 GND 地线</div>
-      </div>
+      <p class="scene-hint">点击图例聚焦同类线路，点击元件查看引脚。</p>
     </aside>
 
     <!-- Bottom-Right WASD Control Pad -->
     <section class="wasd-panel">
       <div class="wasd-header">
-        <span class="panel-title">遥控方向控制 (WASD)</span>
+        <span class="panel-title">遥控操作</span>
         <label class="latch-toggle" title="开启后点击按键保持按下状态，方便单手旋转视角观察">
           <input type="checkbox" id="chk-latch" />
           <span>锁定保持</span>
@@ -146,7 +146,18 @@
           <span class="k-sub">右转</span>
         </button>
       </div>
-      <div class="wasd-hint">支持键盘 W/A/S/D 组合按下（如 W+A 前进左转），车辆保持静止演示内部工作原理</div>
+      <div class="lamp-controls" role="group" aria-label="车灯控制">
+        <button type="button" class="lamp-key" data-lamp="left" aria-pressed="false" aria-keyshortcuts="Q">
+          <kbd>Q</kbd><span>左转灯</span>
+        </button>
+        <button type="button" class="lamp-key" data-lamp="head" aria-pressed="false" aria-keyshortcuts="H">
+          <kbd>H</kbd><span>大灯</span>
+        </button>
+        <button type="button" class="lamp-key" data-lamp="right" aria-pressed="false" aria-keyshortcuts="E">
+          <kbd>E</kbd><span>右转灯</span>
+        </button>
+      </div>
+      <div class="wasd-hint">支持组合按键，车辆原地演示。</div>
     </section>
 
     <!-- Right-Side Slide-Over Pinout Inspector Drawer (Default Closed, Opens on Component Click) -->
@@ -198,8 +209,8 @@
       <div class="schematic-dialog">
         <div class="bom-header">
           <div>
-            <h2>玩具遥控车完整电路原理图（14 元件防重启稳妥版）</h2>
-            <p class="bom-sub">与 3D 飞线完全一一对应 · 支持直接按 W/A/S/D 实时观察信号与电流方向 · 点击元器件可跳转至 3D 模型定位</p>
+            <h2>遥控车电路原理图</h2>
+            <p class="bom-sub">W/A/S/D 控制车辆，Q/H/E 控制车灯。点击元件可在 3D 模型中定位。</p>
           </div>
           <button id="btn-schematic-close" class="hud-btn">✕ 关闭电路图</button>
         </div>

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { ComponentId, ControlState, WIRE_SPECS, WireSpec } from '../circuit/circuitData';
+import { ComponentId, ControlState, WIRE_SPECS, WireCategory, WireSpec } from '../circuit/circuitData';
 import { PinAnchor, pinKey } from './components3d';
 
 interface Seg2D {
@@ -22,13 +22,14 @@ interface WireRuntime {
   toPin: PinAnchor;
   curve: THREE.CurvePath<THREE.Vector3>;
   curveLength: number;
-  normalMesh: THREE.Mesh;
+  mesh: THREE.Mesh;
   normalMat: THREE.MeshStandardMaterial;
-  thickMesh: THREE.Mesh;
-  thickMat: THREE.MeshStandardMaterial;
-  particles: THREE.Mesh[];
+  highlightMat: THREE.MeshStandardMaterial;
+  particles: THREE.InstancedMesh;
   particleMat: THREE.MeshStandardMaterial;
   phase: number;
+  phaseSpeed: number;
+  particleScale: number;
   resolvedHeight: number;
 }
 
@@ -40,20 +41,14 @@ export interface FlyingWiresRig {
   getWiresForComponent: (compId: ComponentId) => WireEndpointInfo[];
   updateFlow: (
     dt: number,
-    state: ControlState,
-    highlightedWireIds: Set<string> | null
+    state: Readonly<ControlState>,
+    highlightedWireIds: ReadonlySet<string> | null,
+    focusedCategory: WireCategory | null
   ) => void;
   getCrossingAudit: () => { totalWires: number; sameLayerCrossings: number };
 }
 
 function segmentsCrossOrTooClose2D(a: Seg2D, b: Seg2D, tol = 0.075): boolean {
-  const shareEndpoint =
-    Math.hypot(a.x1 - b.x1, a.z1 - b.z1) < 0.03 ||
-    Math.hypot(a.x1 - b.x2, a.z1 - b.z2) < 0.03 ||
-    Math.hypot(a.x2 - b.x1, a.z2 - b.z1) < 0.03 ||
-    Math.hypot(a.x2 - b.x2, a.z2 - b.z2) < 0.03;
-  if (shareEndpoint) return false;
-
   const minAx = Math.min(a.x1, a.x2) - tol;
   const maxAx = Math.max(a.x1, a.x2) + tol;
   const minAz = Math.min(a.z1, a.z2) - tol;
@@ -79,51 +74,37 @@ function segmentsCrossOrTooClose2D(a: Seg2D, b: Seg2D, tol = 0.075): boolean {
     return true;
   }
 
-  const ptSegDist = (px: number, pz: number, s: Seg2D) => {
+  const nearSegmentInterior = (px: number, pz: number, s: Seg2D) => {
     const dx = s.x2 - s.x1;
     const dz = s.z2 - s.z1;
     const l2 = dx * dx + dz * dz;
-    if (l2 < 1e-6) return Math.hypot(px - s.x1, pz - s.z1);
+    if (l2 < 1e-6) return false;
     const t = Math.max(0, Math.min(1, ((px - s.x1) * dx + (pz - s.z1) * dz) / l2));
-    return Math.hypot(px - (s.x1 + t * dx), pz - (s.z1 + t * dz));
+    return Math.hypot(px - s.x1, pz - s.z1) >= 0.03 &&
+      Math.hypot(px - s.x2, pz - s.z2) >= 0.03 &&
+      Math.hypot(px - (s.x1 + t * dx), pz - (s.z1 + t * dz)) < tol;
   };
 
   return (
-    ptSegDist(a.x1, a.z1, b) < tol ||
-    ptSegDist(a.x2, a.z2, b) < tol ||
-    ptSegDist(b.x1, b.z1, a) < tol ||
-    ptSegDist(b.x2, b.z2, a) < tol
+    nearSegmentInterior(a.x1, a.z1, b) ||
+    nearSegmentInterior(a.x2, a.z2, b) ||
+    nearSegmentInterior(b.x1, b.z1, a) ||
+    nearSegmentInterior(b.x2, b.z2, a) ||
+    nearSegmentInterior((a.x1 + a.x2) * 0.5, (a.z1 + a.z2) * 0.5, b)
   );
 }
 
 function buildHorizontalWaypoints(
   start: THREE.Vector3,
   end: THREE.Vector3,
-  viaOffset?: { x?: number; z?: number },
-  routeXZ?: [number, number][]
+  routeXZ: [number, number][] = [[end.x, start.z]]
 ): { ptsXZ: [number, number][]; segs: Seg2D[] } {
-  const ptsXZ: [number, number][] = [[start.x, start.z]];
-
-  if (routeXZ && routeXZ.length > 0) {
-    for (const pt of routeXZ) ptsXZ.push(pt);
-  } else if (viaOffset?.z !== undefined) {
-    ptsXZ.push([start.x, viaOffset.z]);
-    ptsXZ.push([end.x, viaOffset.z]);
-  } else if (viaOffset?.x !== undefined) {
-    ptsXZ.push([viaOffset.x, start.z]);
-    ptsXZ.push([viaOffset.x, end.z]);
-  } else {
-    const midX = (start.x + end.x) * 0.5;
-    ptsXZ.push([midX, start.z]);
-    ptsXZ.push([midX, end.z]);
-  }
-
-  ptsXZ.push([end.x, end.z]);
+  const ptsXZ: [number, number][] = [[start.x, start.z], ...routeXZ, [end.x, end.z]];
 
   const clean: [number, number][] = [ptsXZ[0]];
   for (let i = 1; i < ptsXZ.length; i++) {
     const prev = clean[clean.length - 1];
-    if (Math.hypot(ptsXZ[i][0] - prev[0], ptsXZ[i][1] - prev[1]) > 0.03) {
+    if (Math.hypot(ptsXZ[i][0] - prev[0], ptsXZ[i][1] - prev[1]) > 1e-5) {
       clean.push(ptsXZ[i]);
     }
   }
@@ -157,10 +138,13 @@ function buildFilletedCurvePath(corners: THREE.Vector3[], filletRadius = 0.12): 
     const lenOut = vOut.length();
 
     if (lenIn < 1e-4 || lenOut < 1e-4) continue;
+    vIn.divideScalar(lenIn);
+    vOut.divideScalar(lenOut);
+    if (vIn.dot(vOut) > 1 - 1e-8) continue;
 
     const r = Math.min(filletRadius, lenIn * 0.42, lenOut * 0.42);
-    const arcStart = pCurr.clone().addScaledVector(vIn.normalize(), -r);
-    const arcEnd = pCurr.clone().addScaledVector(vOut.normalize(), r);
+    const arcStart = pCurr.clone().addScaledVector(vIn, -r);
+    const arcEnd = pCurr.clone().addScaledVector(vOut, r);
 
     if (currentStart.distanceTo(arcStart) > 1e-4) {
       path.add(new THREE.LineCurve3(currentStart, arcStart));
@@ -202,13 +186,13 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
     }
 
     const isBelow = spec.plane === 'below';
-    const start = (isBelow ? a.bottomWorld : a.tipWorld).clone();
-    const end = (isBelow ? b.bottomWorld : b.tipWorld).clone();
-    const { ptsXZ, segs } = buildHorizontalWaypoints(start, end, spec.viaOffset, spec.routeXZ);
+    const start = isBelow ? a.bottomWorld : a.tipWorld;
+    const end = isBelow ? b.bottomWorld : b.tipWorld;
+    const { ptsXZ, segs } = buildHorizontalWaypoints(start, end, spec.routeXZ);
 
     let initialH = spec.baseHeight;
     if (!isBelow) {
-      const minNeededHeight = Math.max(start.y, end.y) + 0.12;
+      const minNeededHeight = Math.max(start.y, end.y) + 0.055;
       initialH = Math.max(initialH, minNeededHeight);
     } else {
       const maxBelowHeight = Math.min(start.y, end.y) - 0.14;
@@ -227,11 +211,11 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
     });
   }
 
-  // Separate non-crossing solver for 'above' plane (lifting up) & 'below' plane (stepping down)
+  // Resolve overhead crossings above the components, then pack the underside independently.
   const aboveWires = planned.filter((p) => p.spec.plane === 'above');
   const belowWires = planned.filter((p) => p.spec.plane === 'below');
 
-  function resolvePlane(list: PlannedWire[], direction: 1 | -1, minGap: number) {
+  function separateOverheadRuns(list: PlannedWire[], minGap: number) {
     for (let pass = 0; pass < 14; pass++) {
       let adjusted = false;
       for (let i = 0; i < list.length; i++) {
@@ -252,13 +236,8 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
           }
 
           if (intersects) {
-            if (direction === 1) {
-              if (wj.height >= wi.height) wj.height = wi.height + minGap + 0.008;
-              else wi.height = wj.height + minGap + 0.008;
-            } else {
-              if (wj.height <= wi.height) wj.height = wi.height - minGap - 0.008;
-              else wi.height = wj.height - minGap - 0.008;
-            }
+            if (wj.height >= wi.height) wj.height = wi.height + minGap + 0.008;
+            else wi.height = wj.height + minGap + 0.008;
             adjusted = true;
           }
         }
@@ -267,27 +246,20 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
     }
   }
 
-  resolvePlane(aboveWires, 1, 0.11);
-  resolvePlane(belowWires, -1, 0.09);
-
-  // Keep overhead canopy compact below shell roof (Y <= 3.65)
-  const maxAbove = Math.max(...aboveWires.map((p) => p.height));
-  if (maxAbove > 3.65) {
-    const minAbove = Math.min(...aboveWires.map((p) => p.height));
-    const scale = (3.65 - minAbove) / (maxAbove - minAbove);
-    for (const p of aboveWires) {
-      p.height = minAbove + (p.height - minAbove) * scale;
-    }
-  }
-
-  // Keep underside GND wires safely above studio floor (Y >= 0.16)
-  const minBelow = Math.min(...belowWires.map((p) => p.height));
-  if (minBelow < 0.16) {
-    const maxBelow = Math.max(...belowWires.map((p) => p.height));
-    const scale = (maxBelow - 0.16) / (maxBelow - minBelow);
-    for (const p of belowWires) {
-      p.height = maxBelow - (maxBelow - p.height) * scale;
-    }
+  separateOverheadRuns(aboveWires, 0.11);
+  // Match underside lanes to the available space between the floor and cross-members.
+  // Placing more constrained runs first avoids stepping every crossing down toward the floor.
+  const undersideLevels = [0.46, 0.385, 0.31, 0.235, 0.16];
+  const neighbours = new Map(belowWires.map((wire) => [
+    wire, belowWires.filter((other) => other !== wire &&
+      wire.segs.some((a) => other.segs.some((b) => segmentsCrossOrTooClose2D(a, b, 0.07))))
+  ]));
+  const assigned = new Set<PlannedWire>();
+  for (const wire of [...belowWires].sort((a, b) => neighbours.get(b)!.length - neighbours.get(a)!.length)) {
+    const used = new Set(neighbours.get(wire)!.filter((other) => assigned.has(other)).map((other) => other.height));
+    const preferred = [...undersideLevels].sort((a, b) => Math.abs(a - wire.height) - Math.abs(b - wire.height));
+    wire.height = preferred.find((height) => !used.has(height)) ?? preferred[0];
+    assigned.add(wire);
   }
 
   // Audit same-layer crossings
@@ -308,6 +280,7 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
 
   const currentArrowGeo = new THREE.ConeGeometry(0.064, 0.19, 10);
   const signalPulseGeo = new THREE.CylinderGeometry(0.04, 0.04, 0.24, 10);
+  const highlightParticleScale = 1.25;
   const solderGeo = new THREE.SphereGeometry(0.048, 10, 10);
   const solderMat = new THREE.MeshStandardMaterial({
     color: 0xe2e8f0,
@@ -315,22 +288,53 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
     metalness: 0.92
   });
 
-  const hitMat = new THREE.MeshBasicMaterial({
-    transparent: true,
-    opacity: 0,
-    depthWrite: false
-  });
+  const hitMat = new THREE.MeshBasicMaterial();
 
   const runtimes: WireRuntime[] = [];
+  const transform = new THREE.Object3D();
+  // The anchor objects are shared by all wires on a pin. Keep its top and underside joints separate.
+  const joints = new Map<THREE.Vector3, { count: number; branchY: number }>();
+  for (const { start, end, height } of planned) {
+    for (const pin of [start, end]) {
+      const joint = joints.get(pin);
+      if (joint) {
+        joint.count++;
+        if (Math.abs(height - pin.y) > Math.abs(joint.branchY - pin.y)) joint.branchY = height;
+      } else {
+        joints.set(pin, { count: 1, branchY: height });
+      }
+    }
+  }
+  const sharedJoints = [...joints].filter(([, joint]) => joint.count > 1);
+  const solder = new THREE.InstancedMesh(solderGeo, solderMat, joints.size);
+  solder.name = 'wire-solder-beads';
+  root.add(solder);
+  let index = 0;
+  for (const pin of joints.keys()) {
+    transform.position.copy(pin);
+    transform.updateMatrix();
+    solder.setMatrixAt(index++, transform.matrix);
+  }
+
+  const posts = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.037, 0.037, 1, 10), solderMat, sharedJoints.length);
+  posts.name = 'wire-solder-posts';
+  sharedJoints.forEach(([pin, joint], i) => {
+    transform.position.set(pin.x, (pin.y + joint.branchY) / 2, pin.z);
+    transform.scale.set(1, Math.abs(joint.branchY - pin.y), 1);
+    transform.updateMatrix();
+    posts.setMatrixAt(i, transform.matrix);
+  });
+  root.add(posts);
 
   for (const pw of planned) {
-    const corners: THREE.Vector3[] = [pw.start];
+    const corners: THREE.Vector3[] = [];
+    if (joints.get(pw.start)!.count === 1) corners.push(pw.start);
     for (const [x, z] of pw.ptsXZ) {
       corners.push(new THREE.Vector3(x, pw.height, z));
     }
-    corners.push(pw.end);
+    if (joints.get(pw.end)!.count === 1) corners.push(pw.end);
 
-    const curve = buildFilletedCurvePath(corners, 0.11);
+    const curve = buildFilletedCurvePath(corners, 0.075);
     const curveLength = curve.getLength();
 
     const baseRadius = pw.spec.heavyGauge
@@ -339,7 +343,7 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
         ? 0.022
         : 0.027;
 
-    const tubularSegments = Math.max(36, Math.round(curveLength * 18));
+    const tubularSegments = Math.max(26, Math.round(curveLength * 12));
 
     // Normal wire mesh (clean matte-satin insulation, NO glow!)
     const normalGeo = new THREE.TubeGeometry(curve, tubularSegments, baseRadius, 8, false);
@@ -350,34 +354,25 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
       transparent: true,
       opacity: 1
     });
-    const normalMesh = new THREE.Mesh(normalGeo, normalMat);
-    root.add(normalMesh);
+    const mesh = new THREE.Mesh(normalGeo, normalMat);
+    mesh.name = `wire:${pw.spec.id}`;
+    root.add(mesh);
 
-    // Clean thickened wire mesh (shown on hover — NO glow, just noticeably thicker & crisper!)
-    const thickColor = new THREE.Color(pw.spec.color).lerp(new THREE.Color(pw.spec.pulseColor), 0.45);
-    const thickGeo = new THREE.TubeGeometry(curve, tubularSegments, baseRadius * 2.05, 10, false);
-    const thickMat = new THREE.MeshStandardMaterial({
-      color: thickColor,
+    // A brighter finish highlights the wire while keeping its physical clearance.
+    const highlightColor = new THREE.Color(pw.spec.color).lerp(new THREE.Color(pw.spec.pulseColor), 0.45);
+    const highlightMat = new THREE.MeshStandardMaterial({
+      color: highlightColor,
       roughness: 0.35,
       metalness: 0.15
     });
-    const thickMesh = new THREE.Mesh(thickGeo, thickMat);
-    thickMesh.visible = false;
-    root.add(thickMesh);
 
     // Invisible wider raycast hit tube for smooth hovering
-    const hitGeo = new THREE.TubeGeometry(curve, Math.max(20, Math.round(curveLength * 9)), 0.08, 6, false);
+    const hitGeo = new THREE.TubeGeometry(curve, Math.max(20, Math.round(curveLength * 9)), 0.065, 6, false);
     const hitMesh = new THREE.Mesh(hitGeo, hitMat);
+    hitMesh.visible = false;
     hitMesh.userData.wireId = pw.spec.id;
     root.add(hitMesh);
     hitMeshes.push(hitMesh);
-
-    // Solder beads at both pin connection points
-    const s1 = new THREE.Mesh(solderGeo, solderMat);
-    s1.position.copy(pw.start);
-    const s2 = new THREE.Mesh(solderGeo, solderMat);
-    s2.position.copy(pw.end);
-    root.add(s1, s2);
 
     const particleCount = Math.max(2, Math.min(8, Math.floor(curveLength / 1.15)));
     const particleMat = new THREE.MeshStandardMaterial({
@@ -390,14 +385,16 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
       opacity: 1
     });
 
-    const particles: THREE.Mesh[] = [];
     const pGeo = pw.spec.kind === 'current' ? currentArrowGeo : signalPulseGeo;
-    for (let k = 0; k < particleCount; k++) {
-      const m = new THREE.Mesh(pGeo, particleMat);
-      m.visible = false;
-      root.add(m);
-      particles.push(m);
-    }
+    const particles = new THREE.InstancedMesh(pGeo, particleMat, particleCount);
+    particles.name = `wire-flow:${pw.spec.id}`;
+    particles.visible = false;
+    // Straight segments and fillets stay inside the box of the original corners.
+    particles.boundingSphere = new THREE.Box3().setFromPoints(corners).getBoundingSphere(new THREE.Sphere());
+    if (!pGeo.boundingSphere) pGeo.computeBoundingSphere();
+    particles.boundingSphere.radius += pGeo.boundingSphere!.radius * highlightParticleScale;
+    particles.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    root.add(particles);
 
     const rt: WireRuntime = {
       spec: pw.spec,
@@ -405,13 +402,14 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
       toPin: pw.toPin,
       curve,
       curveLength,
-      normalMesh,
+      mesh,
       normalMat,
-      thickMesh,
-      thickMat,
+      highlightMat,
       particles,
       particleMat,
       phase: Math.random(),
+      phaseSpeed: 0,
+      particleScale: 1,
       resolvedHeight: pw.height
     };
     runtimes.push(rt);
@@ -421,6 +419,11 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
   const upVec = new THREE.Vector3(0, 1, 0);
   const posTmp = new THREE.Vector3();
   const tanTmp = new THREE.Vector3();
+  const tangentStart = new THREE.Vector3();
+  // The caller replaces these snapshots when input or selection changes.
+  let previousState: Readonly<ControlState> | undefined;
+  let previousHighlights: ReadonlySet<string> | null = null;
+  let previousCategory: WireCategory | null = null;
 
   return {
     root,
@@ -469,57 +472,59 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
     }),
     updateFlow(
       dt: number,
-      state: ControlState,
-      highlightedWireIds: Set<string> | null
+      state: Readonly<ControlState>,
+      highlightedWireIds: ReadonlySet<string> | null,
+      focusedCategory: WireCategory | null
     ) {
-      const hasFocusedSelection = highlightedWireIds !== null;
+      const flowChanged = state !== previousState;
+      const styleChanged = highlightedWireIds !== previousHighlights || focusedCategory !== previousCategory;
+      previousState = state;
+      previousHighlights = highlightedWireIds;
+      previousCategory = focusedCategory;
 
       for (const rt of runtimes) {
-        const flow = rt.spec.getFlow(state);
-        const isThickened = highlightedWireIds !== null && highlightedWireIds.has(rt.spec.id);
-
-        if (isThickened) {
-          rt.normalMesh.visible = false;
-          rt.thickMesh.visible = true;
-          rt.particleMat.opacity = 1;
-        } else {
-          rt.normalMesh.visible = true;
-          rt.thickMesh.visible = false;
-          // Dim unrelated wires slightly when focusing on a specific wire or pin
-          rt.normalMat.opacity = hasFocusedSelection ? 0.25 : 1;
-          rt.particleMat.opacity = hasFocusedSelection ? 0.25 : 1;
+        if (styleChanged) {
+          const isHighlighted = highlightedWireIds?.has(rt.spec.id) ?? false;
+          const matchesCategory = focusedCategory === 'gnd' ? rt.spec.plane === 'below' : rt.spec.category === focusedCategory;
+          const dimmed = !isHighlighted && (highlightedWireIds !== null || (focusedCategory !== null && !matchesCategory));
+          const opacity = dimmed ? 0.23 : 1;
+          rt.mesh.material = isHighlighted ? rt.highlightMat : rt.normalMat;
+          rt.normalMat.opacity = rt.particleMat.opacity = opacity;
+          rt.particleScale = isHighlighted ? highlightParticleScale : 1;
         }
 
-        if (flow.direction === 0) {
-          for (const p of rt.particles) p.visible = false;
-          continue;
+        if (flowChanged) {
+          const flow = rt.spec.getFlow(state);
+          rt.particles.visible = flow.direction !== 0;
+          const baseSpeed = rt.spec.kind === 'signal' ? 0.42 : 0.55;
+          rt.phaseSpeed = flow.direction * flow.speed * baseSpeed / rt.curveLength;
+          const color = flow.overridePulseColor ?? rt.spec.pulseColor;
+          rt.particleMat.color.setHex(color);
+          rt.particleMat.emissive.setHex(color);
         }
+        if (!rt.particles.visible) continue;
 
-        const activeColor = flow.overridePulseColor ?? rt.spec.pulseColor;
-        rt.particleMat.color.setHex(activeColor);
-        rt.particleMat.emissive.setHex(activeColor);
-
-        const baseFactor = rt.spec.kind === 'signal' ? 0.42 : 0.55;
-        const worldSpeed = baseFactor * flow.speed;
-        rt.phase = (rt.phase + (flow.direction * worldSpeed * dt) / rt.curveLength) % 1;
+        rt.phase = (rt.phase + rt.phaseSpeed * dt) % 1;
         if (rt.phase < 0) rt.phase += 1;
 
-        const pScale = isThickened ? 1.25 : 1.0;
-        const n = rt.particles.length;
+        const n = rt.particles.count;
+        transform.scale.setScalar(rt.particleScale);
         for (let i = 0; i < n; i++) {
-          const u = (rt.phase + i / n) % 1;
-          rt.curve.getPointAt(u, posTmp);
-          rt.curve.getTangentAt(u, tanTmp);
-          if (flow.direction === -1) {
-            tanTmp.negate();
-          }
+          // CurvePath.getPoint already uses distance along the full path.
+          const t = (rt.phase + i / n) % 1;
+          rt.curve.getPoint(t, posTmp);
+          // Sample the tangent with the same finite difference as Curve.getTangent.
+          rt.curve.getPoint(Math.max(0, t - 0.0001), tangentStart);
+          rt.curve.getPoint(Math.min(1, t + 0.0001), tanTmp);
+          tanTmp.sub(tangentStart).normalize();
+          if (rt.phaseSpeed < 0) tanTmp.negate();
 
-          const p = rt.particles[i];
-          p.visible = true;
-          p.position.copy(posTmp);
-          p.scale.setScalar(pScale);
-          p.quaternion.setFromUnitVectors(upVec, tanTmp.normalize());
+          transform.position.copy(posTmp);
+          transform.quaternion.setFromUnitVectors(upVec, tanTmp);
+          transform.updateMatrix();
+          rt.particles.setMatrixAt(i, transform.matrix);
         }
+        rt.particles.instanceMatrix.needsUpdate = true;
       }
     }
   };

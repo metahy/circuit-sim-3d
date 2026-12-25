@@ -1,13 +1,20 @@
 import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { REAR_DRIVE, STEERING } from './carLayout';
+import { shellContours, shellIndices } from './carShellProfile';
+import { createRearDifferential, getRearWheelSpeeds } from './carDifferential';
 
 export interface CarChassisRig {
   root: THREE.Group;
   shellGroup: THREE.Group;
   shellHitMeshes: THREE.Object3D[];
+  opaqueMeshes: THREE.Mesh[];
   rearWheels: THREE.Group[];
   frontWheelPivots: THREE.Group[];
   frontWheelSpinners: THREE.Group[];
   rearSpurGear: THREE.Group;
+  rearDifferential: ReturnType<typeof createRearDifferential>;
   steeringRack: THREE.Group;
   tieRodLeft: THREE.Mesh;
   tieRodRight: THREE.Mesh;
@@ -15,238 +22,185 @@ export interface CarChassisRig {
   isShellVisible: () => boolean;
   updateMechanics: (dt: number, driveDir: -1 | 0 | 1, steerDir: -1 | 0 | 1) => {
     wheelAngularVel: number;
+    leftRearAngularVel: number;
+    rightRearAngularVel: number;
     steerAngle: number;
   };
 }
 
-function createSpokedWheel(): { pivot: THREE.Group; spinner: THREE.Group } {
+function instances(
+  geometry: THREE.BufferGeometry,
+  material: THREE.Material,
+  count: number,
+  place: (part: THREE.Object3D, index: number) => void
+): THREE.InstancedMesh {
+  const mesh = new THREE.InstancedMesh(geometry, material, count);
+  const part = new THREE.Object3D();
+  for (let i = 0; i < count; i++) {
+    place(part, i);
+    part.updateMatrix();
+    mesh.setMatrixAt(i, part.matrix);
+  }
+  return mesh;
+}
+
+function axialProfile(profile: [number, number][], segments: number) {
+  const points = profile.map(([radius, height]) => new THREE.Vector2(radius, height));
+  return new THREE.LatheGeometry(points, segments).rotateX(Math.PI / 2);
+}
+
+function createWheelAssets() {
+  return {
+    tire: axialProfile([
+      [0.60, -0.34], [0.68, -0.382], [0.89, -0.375], [0.97, -0.338], [1.025, -0.235],
+      [1.025, 0.235], [0.97, 0.338], [0.89, 0.375], [0.68, 0.382], [0.60, 0.34], [0.60, -0.34]
+    ], 40),
+    rim: axialProfile([
+      [0.56, -0.39], [0.64, -0.39], [0.66, -0.365], [0.64, -0.31], [0.615, -0.28], [0.615, 0.28],
+      [0.64, 0.31], [0.66, 0.365], [0.64, 0.39], [0.56, 0.39], [0.55, 0.34], [0.55, -0.34], [0.56, -0.39]
+    ], 32),
+    tread: new THREE.BoxGeometry(0.115, 0.045, 0.25),
+    spoke: new RoundedBoxGeometry(0.44, 0.09, 0.075, 2, 0.025),
+    hub: axialProfile([
+      [0.113, -0.39], [0.188, -0.39], [0.188, -0.329], [0.15, -0.306],
+      [0.15, 0.306], [0.188, 0.329], [0.188, 0.39], [0.113, 0.39], [0.113, -0.39]
+    ], 24),
+    lugs: new THREE.CylinderGeometry(0.026, 0.03, 0.045, 6).rotateX(Math.PI / 2),
+    liner: axialProfile([[0.153, -0.305], [0.56, -0.305], [0.56, 0.305], [0.153, 0.305], [0.153, -0.305]], 24),
+    tireMat: new THREE.MeshStandardMaterial({ color: 0x1c222b, roughness: 0.86 }),
+    treadMat: new THREE.MeshStandardMaterial({ color: 0x252d38, roughness: 0.88 }),
+    rimMat: new THREE.MeshStandardMaterial({ color: 0xb6c7d5, roughness: 0.27, metalness: 0.76 }),
+    hubMat: new THREE.MeshStandardMaterial({ color: 0x465467, roughness: 0.32, metalness: 0.7 }),
+    linerMat: new THREE.MeshStandardMaterial({ color: 0x17222c, roughness: 0.62, metalness: 0.25 })
+  };
+}
+
+function createSpokedWheel(assets: ReturnType<typeof createWheelAssets>): { pivot: THREE.Group; spinner: THREE.Group } {
   const pivot = new THREE.Group();
   const spinner = new THREE.Group();
   pivot.add(spinner);
 
-  // Rubber tire with tread ribs
-  const tireMat = new THREE.MeshStandardMaterial({
-    color: 0x161b22,
-    roughness: 0.88,
-    metalness: 0.05
+  const tire = new THREE.Mesh(assets.tire, assets.tireMat);
+  tire.castShadow = tire.receiveShadow = true;
+  const tread = instances(assets.tread, assets.treadMat, 56, (part, i) => {
+    const side = i % 2 === 0 ? -1 : 1;
+    const angle = (Math.floor(i / 2) + side * 0.17) / 28 * Math.PI * 2;
+    part.position.set(Math.cos(angle) * 1.031, Math.sin(angle) * 1.031, side * 0.142);
+    part.rotation.set(0, 0, angle + Math.PI / 2);
+    part.rotateY(side * 0.27);
   });
-  const tireGeo = new THREE.CylinderGeometry(1.05, 1.05, 0.78, 32);
-  tireGeo.rotateX(Math.PI / 2);
-  const tire = new THREE.Mesh(tireGeo, tireMat);
-  tire.castShadow = true;
-  tire.receiveShadow = true;
-  spinner.add(tire);
 
-  // Tire tread blocks (make rotation super obvious!)
-  const treadMat = new THREE.MeshStandardMaterial({
-    color: 0x222a36,
-    roughness: 0.92
+  const spokes = instances(assets.spoke, assets.rimMat, 10, (part, i) => {
+    const angle = i % 5 / 5 * Math.PI * 2;
+    part.position.set(Math.cos(angle) * 0.35, Math.sin(angle) * 0.35, i < 5 ? -0.347 : 0.347);
+    part.rotation.z = angle + 0.1;
   });
-  const treadGeo = new THREE.BoxGeometry(0.14, 0.08, 0.74);
-  for (let i = 0; i < 18; i++) {
-    const angle = (i / 18) * Math.PI * 2;
-    const tread = new THREE.Mesh(treadGeo, treadMat);
-    tread.position.set(Math.cos(angle) * 1.05, Math.sin(angle) * 1.05, 0);
-    tread.rotation.z = angle + Math.PI / 2;
-    spinner.add(tread);
-  }
+  const spinMarker = new THREE.Color(0x34d6ff);
+  spokes.setColorAt(0, spinMarker);
+  spokes.setColorAt(5, spinMarker);
 
-  // Rim barrel
-  const rimMat = new THREE.MeshStandardMaterial({
-    color: 0x94a3b8,
-    roughness: 0.3,
-    metalness: 0.82
+  const lugs = instances(assets.lugs, assets.rimMat, 10, (part, i) => {
+    const angle = i % 5 / 5 * Math.PI * 2 + Math.PI / 5;
+    part.position.set(Math.cos(angle) * 0.152, Math.sin(angle) * 0.152, i < 5 ? -0.406 : 0.406);
   });
-  const rimGeo = new THREE.CylinderGeometry(0.64, 0.64, 0.81, 24);
-  rimGeo.rotateX(Math.PI / 2);
-  const rim = new THREE.Mesh(rimGeo, rimMat);
-  spinner.add(rim);
-
-  // Inner dark cavity
-  const innerMat = new THREE.MeshStandardMaterial({
-    color: 0x0f172a,
-    roughness: 0.6
-  });
-  const innerGeo = new THREE.CylinderGeometry(0.55, 0.55, 0.82, 20);
-  innerGeo.rotateX(Math.PI / 2);
-  spinner.add(new THREE.Mesh(innerGeo, innerMat));
-
-  // 5-spoke wheel star (one spoke accented yellow-orange so spin direction is unmistakable)
-  const spokeGeo = new THREE.BoxGeometry(0.11, 1.08, 0.84);
-  for (let i = 0; i < 5; i++) {
-    const mat =
-      i === 0
-        ? new THREE.MeshStandardMaterial({
-            color: 0x38bdf8,
-            roughness: 0.25,
-            metalness: 0.7,
-            emissive: 0x0284c7,
-            emissiveIntensity: 0.25
-          })
-        : rimMat;
-    const spoke = new THREE.Mesh(spokeGeo, mat);
-    spoke.rotation.z = (i / 5) * Math.PI;
-    spinner.add(spoke);
-  }
-
-  // Center hubcap nut
-  const hubMat = new THREE.MeshStandardMaterial({
-    color: 0xf59e0b,
-    roughness: 0.3,
-    metalness: 0.85
-  });
-  const hubGeo = new THREE.CylinderGeometry(0.16, 0.16, 0.88, 6);
-  hubGeo.rotateX(Math.PI / 2);
-  spinner.add(new THREE.Mesh(hubGeo, hubMat));
-
+  spinner.add(
+    tire, tread,
+    new THREE.Mesh(assets.rim, assets.rimMat),
+    new THREE.Mesh(assets.liner, assets.linerMat),
+    spokes, new THREE.Mesh(assets.hub, assets.hubMat), lugs
+  );
   return { pivot, spinner };
 }
 
-function createGearMesh(
-  radius: number,
-  thickness: number,
-  teeth: number,
-  color: number,
-  metalness = 0.2
-): THREE.Group {
-  const g = new THREE.Group();
-  const mat = new THREE.MeshStandardMaterial({
-    color,
-    roughness: 0.4,
-    metalness
+function createRearGear(): THREE.Group {
+  const gear = new THREE.Group();
+  const nylon = new THREE.MeshStandardMaterial({ color: 0xf3e7cf, roughness: 0.46, metalness: 0.05 });
+  const discProfile = [
+    [0.116, -0.043], [0.507, -0.043], [0.522, -0.031],
+    [0.522, 0.032], [0.507, 0.047], [0.116, 0.047], [0.116, -0.043]
+  ];
+  const body = new THREE.Mesh(new THREE.LatheGeometry(discProfile.map(([r, y]) => new THREE.Vector2(r, y)), 48), nylon);
+  body.name = 'crown-disc';
+
+  const toothProfile = new THREE.Shape();
+  toothProfile.moveTo(-0.038, -0.044);
+  toothProfile.lineTo(0.038, -0.044);
+  toothProfile.lineTo(0.018, -0.114);
+  toothProfile.lineTo(-0.018, -0.114);
+  toothProfile.closePath();
+  const tooth = new THREE.ExtrudeGeometry(toothProfile, { depth: 0.106, bevelEnabled: false })
+    .translate(0, 0, -0.053).rotateY(Math.PI / 2);
+  const teeth = instances(tooth, nylon, REAR_DRIVE.crownTeeth, (part, i) => {
+    const angle = (i + 0.5) * Math.PI * 2 / REAR_DRIVE.crownTeeth;
+    part.position.set(Math.cos(angle) * 0.466, 0, -Math.sin(angle) * 0.466);
+    part.rotation.y = angle;
   });
-
-  const body = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, thickness, 24), mat);
-  g.add(body);
-
-  const toothGeo = new THREE.BoxGeometry(radius * 0.18, thickness * 0.96, radius * 0.22);
-  for (let i = 0; i < teeth; i++) {
-    const a = (i / teeth) * Math.PI * 2;
-    const tooth = new THREE.Mesh(toothGeo, mat);
-    tooth.position.set(Math.cos(a) * (radius + radius * 0.07), 0, Math.sin(a) * (radius + radius * 0.07));
-    tooth.rotation.y = -a;
-    g.add(tooth);
-  }
-
-  // Visual marker bar on gear face so rotation is crisp
-  const marker = new THREE.Mesh(
-    new THREE.BoxGeometry(radius * 1.4, thickness + 0.02, radius * 0.14),
-    new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.4 })
+  teeth.name = 'crown-teeth';
+  const bushingProfile = [
+    [0.116, 0.044], [0.205, 0.044], [0.205, 0.066], [0.183, 0.083],
+    [0.135, 0.083], [0.116, 0.073], [0.116, 0.044]
+  ];
+  const bushing = new THREE.Mesh(
+    new THREE.LatheGeometry(bushingProfile.map(([radius, y]) => new THREE.Vector2(radius, y)), 24),
+    new THREE.MeshStandardMaterial({ color: 0x8a9ba7, roughness: 0.27, metalness: 0.8 })
   );
-  g.add(marker);
-  return g;
+  const marker = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.16, 0.058).rotateX(-Math.PI / 2),
+    new THREE.MeshBasicMaterial({ color: 0x1375a4 })
+  );
+  marker.position.set(0.33, 0.048, 0);
+  gear.add(body, teeth, bushing, marker);
+  return gear;
 }
 
 function buildTranslucentShell(): { group: THREE.Group; hitMeshes: THREE.Object3D[] } {
   const group = new THREE.Group();
   const hitMeshes: THREE.Object3D[] = [];
+  const contours = shellContours;
+  const width = contours[0].length;
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(contours.flat(2), 3));
+  geometry.setIndex(shellIndices);
+  geometry.computeVertexNormals();
+  const canopy = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+    color: 0x4ab7d7, roughness: 0.24, metalness: 0.18, transparent: true, opacity: 0.12, depthWrite: false
+  }));
+  canopy.name = 'rc-car-shell';
+  canopy.renderOrder = 2;
+  canopy.userData.isShell = true;
+  group.add(canopy);
+  hitMeshes.push(canopy);
 
-  // Create sleek RC car side silhouette extruded along Z
-  const shape = new THREE.Shape();
-  shape.moveTo(-5.85, 0.95);
-  shape.lineTo(-5.7, 2.2);    // rear bumper up
-  shape.lineTo(-4.6, 2.75);   // rear deck
-  shape.lineTo(-3.1, 4.18);   // rear windshield slope (clears lowered flying wires at Y~3.45!)
-  shape.lineTo(1.35, 4.32);   // sleek roof line
-  shape.lineTo(3.45, 2.85);   // front windshield slope
-  shape.lineTo(5.35, 2.25);   // aerodynamic hood
-  shape.lineTo(5.85, 1.45);   // front nose
-  shape.lineTo(5.7, 0.95);    // front splitter
-  shape.closePath();
-
-  const extrudeSettings: THREE.ExtrudeGeometryOptions = {
-    steps: 2,
-    depth: 5.2,
-    bevelEnabled: true,
-    bevelThickness: 0.42,
-    bevelSize: 0.32,
-    bevelSegments: 5
-  };
-
-  const bodyGeo = new THREE.ExtrudeGeometry(shape, extrudeSettings);
-  bodyGeo.translate(0, 0, -2.6);
-
-  const shellMat = new THREE.MeshPhysicalMaterial({
-    color: 0x38bdf8,
-    transparent: true,
-    opacity: 0.16,
-    roughness: 0.12,
-    metalness: 0.05,
-    transmission: 0.15,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.08,
-    side: THREE.DoubleSide,
-    depthWrite: false
-  });
-
-  const bodyMesh = new THREE.Mesh(bodyGeo, shellMat);
-  bodyMesh.name = 'rc-car-shell';
-  bodyMesh.userData = { isShell: true };
-  group.add(bodyMesh);
-  hitMeshes.push(bodyMesh);
-
-  // Subtle cyan wireframe edge highlights so the transparent body reads crisply
-  const edges = new THREE.EdgesGeometry(bodyGeo, 24);
-  const edgeLine = new THREE.LineSegments(
-    edges,
-    new THREE.LineBasicMaterial({
-      color: 0x7dd3fc,
-      transparent: true,
-      opacity: 0.48
-    })
-  );
-  group.add(edgeLine);
-
-  // Translucent rear racing wing/spoiler
-  const wingMat = new THREE.MeshPhysicalMaterial({
-    color: 0x0ea5e9,
-    transparent: true,
-    opacity: 0.28,
-    roughness: 0.15,
-    clearcoat: 1.0,
-    depthWrite: false
-  });
-  const wingBlade = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.12, 5.2), wingMat);
-  wingBlade.position.set(-5.55, 3.25, 0);
-  wingBlade.rotation.z = 0.18;
-  wingBlade.userData = { isShell: true };
-  group.add(wingBlade);
-  hitMeshes.push(wingBlade);
-
-  const strutGeo = new THREE.BoxGeometry(0.42, 0.78, 0.12);
-  for (const z of [-1.85, 1.85]) {
-    const strut = new THREE.Mesh(strutGeo, wingMat);
-    strut.position.set(-5.35, 2.82, z);
-    strut.userData = { isShell: true };
-    group.add(strut);
-    hitMeshes.push(strut);
+  // Trace the shoulder, skirt, and windshield seams without exposing triangulation.
+  const traces: number[] = [];
+  for (const col of [0, 1, 2, 4, 5, 6]) {
+    for (let i = 1; i < contours.length; i++) traces.push(...contours[i - 1][col], ...contours[i][col]);
   }
+  for (const row of [0, 2, 3, 6]) {
+    for (let col = 1; col < width; col++) traces.push(...contours[row][col - 1], ...contours[row][col]);
+  }
+  const traceGeometry = new THREE.BufferGeometry();
+  traceGeometry.setAttribute('position', new THREE.Float32BufferAttribute(traces, 3));
+  const seams = new THREE.LineSegments(traceGeometry, new THREE.LineBasicMaterial({
+    color: 0x8aebff, transparent: true, opacity: 0.62, depthWrite: false
+  }));
+  seams.renderOrder = 3;
+  group.add(seams);
 
-  // Headlight & taillight glowing accents on shell
-  const headMat = new THREE.MeshStandardMaterial({
-    color: 0xfef9c3,
-    emissive: 0xfef08a,
-    emissiveIntensity: 0.9,
-    transparent: true,
-    opacity: 0.65,
-    depthWrite: false
-  });
-  const tailMat = new THREE.MeshStandardMaterial({
-    color: 0xfecdd3,
-    emissive: 0xf43f5e,
-    emissiveIntensity: 0.9,
-    transparent: true,
-    opacity: 0.65,
-    depthWrite: false
-  });
-  for (const z of [-1.75, 1.75]) {
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.34, 0.85), headMat);
-    head.position.set(5.78, 1.68, z);
-    group.add(head);
+  const wingMat = new THREE.MeshStandardMaterial({ color: 0x293e50, metalness: 0.55, roughness: 0.37 });
+  const wing = new THREE.Mesh(new RoundedBoxGeometry(0.65, 0.12, 4.28, 2, 0.05), wingMat);
+  wing.position.set(-5.2, 2.76, 0);
+  wing.rotation.z = 0.13;
+  wing.userData.isShell = true;
+  group.add(wing);
+  hitMeshes.push(wing);
 
-    const tail = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.32, 0.95), tailMat);
-    tail.position.set(-5.8, 1.85, z);
-    group.add(tail);
+  const strutGeo = new THREE.BoxGeometry(0.25, 0.46, 0.095);
+  for (const z of [-1.63, 1.63]) {
+    const strut = new THREE.Mesh(strutGeo, wingMat);
+    strut.position.set(-5.12, 2.47, z);
+    strut.rotation.z = 0.18;
+    group.add(strut);
   }
 
   return { group, hitMeshes };
@@ -278,7 +232,7 @@ export function createCarChassis(): CarChassisRig {
   });
 
   // Twin longitudinal chassis rails
-  const railGeo = new THREE.BoxGeometry(10.9, 0.18, 0.32);
+  const railGeo = new RoundedBoxGeometry(10.9, 0.22, 0.37, 2, 0.07);
   for (const z of [-2.15, 2.15]) {
     const rail = new THREE.Mesh(railGeo, frameMat);
     rail.position.set(0, 0.66, z);
@@ -287,8 +241,16 @@ export function createCarChassis(): CarChassisRig {
     root.add(rail);
   }
 
+  const railTrim = new THREE.BoxGeometry(8.78, 0.028, 0.018);
+  const trimMat = new THREE.MeshBasicMaterial({ color: 0x24778d });
+  for (const z of [-2.34, 2.34]) {
+    const strip = new THREE.Mesh(railTrim, trimMat);
+    strip.position.set(0, 0.65, z);
+    root.add(strip);
+  }
+
   // Open skeletal cross-members (hollow air gaps so it clearly looks like a mechanical frame, NOT a PCB)
-  const crossXs = [-5.25, -3.2, -1.2, 0.85, 2.85, 5.25];
+  const crossXs = [-5.25, -0.33, 0.85, 3.32, 5.25];
   const crossGeo = new THREE.BoxGeometry(0.28, 0.14, 4.45);
   for (const x of crossXs) {
     const cross = new THREE.Mesh(crossGeo, strutMat);
@@ -296,6 +258,27 @@ export function createCarChassis(): CarChassisRig {
     cross.receiveShadow = true;
     root.add(cross);
   }
+  // Split the motor support across the crankcase bay. The dropped bridge clears the motor saddle.
+  const rearSupportX = -3.30;
+  for (const side of [-1, 1]) {
+    const sideMember = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.14, 1.69), strutMat);
+    sideMember.position.set(rearSupportX, 0.64, side * 1.38);
+    root.add(sideMember);
+  }
+  const droppedBridge = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.09, 1.18), strutMat);
+  droppedBridge.position.set(rearSupportX, 0.46, 0);
+  root.add(droppedBridge);
+  const powerShelfGeo = new THREE.BoxGeometry(1.6, 0.075, 0.095);
+  for (const z of [-0.07, 0.60]) {
+    const bar = new THREE.Mesh(powerShelfGeo, strutMat);
+    bar.position.set(-1.05, 0.6825, z);
+    root.add(bar);
+  }
+
+  const fastenerGeo = new THREE.CylinderGeometry(0.055, 0.065, 0.035, 6);
+  root.add(instances(fastenerGeo, steelMat, crossXs.length * 2, (part, i) => {
+    part.position.set(crossXs[i % crossXs.length], 0.788, i < crossXs.length ? -2.15 : 2.15);
+  }));
 
   // Two slender inner support bars for mounting individual component cradles
   const innerBarGeo = new THREE.BoxGeometry(9.6, 0.1, 0.14);
@@ -306,7 +289,7 @@ export function createCarChassis(): CarChassisRig {
   }
 
   // Front & rear shock bumpers
-  const bumperGeo = new THREE.BoxGeometry(0.32, 0.34, 4.9);
+  const bumperGeo = new RoundedBoxGeometry(0.43, 0.41, 4.82, 2, 0.11);
   const frontBumper = new THREE.Mesh(bumperGeo, insulatorMat);
   frontBumper.position.set(5.55, 0.78, 0);
   root.add(frontBumper);
@@ -314,80 +297,197 @@ export function createCarChassis(): CarChassisRig {
   rearBumper.position.set(-5.55, 0.78, 0);
   root.add(rearBumper);
 
-  // Rear solid drive axle
-  const rearAxle = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 6.0, 16), steelMat);
-  rearAxle.rotation.x = Math.PI / 2;
-  rearAxle.position.set(-4.65, 1.05, 0);
-  root.add(rearAxle);
-
   // Rear axle bearing blocks
+  const bearingProfile = new THREE.Shape();
+  bearingProfile.moveTo(-0.225, -0.28);
+  bearingProfile.lineTo(0.225, -0.28);
+  bearingProfile.lineTo(0.225, 0.28);
+  bearingProfile.lineTo(-0.225, 0.28);
+  bearingProfile.closePath();
+  const axleOpening = new THREE.Path();
+  axleOpening.absarc(0, REAR_DRIVE.axleY - 0.92, 0.116, 0, Math.PI * 2, true);
+  bearingProfile.holes.push(axleOpening);
+  const bearingGeo = new THREE.ExtrudeGeometry(bearingProfile, { depth: 0.38, bevelEnabled: false })
+    .translate(0, 0, -0.19);
   for (const z of [-2.15, 2.15]) {
-    const bearing = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.52, 0.38), frameMat);
-    bearing.position.set(-4.65, 0.92, z);
+    const bearing = new THREE.Mesh(bearingGeo, frameMat);
+    bearing.position.set(REAR_DRIVE.axleX, 0.92, z);
     root.add(bearing);
   }
 
-  // Rear differential / nylon crown-bevel gear mounted coaxially on rear axle (rotates around axle Z!)
+  // The crown wheel drives the cage, and the two half-shafts turn independently.
+  const rearDifferential = createRearDifferential(steelMat);
   const rearSpurGearMount = new THREE.Group();
-  rearSpurGearMount.position.set(-4.65, 1.05, 0.28);
-  rearSpurGearMount.rotation.x = Math.PI / 2; // Aligns gear's local Y shaft axis with world Z rear axle
-  const rearSpurGear = createGearMesh(0.48, 0.18, 16, 0xe2e8f0, 0.15);
+  rearSpurGearMount.position.z = REAR_DRIVE.crownZ;
+  rearSpurGearMount.rotation.x = Math.PI / 2;
+  const rearSpurGear = createRearGear();
   rearSpurGearMount.add(rearSpurGear);
-  root.add(rearSpurGearMount);
+  rearDifferential.carrier.add(rearSpurGearMount);
+  root.add(rearDifferential.root);
+
+  const wheelAssets = createWheelAssets();
 
   // Rear wheels
   const rearWheels: THREE.Group[] = [];
-  for (const z of [-3.02, 3.02]) {
-    const { pivot, spinner } = createSpokedWheel();
-    pivot.position.set(-4.65, 1.05, z);
+  for (const z of [-REAR_DRIVE.halfTrack, REAR_DRIVE.halfTrack]) {
+    const { pivot, spinner } = createSpokedWheel(wheelAssets);
+    pivot.position.set(REAR_DRIVE.axleX, REAR_DRIVE.axleY, z);
     root.add(pivot);
     rearWheels.push(spinner);
   }
 
   // Front axle beam + steering knuckles
-  const frontBeam = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.24, 4.7), frameMat);
-  frontBeam.position.set(4.65, 0.92, 0);
+  const frontBeam = new THREE.Mesh(new RoundedBoxGeometry(0.32, 0.24, 5.48, 1, 0.038), frameMat);
+  frontBeam.position.set(4.73, 0.92, 0);
   root.add(frontBeam);
+  const kingpinBearingGeo = new THREE.LatheGeometry([
+    new THREE.Vector2(0.077, -0.07), new THREE.Vector2(0.115, -0.07),
+    new THREE.Vector2(0.115, 0.07), new THREE.Vector2(0.077, 0.07), new THREE.Vector2(0.077, -0.07)
+  ], 24);
+  for (const side of [-1, 1]) {
+    const bearing = new THREE.Mesh(kingpinBearingGeo, strutMat);
+    bearing.position.set(4.65, 0.86, side * 2.85);
+    root.add(bearing);
+  }
 
   // Steering rack bar driven by M2 steering motor
   const steeringRack = new THREE.Group();
-  steeringRack.position.set(4.15, 0.88, 0);
-  const rackBar = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.14, 2.3), steelMat);
+  steeringRack.position.set(STEERING.rackX, STEERING.rackY, 0);
+  const rackBar = new THREE.Mesh(new THREE.BoxGeometry(0.093, 0.14, 2.3), steelMat);
   steeringRack.add(rackBar);
   // Rack teeth
-  const rackToothGeo = new THREE.BoxGeometry(0.12, 0.1, 0.08);
-  for (let i = -5; i <= 5; i++) {
-    const t = new THREE.Mesh(rackToothGeo, new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.8, roughness: 0.3 }));
-    t.position.set(0, 0.08, i * 0.16);
-    steeringRack.add(t);
+  const rackTooth = new THREE.Shape();
+  rackTooth.moveTo(-0.044, -0.026);
+  rackTooth.lineTo(0.022, -0.056);
+  rackTooth.lineTo(0.022, 0.056);
+  rackTooth.lineTo(-0.044, 0.026);
+  rackTooth.closePath();
+  const rackToothGeo = new THREE.ExtrudeGeometry(rackTooth, { depth: 0.13, bevelEnabled: false })
+    .translate(0, 0, -0.065).rotateX(-Math.PI / 2);
+  const rackToothMat = new THREE.MeshStandardMaterial({ color: 0xa5b3bd, metalness: 0.76, roughness: 0.34 });
+  steeringRack.add(instances(rackToothGeo, rackToothMat, 11, (part, i) => {
+    part.position.set(-0.061, 0, (i - 5) * STEERING.pitchRadius * Math.PI / 3);
+  }));
+  const rackBallGeo = new THREE.SphereGeometry(0.054, 12, 10);
+  const rackStudGeo = new THREE.CylinderGeometry(0.025, 0.025, 0.114, 10).rotateX(Math.PI / 2);
+  const rackPostGeo = new THREE.CylinderGeometry(0.025, 0.025, 0.088, 10);
+  const rackJointZ = 1.232;
+  const rackJointHeight = 0.06;
+  for (const side of [-1, 1]) {
+    const stud = new THREE.Mesh(rackStudGeo, steelMat);
+    stud.position.set(0, -0.007, side * 1.196);
+    const post = new THREE.Mesh(rackPostGeo, steelMat);
+    post.position.set(0, 0.025, side * rackJointZ);
+    const joint = new THREE.Mesh(rackBallGeo, steelMat);
+    joint.position.set(0, rackJointHeight, side * rackJointZ);
+    steeringRack.add(stud, post, joint);
   }
   root.add(steeringRack);
 
   // Front steering knuckles + wheels
   const frontWheelPivots: THREE.Group[] = [];
   const frontWheelSpinners: THREE.Group[] = [];
-  for (const z of [-3.02, 3.02]) {
-    const { pivot, spinner } = createSpokedWheel();
-    pivot.position.set(4.65, 1.05, z);
-    // Kingpin post
-    const kingpin = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.56, 12), steelMat);
-    kingpin.position.set(0, 0, z > 0 ? -0.45 : 0.45);
-    pivot.add(kingpin);
+  const steeringArms: THREE.Vector3[] = [];
+  const armGeo = new RoundedBoxGeometry(0.268, 0.064, 0.084, 1, 0.027);
+  const rodBallGeo = new THREE.SphereGeometry(0.058, 12, 10);
+  const armStudGeo = new THREE.CylinderGeometry(0.028, 0.032, 0.074, 10);
+  for (const side of [-1, 1]) {
+    const { pivot, spinner } = createSpokedWheel(wheelAssets);
+    pivot.position.set(STEERING.axleX, 1.05, side * 2.85);
+    spinner.position.z = side * 0.57;
+    const kingpin = new THREE.Mesh(new THREE.CylinderGeometry(0.074, 0.074, 0.25, 16), steelMat);
+    const spindle = new THREE.Mesh(new THREE.CylinderGeometry(0.106, 0.106, 0.52, 16).rotateX(Math.PI / 2), steelMat);
+    spindle.position.z = side * 0.313;
+    const joint = new THREE.Vector3(-0.235, 0.106, -side * 0.18);
+    const arm = new THREE.Mesh(armGeo, steelMat);
+    arm.position.set(joint.x * 0.44, joint.y - 0.07, joint.z * 0.44);
+    arm.rotation.y = Math.atan2(-joint.z, joint.x);
+    const stud = new THREE.Mesh(armStudGeo, steelMat);
+    stud.position.copy(joint);
+    stud.position.y -= 0.045;
+    const rodBall = new THREE.Mesh(rodBallGeo, steelMat);
+    rodBall.position.copy(joint);
+    steeringArms.push(joint);
+    pivot.add(kingpin, spindle, arm, stud, rodBall);
     root.add(pivot);
     frontWheelPivots.push(pivot);
     frontWheelSpinners.push(spinner);
   }
 
-  // Chrome steering tie rods linking steeringRack to front wheel knuckles
-  const rodGeo = new THREE.CylinderGeometry(0.045, 0.045, 1.55, 10);
+  // Steel tie rods with hex adjusters, locknuts and flattened ends.
+  const leftPivot = frontWheelPivots[0].position;
+  const leftArm = steeringArms[0];
+  const armLength = Math.hypot(leftArm.x, leftArm.z);
+  const tieRodSpan = Math.hypot(leftPivot.x + leftArm.x - STEERING.rackX, leftPivot.z + leftArm.z + rackJointZ);
+  const jointHeightDifference = leftPivot.y + leftArm.y - STEERING.rackY - rackJointHeight;
+  const rodGeo = new THREE.CylinderGeometry(0.045, 0.045, Math.hypot(tieRodSpan, jointHeightDifference) - 0.164, 10);
   rodGeo.rotateX(Math.PI / 2);
-  const tieRodLeft = new THREE.Mesh(rodGeo, steelMat);
-  tieRodLeft.position.set(4.32, 0.92, -1.85);
-  root.add(tieRodLeft);
+  const rodPieces = [new THREE.CylinderGeometry(0.059, 0.059, 0.31, 6).rotateX(Math.PI / 2)];
+  for (const side of [-1, 1]) {
+    rodPieces.push(new THREE.CylinderGeometry(0.064, 0.064, 0.062, 6).rotateX(Math.PI / 2).translate(0, 0, side * 0.19));
+  }
+  const adjusterGeo = mergeGeometries(rodPieces)!;
+  for (const part of rodPieces) part.dispose();
+  function buildTieRod(z: number) {
+    const rod = new THREE.Mesh(rodGeo, steelMat);
+    rod.position.set(4.32, 0.92, z);
+    rod.add(new THREE.Mesh(adjusterGeo, strutMat));
+    root.add(rod);
+    return rod;
+  }
+  const tieRodLeft = buildTieRod(-1.85);
+  const tieRodRight = buildTieRod(1.85);
+  const tieRods = [tieRodLeft, tieRodRight];
+  const socketProfile = [
+    [0.062, -0.021], [0.073, -0.021], [0.077, -0.014], [0.077, 0.014],
+    [0.073, 0.021], [0.062, 0.021], [0.062, -0.021]
+  ];
+  const sockets = new THREE.InstancedMesh(
+    new THREE.LatheGeometry(socketProfile.map(([r, y]) => new THREE.Vector2(r, y)), 16), strutMat, 4
+  );
+  sockets.name = 'steering-link-sockets';
+  sockets.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  root.add(sockets);
+  const jointLocal = new THREE.Vector3();
+  const rackEnd = new THREE.Vector3();
+  const rodVector = new THREE.Vector3();
+  const rodAxis = new THREE.Vector3(0, 0, 1);
+  const socketMatrix = new THREE.Matrix4();
 
-  const tieRodRight = new THREE.Mesh(rodGeo, steelMat);
-  tieRodRight.position.set(4.32, 0.92, 1.85);
-  root.add(tieRodRight);
+  function updateSteeringLinkage(rackShift: number) {
+    let totalAngle = 0;
+    for (let i = 0; i < tieRods.length; i++) {
+      const side = i === 0 ? -1 : 1;
+      const rod = tieRods[i];
+      const pivot = frontWheelPivots[i];
+      const arm = steeringArms[i];
+      rackEnd.set(STEERING.rackX, STEERING.rackY + rackJointHeight, side * rackJointZ + rackShift);
+      // The outer joint lies on the steering arm's circle and the fixed-length tie rod's circle.
+      const dx = rackEnd.x - pivot.position.x;
+      const dz = rackEnd.z - pivot.position.z;
+      const distance = Math.hypot(dx, dz);
+      const cosine = (armLength ** 2 + distance ** 2 - tieRodSpan ** 2) / (2 * armLength * distance);
+      const jointDirection = Math.atan2(dz, dx) - side * Math.acos(THREE.MathUtils.clamp(cosine, -1, 1));
+      const angle = THREE.MathUtils.euclideanModulo(Math.atan2(arm.z, arm.x) - jointDirection + Math.PI, 2 * Math.PI) - Math.PI;
+      pivot.rotation.y = rackShift === 0 ? 0 : angle;
+      totalAngle += pivot.rotation.y;
+      jointLocal.copy(arm).applyAxisAngle(THREE.Object3D.DEFAULT_UP, pivot.rotation.y).add(pivot.position);
+      rodVector.subVectors(jointLocal, rackEnd);
+      rod.position.copy(rackEnd).addScaledVector(rodVector, 0.5);
+      rod.quaternion.setFromUnitVectors(rodAxis, rodVector.normalize());
+      sockets.setMatrixAt(i * 2, socketMatrix.makeTranslation(rackEnd.x, rackEnd.y, rackEnd.z));
+      sockets.setMatrixAt(i * 2 + 1, socketMatrix.makeTranslation(jointLocal.x, jointLocal.y, jointLocal.z));
+    }
+    sockets.instanceMatrix.needsUpdate = true;
+    sockets.computeBoundingSphere();
+    return totalAngle / tieRods.length;
+  }
+  let meanSteerAngle = updateSteeringLinkage(0);
+
+  const opaqueMeshes: THREE.Mesh[] = [];
+  root.traverse((part) => {
+    if (part instanceof THREE.Mesh) opaqueMeshes.push(part);
+  });
 
   // Build semi-transparent clickable shell
   const { group: shellGroup, hitMeshes: shellHitMeshes } = buildTranslucentShell();
@@ -401,10 +501,12 @@ export function createCarChassis(): CarChassisRig {
     root,
     shellGroup,
     shellHitMeshes,
+    opaqueMeshes,
     rearWheels,
     frontWheelPivots,
     frontWheelSpinners,
     rearSpurGear,
+    rearDifferential,
     steeringRack,
     tieRodLeft,
     tieRodRight,
@@ -422,37 +524,34 @@ export function createCarChassis(): CarChassisRig {
       wheelAngularVel += (targetVel - wheelAngularVel) * Math.min(1, dt * accelRate);
       if (Math.abs(wheelAngularVel) < 0.01 && driveDir === 0) wheelAngularVel = 0;
 
-      // Rotate rear wheels & coaxial rear axle gear (Forward = +X -> wheel top rolls toward +X -> negative Z angle)
-      const deltaAngle = -wheelAngularVel * dt;
-      for (const w of rearWheels) {
-        w.rotation.z += deltaAngle;
-      }
-      // rearSpurGear sits inside rearSpurGearMount (rotation.x = +PI/2), so local Y IS world +Z axle!
-      rearSpurGear.rotation.y += deltaAngle;
-
-      // Also gently spin front wheels slightly only if desired? Actually rear-wheel-drive toy car:
-      // keep front wheels free-spinning stationary so RWD mechanics are super accurate!
-
       // Smooth front wheel steering with spring return to center
       // Left (steerDir = -1): wheel nose turns toward -Z -> rotation.y positive!
       // Right (steerDir = +1): wheel nose turns toward +Z -> rotation.y negative!
       const targetSteer = -steerDir * 0.44; // ±25 degrees
       const steerRate = steerDir !== 0 ? 11.0 : 8.5;
+      const previousSteerAngle = steerAngle;
       steerAngle += (targetSteer - steerAngle) * Math.min(1, dt * steerRate);
+      if (steerDir === 0 && Math.abs(steerAngle) < 1e-5) steerAngle = 0;
 
-      for (const p of frontWheelPivots) {
-        p.rotation.y = steerAngle;
+      if (previousSteerAngle !== steerAngle) {
+        const rackShift = steerAngle * STEERING.rackTravelPerRadian;
+        steeringRack.position.z = rackShift;
+        meanSteerAngle = updateSteeringLinkage(rackShift);
       }
 
-      // Slide steering rack & tilt tie rods proportionally
-      const rackShift = steerAngle * 0.65;
-      steeringRack.position.z = rackShift;
-      tieRodLeft.position.z = -1.85 + rackShift * 0.55;
-      tieRodRight.position.z = 1.85 + rackShift * 0.55;
-      tieRodLeft.rotation.y = steerAngle * 0.25;
-      tieRodRight.rotation.y = steerAngle * 0.25;
-
-      return { wheelAngularVel, steerAngle };
+      const rearSpeeds = getRearWheelSpeeds(wheelAngularVel, meanSteerAngle);
+      if (wheelAngularVel !== 0) {
+        const leftAngle = -rearSpeeds.left * dt;
+        const rightAngle = -rearSpeeds.right * dt;
+        rearWheels[0].rotation.z += leftAngle;
+        rearWheels[1].rotation.z += rightAngle;
+        rearDifferential.rotate(-wheelAngularVel * dt, leftAngle, rightAngle);
+      }
+      return {
+        wheelAngularVel, steerAngle,
+        leftRearAngularVel: rearSpeeds.left,
+        rightRearAngularVel: rearSpeeds.right
+      };
     }
   };
 }
