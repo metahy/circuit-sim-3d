@@ -14,6 +14,8 @@
 
 </div>
 
+![Circuit Sim 3D 工作台，展示面包板上的无线电机驱动电路与实时仪表](./docs/images/simulator-demo.png)
+
 ---
 
 ## 📖 项目简介
