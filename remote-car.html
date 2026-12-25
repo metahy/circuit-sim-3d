@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>玩具遥控车内部电路 3D 原理演示</title>
+</head>
+<body>
+  <div id="app">
+    <div id="canvas-container"></div>
+    <div id="labels-layer"></div>
+
+    <!-- Top Header Bar -->
+    <header class="hud-header">
+      <div class="brand">
+        <div class="brand-badge">3D CIRCUIT LAB</div>
+        <div>
+          <h1>玩具遥控车内部电路工作原理演示</h1>
+          <p class="subtitle">无 PCB 立体分层飞线 · 电流与控制信号实时可视化 · 拖拽旋转 / 滚轮缩放 / 点击元器件查看引脚</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <a href="./" class="hud-btn" style="text-decoration:none;border-color:rgba(16,185,129,0.55);background:rgba(6,78,59,0.45);color:#a7f3d0" title="打开 3D 电路与面包板模拟器">
+          <span>🛠️ 打开电路模拟器</span>
+        </a>
+        <button id="btn-schematic" class="hud-btn schematic-btn" title="打开或关闭 2D 电子原理电路图（支持实时 WASD 流动与点击定位 3D 元件）">
+          <span>📐 电路图: <strong id="schematic-status-text">关闭</strong></span>
+        </button>
+        <button id="btn-bom" class="hud-btn bom-btn" title="查看全部常见低成本元器件型号、白话作用与淘宝/立创搜索词">
+          <span>📋 元器件清单 (约¥24.5)</span>
+        </button>
+        <button id="btn-power" class="hud-btn active" title="点击切换总电源开关 (KCD1-101)">
+          <span class="dot"></span>
+          <span>电源: <strong id="power-status-text">ON (7.4V)</strong></span>
+        </button>
+        <button id="btn-shell" class="hud-btn" title="隐藏或显示半透明车壳（也可直接点击3D车壳隐藏）">
+          <span>车壳: <strong id="shell-status-text">半透明显示</strong></span>
+        </button>
+        <button id="btn-labels" class="hud-btn active" title="显示或隐藏元器件名称标牌">
+          <span>标牌: <strong id="labels-status-text">开启</strong></span>
+        </button>
+        <button id="btn-reset-cam" class="hud-btn" title="重置相机视角">
+          <span>重置视角</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Left Legend & Telemetry Panel -->
+    <aside class="hud-legend">
+      <div class="panel-section">
+        <div class="panel-title">分层飞线与信号图例</div>
+        <div class="legend-grid">
+          <div class="legend-item">
+            <span class="swatch swatch-gnd"></span>
+            <span class="legend-label">GND 地线（底盘下方，功率地独立）</span>
+            <span class="layer-tag">底面</span>
+          </div>
+          <div class="legend-item">
+            <span class="swatch swatch-vbat"></span>
+            <span class="legend-label">7.4V 电池主电源（大电流分路）</span>
+            <span class="layer-tag">L1</span>
+          </div>
+          <div class="legend-item">
+            <span class="swatch swatch-v5"></span>
+            <span class="legend-label">5V 稳压逻辑链（小电流省线串联）</span>
+            <span class="layer-tag">L2</span>
+          </div>
+          <div class="legend-item">
+            <span class="swatch swatch-rf"></span>
+            <span class="legend-label">YK04 无线按键信号 (D0-D3/VT)</span>
+            <span class="layer-tag">L3</span>
+          </div>
+          <div class="legend-item">
+            <span class="swatch swatch-ctrl"></span>
+            <span class="legend-label">STC51 → L293D 调速/方向控制</span>
+            <span class="layer-tag">L4</span>
+          </div>
+          <div class="legend-item">
+            <span class="swatch swatch-drv"></span>
+            <span class="legend-label">后轮驱动电流 (+ C3 消火花)</span>
+            <span class="layer-tag">L5</span>
+          </div>
+          <div class="legend-item">
+            <span class="swatch swatch-str"></span>
+            <span class="legend-label">前轮转向电流 (+ R1 限流/C4)</span>
+            <span class="layer-tag">L5</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel-section">
+        <div class="panel-title">实时电路工作状态</div>
+        <div id="telemetry-state" class="telemetry-box">
+          <div class="telemetry-row">
+            <span class="t-key">驱动通道</span>
+            <span id="state-drive" class="t-val idle">待机 (0A)</span>
+          </div>
+          <div class="telemetry-row">
+            <span class="t-key">转向通道</span>
+            <span id="state-steer" class="t-val idle">回中 (0°)</span>
+          </div>
+          <div class="telemetry-row">
+            <span class="t-key">逻辑供电</span>
+            <span id="state-logic" class="t-val on">LM7805 → 5.0V</span>
+          </div>
+        </div>
+        <div id="signal-flow-text" class="signal-chain">
+          待机中：按下 W/A/S/D 发送 433MHz 无线按键信号，观察 YK04 → STC8G1K08 → L293D → 电机 的信号与电流流向
+        </div>
+      </div>
+
+      <div class="panel-section tips-section">
+        <div class="tip-line">🖱️ <b>点击元器件</b>：右侧弹出详情，支持分组筛选与悬浮引脚行联动单线</div>
+        <div class="tip-line">⚡ <b>点击/悬浮单根飞线或针脚</b>：锁定加粗对应连线并亮出两端名称</div>
+        <div class="tip-line">❌ <b>点击空白处 / 按 Esc</b>：取消锁定高亮并收起右侧面板</div>
+        <div class="tip-line">🚗 <b>点击半透明车壳</b>：隐藏车壳；翻到底盘下方可清晰查看 GND 地线</div>
+      </div>
+    </aside>
+
+    <!-- Bottom-Right WASD Control Pad -->
+    <section class="wasd-panel">
+      <div class="wasd-header">
+        <span class="panel-title">遥控方向控制 (WASD)</span>
+        <label class="latch-toggle" title="开启后点击按键保持按下状态，方便单手旋转视角观察">
+          <input type="checkbox" id="chk-latch" />
+          <span>锁定保持</span>
+        </label>
+      </div>
+      <div class="wasd-grid">
+        <div class="wasd-spacer"></div>
+        <button class="keycap" data-key="w" id="key-w">
+          <span class="k-letter">W</span>
+          <span class="k-sub">前进</span>
+        </button>
+        <div class="wasd-spacer"></div>
+        <button class="keycap" data-key="a" id="key-a">
+          <span class="k-letter">A</span>
+          <span class="k-sub">左转</span>
+        </button>
+        <button class="keycap" data-key="s" id="key-s">
+          <span class="k-letter">S</span>
+          <span class="k-sub">后退</span>
+        </button>
+        <button class="keycap" data-key="d" id="key-d">
+          <span class="k-letter">D</span>
+          <span class="k-sub">右转</span>
+        </button>
+      </div>
+      <div class="wasd-hint">支持键盘 W/A/S/D 组合按下（如 W+A 前进左转），车辆保持静止演示内部工作原理</div>
+    </section>
+
+    <!-- Right-Side Slide-Over Pinout Inspector Drawer (Default Closed, Opens on Component Click) -->
+    <aside id="pinout-card" class="pinout-card hidden">
+      <div class="pinout-header">
+        <div>
+          <div id="pc-name" class="pc-name"></div>
+          <div id="pc-model" class="pc-model"></div>
+        </div>
+        <div class="pc-header-right">
+          <div id="pc-pincount" class="pc-badge"></div>
+          <button id="btn-pc-close" class="pc-close-btn" title="关闭侧面板并取消高亮 (Esc)">✕</button>
+        </div>
+      </div>
+      <div class="pc-buy-bar">
+        <span id="pc-price" class="pc-price"></span>
+        <span id="pc-search" class="pc-search"></span>
+      </div>
+      <div id="pc-actions" class="pc-actions hidden"></div>
+      <div id="pc-desc" class="pc-desc"></div>
+      <div id="pc-filters" class="pc-filters hidden"></div>
+      <div class="pc-table-tip">💡 悬浮或点击下方引脚行，可单独加粗该脚连线并在 3D 亮出两端完整名称</div>
+      <div class="pinout-table-wrap">
+        <table class="pinout-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>引脚名称</th>
+              <th>功能说明</th>
+              <th>实时状态</th>
+            </tr>
+          </thead>
+          <tbody id="pc-tbody"></tbody>
+        </table>
+      </div>
+    </aside>
+
+    <!-- Floating Wire / Single-Pin Hover Inspector Card -->
+    <div id="wire-card" class="wire-card hidden">
+      <div class="wire-card-head">
+        <span id="wc-title" class="wc-title"></span>
+        <span id="wc-kind" class="wc-kind"></span>
+      </div>
+      <div id="wc-body" class="wc-endpoints"></div>
+    </div>
+
+    <!-- Interactive 2D Circuit Schematic Modal -->
+    <div id="schematic-modal" class="bom-modal hidden">
+      <div class="schematic-dialog">
+        <div class="bom-header">
+          <div>
+            <h2>玩具遥控车完整电路原理图（14 元件防重启稳妥版）</h2>
+            <p class="bom-sub">与 3D 飞线完全一一对应 · 支持直接按 W/A/S/D 实时观察信号与电流方向 · 点击元器件可跳转至 3D 模型定位</p>
+          </div>
+          <button id="btn-schematic-close" class="hud-btn">✕ 关闭电路图</button>
+        </div>
+        <div id="schematic-svg-container" class="schematic-svg-wrap"></div>
+        <div id="sch-live-banner" class="bom-footer">
+          💡 提示：直接按键盘 W/A/S/D 可在电路图上实时看到信号与电流流向；点击任意元器件方块可跳转至 3D 模型高亮查看
+        </div>
+      </div>
+    </div>
+
+    <!-- Beginner-Friendly Common Low-Cost BOM Modal -->
+    <div id="bom-modal" class="bom-modal hidden">
+      <div class="bom-dialog">
+        <div class="bom-header">
+          <div>
+            <h2>常见低成本元器件采购清单（含防重启保护，整套约 ¥24.5）</h2>
+            <p class="bom-sub">已升级 KCD1 大电流开关、C1/C2 稳压滤波电容、C5 1000µF 驱动大电容、C3/C4 消火花电容与 R1 限流电阻，全部为淘宝 / 立创现货直插件</p>
+          </div>
+          <button id="btn-bom-close" class="hud-btn">✕ 关闭</button>
+        </div>
+        <div class="bom-table-wrap">
+          <table class="bom-table">
+            <thead>
+              <tr>
+                <th>元器件名称</th>
+                <th>常见通用型号</th>
+                <th>引脚数</th>
+                <th>大白话作用</th>
+                <th>参考单价</th>
+                <th>淘宝/立创搜索词</th>
+              </tr>
+            </thead>
+            <tbody id="bom-tbody"></tbody>
+          </table>
+        </div>
+        <div class="bom-footer">
+          💡 提示：点击表格中任意一行，即可关闭清单并定位高亮该元器件。另需准备 1 卷 24AWG 硅胶细导线（几块钱）即可按 3D 飞线方式直接焊接连通，无需定制 PCB 电路板。
+        </div>
+      </div>
+    </div>
+  </div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

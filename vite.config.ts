@@ -9,8 +9,9 @@ export default defineConfig({
   build: {
     rollupOptions: {
       input: {
-        main: resolve(__dirname, 'index.html'),
-        simulator: resolve(__dirname, 'simulator.html')
+        simulator: resolve(__dirname, 'index.html'),
+        remoteCar: resolve(__dirname, 'remote-car.html'),
+        simulatorRedirect: resolve(__dirname, 'simulator.html')
       }
     }
   }
