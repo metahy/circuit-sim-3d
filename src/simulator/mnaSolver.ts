@@ -174,16 +174,26 @@ interface WireDynamicState {
 
 /** Cached integer-indexed netlist so static topologies skip UnionFind & 400-hole scans every frame */
 interface CompiledTopology {
-  key: string;
   nodeCount: number;
+  /** Cached catalog specs aligned with components[] */
+  specs: ReturnType<typeof getCatalogItem>[];
   /** Node index per component pin (compIndex -> Int32Array of length spec.pins.length, -1 = 0V GND) */
   compPinNodes: Int32Array[];
   /** Node indices per wire: [from0, to0, from1, to1, ...]; -2 marks a dangling/invalid endpoint */
   wireNodes: Int32Array;
   stampComponentIndices: number[];
+  /** Subset of stampComponentIndices that require nonlinear convergence checks */
+  nonlinearComponentIndices: number[];
+  /** Subset of components[] with >=2 pins (non-breadboard) that advance dynamic/thermal state */
+  activeComponentIndices: number[];
   stampWireIndices: number[];
   boardModelMap: Map<string, string>;
   measurementNodes: Map<string, { index: number; island: string }>;
+  /** Zero-alloc topology snapshot for 60Hz equality check without building concatenated strings */
+  compSnapshot: { uid: string; modelId: string; x: number; y: number; z: number; rotQuarter: number }[];
+  wireSnapshot: { uid: string; fromType: 'pin' | 'hole'; fromA: string; fromB: string; toType: 'pin' | 'hole'; toA: string; toB: string }[];
+  detachedCompUid: string | null;
+  detachedWireUid: string | null;
 }
 
 const SW_CLOSED_R = 0.03;
@@ -199,11 +209,35 @@ export class CircuitMNASolver {
   private wireStates = new Map<string, WireDynamicState>();
   private simTime = 0;
 
-  // Cached topology + reusable flat linear-algebra buffers
+  // Cached topology + reusable flat linear-algebra & telemetry buffers (zero per-frame heap churn)
   private compiledTopo: CompiledTopology | null = null;
   private matA = new Float64Array(0);
   private vecB = new Float64Array(0);
   private lastV = new Float64Array(0);
+  private finalCompCurrent = new Float64Array(0);
+  private finalCompPower = new Float64Array(0);
+  private finalCompVoltage = new Float64Array(0);
+  private curN = 0;
+  private readonly stampConductanceBound = (i: number, j: number, g: number) => {
+    const N = this.curN;
+    const A = this.matA;
+    if (i >= 0) A[i * N + i] += g;
+    if (j >= 0) A[j * N + j] += g;
+    if (i >= 0 && j >= 0) {
+      A[i * N + j] -= g;
+      A[j * N + i] -= g;
+    }
+  };
+  private readonly stampCurrentBound = (fromIdx: number, toIdx: number, amps: number) => {
+    const b = this.vecB;
+    if (fromIdx >= 0) b[fromIdx] -= amps;
+    if (toIdx >= 0) b[toIdx] += amps;
+  };
+  private readonly readVoltageBound = (node: number) => (node >= 0 ? this.lastV[node] : 0);
+  private readonly signalStampsBound = {
+    conductance: this.stampConductanceBound,
+    current: this.stampCurrentBound
+  };
 
   resetAllStates() {
     this.states.clear();
@@ -291,26 +325,60 @@ export class CircuitMNASolver {
     return st;
   }
 
-  private computeTopologyKey(
+  private matchesCompiledTopology(
+    topo: CompiledTopology,
     components: SimComponentInstance[],
     wires: SimWireInstance[],
-    detachedCompUid: string | null = null,
-    detachedWireUid: string | null = null
-  ): string {
-    const parts: string[] = [];
-    for (const c of components) {
-      parts.push(`${c.uid}@${c.modelId}:${c.x.toFixed(3)},${(c.y ?? 0).toFixed(3)},${c.z.toFixed(3)},${c.rotQuarter}`);
+    detachedCompUid: string | null,
+    detachedWireUid: string | null
+  ): boolean {
+    if (topo.detachedCompUid !== detachedCompUid || topo.detachedWireUid !== detachedWireUid) return false;
+    const cs = topo.compSnapshot;
+    if (cs.length !== components.length) return false;
+    for (let i = 0; i < components.length; i++) {
+      const c = components[i];
+      const s = cs[i];
+      if (
+        c.uid !== s.uid ||
+        c.modelId !== s.modelId ||
+        c.rotQuarter !== s.rotQuarter ||
+        Math.abs(c.x - s.x) > 5e-4 ||
+        Math.abs((c.y ?? 0) - s.y) > 5e-4 ||
+        Math.abs(c.z - s.z) > 5e-4
+      ) {
+        return false;
+      }
     }
-    parts.push('|');
-    for (const w of wires) {
-      const f = w.from.type === 'pin' ? `p:${w.from.compUid}:${w.from.pinId}` : `h:${w.from.boardUid}:${w.from.holeId}`;
-      const t = w.to.type === 'pin' ? `p:${w.to.compUid}:${w.to.pinId}` : `h:${w.to.boardUid}:${w.to.holeId}`;
-      parts.push(`${w.uid}=${f}->${t}`);
+    const ws = topo.wireSnapshot;
+    if (ws.length !== wires.length) return false;
+    for (let i = 0; i < wires.length; i++) {
+      const w = wires[i];
+      const s = ws[i];
+      if (w.uid !== s.uid || w.from.type !== s.fromType || w.to.type !== s.toType) return false;
+      const fa = w.from.type === 'pin' ? w.from.compUid : w.from.boardUid;
+      const fb = w.from.type === 'pin' ? w.from.pinId : w.from.holeId;
+      const ta = w.to.type === 'pin' ? w.to.compUid : w.to.boardUid;
+      const tb = w.to.type === 'pin' ? w.to.pinId : w.to.holeId;
+      if (fa !== s.fromA || fb !== s.fromB || ta !== s.toA || tb !== s.toB) return false;
     }
-    if (detachedCompUid || detachedWireUid) {
-      parts.push(`|det:${detachedCompUid ?? ''}:${detachedWireUid ?? ''}`);
+    return true;
+  }
+
+  private pruneDeletedStates(components: SimComponentInstance[], wires: SimWireInstance[]) {
+    if (this.states.size > components.length) {
+      const aliveIds = new Set<string>();
+      for (const c of components) aliveIds.add(c.uid);
+      for (const k of this.states.keys()) {
+        if (!aliveIds.has(k)) this.states.delete(k);
+      }
     }
-    return parts.join(';');
+    if (this.wireStates.size > wires.length) {
+      const aliveWireIds = new Set<string>();
+      for (const w of wires) aliveWireIds.add(w.uid);
+      for (const k of this.wireStates.keys()) {
+        if (!aliveWireIds.has(k)) this.wireStates.delete(k);
+      }
+    }
   }
 
   private compileTopology(
@@ -319,12 +387,16 @@ export class CircuitMNASolver {
     detachedCompUid: string | null = null,
     detachedWireUid: string | null = null
   ): CompiledTopology {
-    const key = this.computeTopologyKey(components, wires, detachedCompUid, detachedWireUid);
-    if (this.compiledTopo && this.compiledTopo.key === key) {
+    if (this.compiledTopo && this.matchesCompiledTopology(this.compiledTopo, components, wires, detachedCompUid, detachedWireUid)) {
       return this.compiledTopo;
     }
+    this.pruneDeletedStates(components, wires);
 
-    const boards = components.filter((c) => getCatalogItem(c.modelId).kind === 'breadboard');
+    const specs = components.map((c) => getCatalogItem(c.modelId));
+    const boards: SimComponentInstance[] = [];
+    for (let i = 0; i < components.length; i++) {
+      if (specs[i].kind === 'breadboard') boards.push(components[i]);
+    }
     const compUidSet = new Set(components.map((c) => c.uid));
     const boardModelMap = new Map<string, string>(boards.map((b) => [b.uid, b.modelId]));
 
@@ -452,14 +524,38 @@ export class CircuitMNASolver {
     }
 
     const stampComponentIndices: number[] = [];
+    const nonlinearComponentIndices: number[] = [];
+    const activeComponentIndices: number[] = [];
     const compPinNodes: Int32Array[] = components.map((comp, ci) => {
-      const spec = getCatalogItem(comp.modelId);
+      const spec = specs[ci];
       if (spec.kind === 'breadboard' || spec.pins.length === 0) return new Int32Array(0);
       const arr = new Int32Array(spec.pins.length);
       for (let i = 0; i < spec.pins.length; i++) {
         arr[i] = getNodeIdx(pinNodeKey(comp.uid, spec.pins[i].id));
       }
-      if (arr.length >= 2 && arr.some((node) => node >= 0)) stampComponentIndices.push(ci);
+      if (arr.length >= 2) {
+        activeComponentIndices.push(ci);
+        if (arr.some((node) => node >= 0)) {
+          stampComponentIndices.push(ci);
+          if (
+            spec.kind === 'led' ||
+            spec.kind === 'diode' ||
+            spec.kind === 'buzzer' ||
+            spec.kind === 'rgb_led' ||
+            spec.kind === 'npn' ||
+            spec.kind === 'relay' ||
+            spec.kind === 'rf_yk04' ||
+            spec.kind === 'l293d' ||
+            spec.kind === 'regulator' ||
+            spec.kind === 'ne555' ||
+            spec.kind === 'lm393' ||
+            spec.kind === 'nmos' ||
+            spec.kind === 'piezo'
+          ) {
+            nonlinearComponentIndices.push(ci);
+          }
+        }
+      }
       return arr;
     });
 
@@ -477,9 +573,39 @@ export class CircuitMNASolver {
       }
     }
 
+    const compSnapshot = components.map((c) => ({
+      uid: c.uid,
+      modelId: c.modelId,
+      x: c.x,
+      y: c.y ?? 0,
+      z: c.z,
+      rotQuarter: c.rotQuarter
+    }));
+    const wireSnapshot = wires.map((w) => ({
+      uid: w.uid,
+      fromType: w.from.type,
+      fromA: w.from.type === 'pin' ? w.from.compUid : w.from.boardUid,
+      fromB: w.from.type === 'pin' ? w.from.pinId : w.from.holeId,
+      toType: w.to.type,
+      toA: w.to.type === 'pin' ? w.to.compUid : w.to.boardUid,
+      toB: w.to.type === 'pin' ? w.to.pinId : w.to.holeId
+    }));
+
     const topo: CompiledTopology = {
-      key, nodeCount: nextIdx, compPinNodes, wireNodes, stampComponentIndices, stampWireIndices,
-      boardModelMap, measurementNodes
+      nodeCount: nextIdx,
+      specs,
+      compPinNodes,
+      wireNodes,
+      stampComponentIndices,
+      nonlinearComponentIndices,
+      activeComponentIndices,
+      stampWireIndices,
+      boardModelMap,
+      measurementNodes,
+      compSnapshot,
+      wireSnapshot,
+      detachedCompUid,
+      detachedWireUid
     };
     this.compiledTopo = topo;
 
@@ -489,6 +615,11 @@ export class CircuitMNASolver {
     if (this.vecB.length < N) this.vecB = new Float64Array(N);
     if (this.lastV.length !== N) this.lastV = new Float64Array(N);
     else this.lastV.fill(0);
+    if (this.finalCompCurrent.length < components.length) {
+      this.finalCompCurrent = new Float64Array(components.length);
+      this.finalCompPower = new Float64Array(components.length);
+      this.finalCompVoltage = new Float64Array(components.length);
+    }
 
     return topo;
   }
@@ -522,21 +653,12 @@ export class CircuitMNASolver {
     detachedCompUid: string | null = null,
     detachedWireUid: string | null = null
   ): SimFrameResult {
-    // Prune deleted components & wires
-    const aliveIds = new Set(components.map((c) => c.uid));
-    for (const k of Array.from(this.states.keys())) {
-      if (!aliveIds.has(k)) this.states.delete(k);
-    }
-    const aliveWireIds = new Set(wires.map((w) => w.uid));
-    for (const k of Array.from(this.wireStates.keys())) {
-      if (!aliveWireIds.has(k)) this.wireStates.delete(k);
-    }
-
     const warnings: string[] = [];
     const errors: string[] = [];
 
     // Fast path when paused: zero UnionFind / MNA overhead at 60fps
     if (!running) {
+      this.pruneDeletedStates(components, wires);
       const compOut: Record<string, SimComponentTelemetry> = {};
       const wireOut: Record<string, SimWireTelemetry> = {};
       for (const comp of components) {
@@ -575,11 +697,11 @@ export class CircuitMNASolver {
 
     const topo = this.compileTopology(components, wires, detachedCompUid, detachedWireUid);
     const N = topo.nodeCount;
+    this.curN = N;
     const A = this.matA;
     const b = this.vecB;
     const lastV = this.lastV;
-
-    const specs = components.map((c) => getCatalogItem(c.modelId));
+    const specs = topo.specs;
     const compStates = components.map((c) => this.getState(c.uid));
     const wireStateList = wires.map((w) => this.getWireState(w.uid));
     let stepLimit = Infinity;
@@ -597,37 +719,30 @@ export class CircuitMNASolver {
       }
     }
 
-    // Preserve the default work on ordinary circuits. Bound additional solves by matrix size.
+    // Preserve the default work on ordinary circuits; bound additional O(N^3) solves cleanly on larger matrices.
     const clampedFrameDt = Math.max(1e-6, Math.min(frameDt, 0.033));
     let substeps = DEFAULT_SUBSTEPS;
     if (Number.isFinite(stepLimit) && stepLimit < clampedFrameDt / DEFAULT_SUBSTEPS) {
-      const solveBudget = Math.min(MAX_SIGNAL_SUBSTEPS, Math.floor(SIGNAL_MATRIX_WORK_BUDGET / Math.max(1, N * N)));
+      const cubicWork = Math.max(1, N * N * Math.max(10, N) * 0.1);
+      const solveBudget = Math.min(MAX_SIGNAL_SUBSTEPS, Math.max(DEFAULT_SUBSTEPS, Math.floor(SIGNAL_MATRIX_WORK_BUDGET / cubicWork)));
       const needed = Math.ceil(clampedFrameDt / Math.max(FASTEST_SIGNAL_STEP, stepLimit));
       substeps = Math.max(DEFAULT_SUBSTEPS, Math.min(solveBudget, needed));
     }
     const dt = clampedFrameDt / substeps;
     const gWire = 1 / WIRE_R;
 
-    const stampConductance = (i: number, j: number, g: number) => {
-      if (i >= 0) A[i * N + i] += g;
-      if (j >= 0) A[j * N + j] += g;
-      if (i >= 0 && j >= 0) {
-        A[i * N + j] -= g;
-        A[j * N + i] -= g;
-      }
-    };
+    const stampConductance = this.stampConductanceBound;
+    const stampCurrent = this.stampCurrentBound;
+    const readVoltage = this.readVoltageBound;
+    const signalStamps = this.signalStampsBound;
 
-    const stampCurrent = (fromIdx: number, toIdx: number, amps: number) => {
-      if (fromIdx >= 0) b[fromIdx] -= amps;
-      if (toIdx >= 0) b[toIdx] += amps;
-    };
-    const readVoltage = (node: number) => node >= 0 ? lastV[node] : 0;
-    const signalStamps = { conductance: stampConductance, current: stampCurrent };
-
-    // Capture exact final-substep pre-integration currents/powers for telemetry (avoids post-update capV/omega distortion!)
-    const finalCompCurrent = new Float64Array(components.length);
-    const finalCompPower = new Float64Array(components.length);
-    const finalCompVoltage = new Float64Array(components.length);
+    // Reuse flat telemetry buffers (zero per-frame Float64Array allocations)
+    const finalCompCurrent = this.finalCompCurrent;
+    const finalCompPower = this.finalCompPower;
+    const finalCompVoltage = this.finalCompVoltage;
+    finalCompCurrent.fill(0, 0, components.length);
+    finalCompPower.fill(0, 0, components.length);
+    finalCompVoltage.fill(0, 0, components.length);
 
     for (let stepIdx = 0; stepIdx < substeps; stepIdx++) {
       this.simTime += dt;
@@ -817,9 +932,16 @@ export class CircuitMNASolver {
                 const vIn = (pins[inIdx] >= 0 ? lastV[pins[inIdx]] : 0) - vGnd;
                 const nOut = pins[outIdx];
                 if (logicOk && vEn >= 2.0) {
-                  stampConductance(nOut, nGnd, gBridge);
-                  if (vIn >= 2.0 && vOutHi > 0.05) {
-                    stampCurrent(nGnd, nOut, vOutHi * gBridge);
+                  if (vIn >= 2.0) {
+                    if (vOutHi > 0.05) {
+                      stampConductance(nOut, nGnd, gBridge);
+                      stampCurrent(nGnd, nOut, vOutHi * gBridge);
+                    } else {
+                      // High-side commanded ON with unpowered VCC2: Hi-Z instead of 1.4Ω dead short to GND
+                      stampConductance(nOut, nGnd, 1e-6);
+                    }
+                  } else {
+                    stampConductance(nOut, nGnd, gBridge);
                   }
                 } else {
                   stampConductance(nOut, nGnd, 1e-6); // Hi-Z coast
@@ -938,9 +1060,9 @@ export class CircuitMNASolver {
 
         solveLinearSystemFlat(A, b, lastV, N);
 
-        // Update nonlinear LED conducting state & regulator operating mode
+        // Update nonlinear LED conducting state & regulator operating mode (only scan nonlinear components!)
         let anyNonlinearChanged = false;
-        for (let ci = 0; ci < components.length; ci++) {
+        for (const ci of topo.nonlinearComponentIndices) {
           const spec = specs[ci];
           const st = compStates[ci];
           if (st.health === 'burned') continue;
@@ -952,8 +1074,9 @@ export class CircuitMNASolver {
             const v0 = pins[0] >= 0 ? lastV[pins[0]] : 0;
             const v1 = pins[1] >= 0 ? lastV[pins[1]] : 0;
             const vf = spec.forwardVoltage ?? (spec.kind === 'diode' ? 0.7 : spec.kind === 'buzzer' ? 1.8 : 2.0);
-            // Strict forward-current check: when conducting, turn OFF as soon as v0 - v1 <= vf (no reverse pumping!)
-            const shouldConduct = v0 - v1 > vf + 1e-4;
+            // Asymmetric hysteresis eliminates 2-cycle ON/OFF chattering at microamp currents (< 1e-4 / rOn)
+            const threshold = st.ledConducting ? vf - 1e-6 : vf + 1e-4;
+            const shouldConduct = v0 - v1 > threshold;
             if (shouldConduct !== st.ledConducting) {
               st.ledConducting = shouldConduct;
               anyNonlinearChanged = true;
@@ -963,7 +1086,8 @@ export class CircuitMNASolver {
             for (let k = 0; k < 3; k++) {
               const chNode = pins[RGB_LED_PIN_IDX[k]];
               const vCh = chNode >= 0 ? lastV[chNode] : 0;
-              const shouldConduct = vCh - vGnd > RGB_LED_VFS[k] + 1e-4;
+              const threshold = st.rgbConducting[k] ? RGB_LED_VFS[k] - 1e-6 : RGB_LED_VFS[k] + 1e-4;
+              const shouldConduct = vCh - vGnd > threshold;
               if (shouldConduct !== st.rgbConducting[k]) {
                 st.rgbConducting[k] = shouldConduct;
                 anyNonlinearChanged = true;
@@ -973,7 +1097,7 @@ export class CircuitMNASolver {
             const vE = pins[0] >= 0 ? lastV[pins[0]] : 0;
             const vB = pins[1] >= 0 ? lastV[pins[1]] : 0;
             const vC = pins[2] >= 0 ? lastV[pins[2]] : 0;
-            const beOn = vB - vE > 0.65 + 1e-4;
+            const beOn = vB - vE > (st.npnBeOn ? 0.65 - 1e-6 : 0.65 + 1e-4);
             if (beOn !== st.npnBeOn) {
               st.npnBeOn = beOn;
               anyNonlinearChanged = true;
@@ -1041,9 +1165,11 @@ export class CircuitMNASolver {
                 const vOut = (pins[outIdx] >= 0 ? lastV[pins[outIdx]] : 0) - vGnd;
                 let chState = 0; // 0=Hi-Z, 1=LOW, 2=HIGH
                 if (vEn >= 2.0) {
-                  if (vIn >= 2.0 && vOutHi > 0.05) {
-                    chState = 2;
-                    totalOutI += Math.max(0, (vOutHi - vOut) / 1.4);
+                  if (vIn >= 2.0) {
+                    if (vOutHi > 0.05) {
+                      chState = 2;
+                      totalOutI += Math.max(0, (vOutHi - vOut) / 1.4);
+                    }
                   } else {
                     chState = 1;
                   }
@@ -1100,12 +1226,11 @@ export class CircuitMNASolver {
         if (!anyNonlinearChanged) break;
       }
 
-      // 4. Advance dynamic states (Capacitor voltage, Motor mechanics, Thermal & Burnout!)
-      for (let ci = 0; ci < components.length; ci++) {
+      // 4. Advance dynamic states (only active >=2-pin components!)
+      for (const ci of topo.activeComponentIndices) {
         const comp = components[ci];
         const spec = specs[ci];
         const pins = topo.compPinNodes[ci];
-        if (spec.kind === 'breadboard' || pins.length < 2) continue;
 
         const st = compStates[ci];
         const v0 = pins[0] >= 0 ? lastV[pins[0]] : 0;
@@ -1141,11 +1266,35 @@ export class CircuitMNASolver {
             current = st.signal.current;
             powerLoss = st.signal.loss;
             displayPower = powerLoss;
+            const maxV = spec.maxVoltage ?? (st.signal.kind === 'nmos' ? 55 : st.signal.kind === 'ne555' ? 16 : st.signal.kind === 'lm393' ? 36 : 25);
+            const supplyV =
+              st.signal.kind === 'ne555'
+                ? readVoltage(pins[7]) - readVoltage(pins[0])
+                : st.signal.kind === 'lm393'
+                  ? readVoltage(pins[7]) - readVoltage(pins[3])
+                  : st.signal.voltage;
             const overGate = st.signal.kind === 'nmos' && Math.abs(st.signal.gateV) > 16;
-            const overDrain = st.signal.kind === 'nmos' && st.signal.voltage > (spec.maxVoltage ?? 55);
-            if (overGate || overDrain) {
+            const overVoltage =
+              st.signal.kind === 'piezo'
+                ? Math.abs(st.signal.voltage) > maxV
+                : supplyV > maxV;
+            const reverseSupply =
+              (st.signal.kind === 'ne555' || st.signal.kind === 'lm393') && supplyV < -1.0;
+            if (overGate || overVoltage || reverseSupply) {
               st.health = 'burned';
-              st.burnReason = `${spec.shortName} ${overGate ? '栅源' : '漏源'}过压击穿。`;
+              st.burnReason = overGate
+                ? `${spec.shortName} 栅源过压击穿（|VGS| 超过 16V）。`
+                : reverseSupply
+                  ? `${spec.shortName} 电源反接烧毁（VCC=${supplyV.toFixed(1)}V）。`
+                  : `${spec.shortName} 过压击穿（${Math.abs(supplyV).toFixed(1)}V 超过上限 ${maxV}V）。`;
+            } else if (powerLoss > ratedPower * 1.1) {
+              overstressed = true;
+              const ratio = powerLoss / Math.max(0.05, ratedPower);
+              st.temp += Math.min(480, ratio * 75) * dt;
+              if (st.temp >= 150) {
+                st.health = 'burned';
+                st.burnReason = `${spec.shortName} 过载过热烧毁！功耗 ${powerLoss.toFixed(2)}W 超过安全上限 ${ratedPower}W。`;
+              }
             }
             break;
           }
@@ -1412,7 +1561,10 @@ export class CircuitMNASolver {
             const ratedOutputI = spec.ratedCurrent ?? 0.6;
             const vPwrMax = spec.maxVoltage ?? 36;
             ratedPower = pMax;
-            if (vLogic > 8.0) {
+            if (vLogic < -0.8 || vPwr < -0.8) {
+              st.health = 'burned';
+              st.burnReason = `${spec.shortName} 电源反接烧毁！请检查 VCC1/VCC2 与 GND 极性。`;
+            } else if (vLogic > 7.2) {
               overstressed = true;
               st.temp += Math.min(480, (vLogic - 7.0) * 140) * dt;
               if (st.temp >= 150) {
@@ -1612,14 +1764,22 @@ export class CircuitMNASolver {
             const vOutGnd = (pins[2] >= 0 ? lastV[pins[2]] : 0) - v1;
             const vTarget = vDiff > 1.8 ? Math.min(spec.voltage ?? 5.0, vDiff - 1.5) : 0;
             current = vDiff > 1.8 && !st.regReverseBlocked ? Math.max(0, (vTarget - vOutGnd) / 0.08) : 0;
-            powerLoss = Math.max(0, (vDiff - vOutGnd) * current);
+            const quiescentLoss = vDiff > 0 ? (vDiff * vDiff) / 1200 : 0;
+            powerLoss = Math.max(0, (vDiff - vOutGnd) * current) + quiescentLoss;
             displayVoltage = vOutGnd;
             displayPower = powerLoss;
             st.regVIn = Math.max(0, vDiff);
             const pMax = spec.maxPower ?? 2.5;
             const iMax = spec.maxCurrent ?? 1.5;
+            const vInMax = spec.maxVoltage ?? 35;
             ratedPower = pMax;
-            if (current > iMax * 1.1 || powerLoss > pMax * 1.1) {
+            if (vDiff < -1.0) {
+              st.health = 'burned';
+              st.burnReason = `${spec.shortName} 输入电源反接烧毁（IN=${vDiff.toFixed(1)}V）！`;
+            } else if (vDiff > vInMax) {
+              st.health = 'burned';
+              st.burnReason = `${spec.shortName} 输入过压击穿！IN=${vDiff.toFixed(1)}V 超过耐压上限 ${vInMax}V。`;
+            } else if (current > iMax * 1.1 || powerLoss > pMax * 1.1) {
               overstressed = true;
               st.temp += Math.min(420, Math.max(45, (powerLoss / pMax) * 80)) * dt;
               if (st.temp >= 155) {
@@ -1661,7 +1821,11 @@ export class CircuitMNASolver {
         }
         const i = topo.wireNodes[wi * 2];
         const j = topo.wireNodes[wi * 2 + 1];
-        if (i === -2 || j === -2) continue;
+        if (i === -2 || j === -2) {
+          ws.temp = Math.max(25, ws.temp - (ws.temp - 25) * 0.6 * dt);
+          ws.health = ws.temp >= 72 ? 'hot' : 'ok';
+          continue;
+        }
         const vi = i >= 0 ? lastV[i] : 0;
         const vj = j >= 0 ? lastV[j] : 0;
         const absI = Math.abs((vi - vj) / WIRE_R);

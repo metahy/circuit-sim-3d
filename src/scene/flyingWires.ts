@@ -351,7 +351,7 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
       color: pw.spec.color,
       roughness: 0.48,
       metalness: 0.12,
-      transparent: true,
+      transparent: false,
       opacity: 1
     });
     const mesh = new THREE.Mesh(normalGeo, normalMat);
@@ -381,7 +381,7 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
       emissiveIntensity: 1.1,
       roughness: 0.25,
       metalness: 0.1,
-      transparent: true,
+      transparent: false,
       opacity: 1
     });
 
@@ -489,7 +489,14 @@ export function createFlyingWires(pinRegistry: Map<string, PinAnchor>): FlyingWi
           const dimmed = !isHighlighted && (highlightedWireIds !== null || (focusedCategory !== null && !matchesCategory));
           const opacity = dimmed ? 0.23 : 1;
           rt.mesh.material = isHighlighted ? rt.highlightMat : rt.normalMat;
-          rt.normalMat.opacity = rt.particleMat.opacity = opacity;
+          for (const mat of [rt.normalMat, rt.particleMat]) {
+            if (mat.transparent !== dimmed) {
+              mat.transparent = dimmed;
+              mat.depthWrite = !dimmed;
+              mat.needsUpdate = true;
+            }
+            mat.opacity = opacity;
+          }
           rt.particleScale = isHighlighted ? highlightParticleScale : 1;
         }
 

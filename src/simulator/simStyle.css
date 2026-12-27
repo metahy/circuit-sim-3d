@@ -1073,6 +1073,8 @@ body,
 
 .sim-pin-tag {
   position: absolute;
+  left: 0;
+  top: 0;
   transform: translate(-50%, -145%);
   padding: 2px 7px;
   border-radius: 5px;
@@ -1128,6 +1130,8 @@ body,
 
 .probe-badge {
   position: absolute;
+  left: 0;
+  top: 0;
   transform: translate(-50%, -100%);
   padding: 4px 10px;
   border-radius: 999px;

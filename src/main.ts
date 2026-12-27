@@ -220,6 +220,7 @@ controls.addEventListener('change', () => {
 function resizeScene() {
   const width = window.innerWidth;
   const height = window.innerHeight;
+  if (width <= 0 || height <= 0) return;
   const headerBottom = Math.ceil(header.getBoundingClientRect().bottom);
   const padRect = controlPad.getBoundingClientRect();
   document.documentElement.style.setProperty('--hud-top', `${headerBottom + 12}px`);
@@ -231,9 +232,11 @@ function resizeScene() {
   const right = !compact && width <= 1100 ? padRect.left - 9 : width - 24;
   const top = Math.min(headerBottom + 35, height * 0.34);
   const bottom = height - Math.min(72, height * 0.12);
+  const availableWidth = right - left;
   const availableHeight = bottom - top;
+  if (availableWidth <= 0 || availableHeight <= 0) return;
   framingCamera.zoom = 0.84;
-  framingCamera.aspect = (right - left) / availableHeight;
+  framingCamera.aspect = availableWidth / availableHeight;
   framingCamera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(
     Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * availableHeight / height
   ));
@@ -964,6 +967,8 @@ function renderPinoutCardBody(compId: ComponentId) {
       ? spec.pins
       : spec.pins.filter((p) => activePinNums.has(p.num));
 
+  // Clearing pcTbody detaches any hovered <tr> before mouseleave can fire -> clear transient drawer hover first!
+  hoveredDrawerPinKey = null;
   pcTbody.innerHTML = '';
   for (const pin of displayPins) {
     const pKey = pinKey(compId, pin.num);
@@ -1038,6 +1043,11 @@ const allComponentHitMeshes: THREE.Object3D[] = [];
 
 /** Single source of truth that synchronizes 3D highlights, thickened wires, 3D labels, and floating wire card */
 function syncVisualHighlights() {
+  // Always keep component badge highlight synced regardless of which branch returns early
+  compBadgeEls.forEach((el, id) => {
+    el.classList.toggle('highlighted', id === selectedComponent || id === hoverBadgeComp);
+  });
+
   // 1) Highest transient priority: hovering a pin row in the right drawer OR hovering a 3D pin
   const activeSinglePin = hoveredDrawerPinKey ?? hoveredPinKey;
   if (activeSinglePin) {
@@ -1291,6 +1301,7 @@ renderer.domElement.addEventListener('pointermove', (e) => {
 });
 
 renderer.domElement.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
   hoverPending = false;
   pointerDownPos = { x: e.clientX, y: e.clientY };
   isDraggingOrbit = true;
@@ -1324,6 +1335,16 @@ renderer.domElement.addEventListener('pointerup', (e) => {
 });
 
 renderer.domElement.addEventListener('pointercancel', () => { isDraggingOrbit = false; });
+window.addEventListener('pointerup', () => { isDraggingOrbit = false; });
+window.addEventListener('pointercancel', () => { isDraggingOrbit = false; });
+window.addEventListener('blur', () => { isDraggingOrbit = false; });
+renderer.domElement.addEventListener('contextmenu', () => { isDraggingOrbit = false; });
+pcTbody.addEventListener('mouseleave', () => {
+  if (hoveredDrawerPinKey !== null) {
+    hoveredDrawerPinKey = null;
+    syncVisualHighlights();
+  }
+});
 
 renderer.domElement.addEventListener('pointerleave', (e) => {
   hoverPending = false;
@@ -1340,15 +1361,14 @@ renderer.domElement.addEventListener('pointerleave', (e) => {
 // 8. 3D-to-2D Projection Helper & Main Animation Loop
 // ============================================================================
 const projTmp = new THREE.Vector3();
+const projResult = { x: 0, y: 0, visible: false };
 
 function projectToScreen(worldPos: THREE.Vector3): { x: number; y: number; visible: boolean } {
   projTmp.copy(worldPos).project(camera);
-  const visible = projTmp.z < 1 && projTmp.z > -1 && Math.abs(projTmp.x) <= 1 && Math.abs(projTmp.y) <= 1;
-  return {
-    x: (projTmp.x * 0.5 + 0.5) * window.innerWidth,
-    y: (-projTmp.y * 0.5 + 0.5) * window.innerHeight,
-    visible
-  };
+  projResult.visible = projTmp.z < 1 && projTmp.z > -1 && Math.abs(projTmp.x) <= 1 && Math.abs(projTmp.y) <= 1;
+  projResult.x = (projTmp.x * 0.5 + 0.5) * window.innerWidth;
+  projResult.y = (-projTmp.y * 0.5 + 0.5) * window.innerHeight;
+  return projResult;
 }
 
 const clock = new THREE.Clock();
@@ -1419,57 +1439,59 @@ function animate() {
     if (!p.visible) return;
     const dimBadge =
       isFocusingWireOrPin || (selectedComponent !== null && id !== selectedComponent);
-    el.style.opacity = dimBadge && id !== selectedComponent && id !== hoverBadgeComp ? '0.25' : '1';
+    const nextOp = dimBadge && id !== selectedComponent && id !== hoverBadgeComp ? '0.25' : '1';
+    if (el.style.opacity !== nextOp) el.style.opacity = nextOp;
     const position = `${Math.round(p.x)}px ${Math.round(p.y)}px`;
     if (el.style.translate !== position) el.style.translate = position;
   });
 
-  // Update 3D projected endpoint name badges for currently hovered wire or pin
+  // Update 3D projected endpoint name badges (compositor-only translate + hidden toggle, zero layout thrash!)
   for (const item of activeEndpointBadges) {
     const p = projectToScreen(item.anchor.tipWorld);
-    item.el.style.display = p.visible ? 'flex' : 'none';
+    if (item.el.hidden === p.visible) item.el.hidden = !p.visible;
     if (p.visible) {
-      item.el.style.left = `${p.x}px`;
-      item.el.style.top = `${p.y + item.offsetY}px`;
+      const pos = `${Math.round(p.x)}px ${Math.round(p.y + item.offsetY)}px`;
+      if (item.el.style.translate !== pos) item.el.style.translate = pos;
     }
   }
 
-  // Update 3D projected pin callouts for currently hovered component
+  // Update 3D projected pin callouts (use .hidden instead of style.display='block' to preserve .compact-dot flex centering!)
   for (const item of activePinCallouts) {
     const p = projectToScreen(item.anchor.tipWorld);
-    if (!p.visible) {
-      item.el.style.display = 'none';
-      continue;
+    if (item.el.hidden === p.visible) item.el.hidden = !p.visible;
+    if (p.visible) {
+      const pos = `${Math.round(p.x)}px ${Math.round(p.y + item.offsetY)}px`;
+      if (item.el.style.translate !== pos) item.el.style.translate = pos;
     }
-    item.el.style.display = 'block';
-    item.el.style.left = `${p.x}px`;
-    item.el.style.top = `${p.y + item.offsetY}px`;
   }
 
   // Update floating motor rotation direction tags
   if (showComponentBadges && driveDir !== 0) {
     const dp = projectToScreen(componentsRig.getDriveMotorTagPos());
-    driveMotorTagEl.style.display = dp.visible ? 'block' : 'none';
-    driveMotorTagEl.className = driveDir === 1 ? 'motor-tag fwd' : 'motor-tag rev';
-    driveMotorTagEl.textContent = driveDir === 1 ? '↻ 驱动电机正转 (前进)' : '↺ 驱动电机反转 (后退)';
+    if (driveMotorTagEl.hidden === dp.visible) driveMotorTagEl.hidden = !dp.visible;
     if (dp.visible) {
-      driveMotorTagEl.style.left = `${dp.x}px`;
-      driveMotorTagEl.style.top = `${dp.y}px`;
+      const cls = driveDir === 1 ? 'motor-tag fwd' : 'motor-tag rev';
+      const txt = driveDir === 1 ? '↻ 驱动电机正转 (前进)' : '↺ 驱动电机反转 (后退)';
+      if (driveMotorTagEl.className !== cls) driveMotorTagEl.className = cls;
+      if (driveMotorTagEl.textContent !== txt) driveMotorTagEl.textContent = txt;
+      const pos = `${Math.round(dp.x)}px ${Math.round(dp.y)}px`;
+      if (driveMotorTagEl.style.translate !== pos) driveMotorTagEl.style.translate = pos;
     }
-  } else {
-    driveMotorTagEl.style.display = 'none';
+  } else if (!driveMotorTagEl.hidden) {
+    driveMotorTagEl.hidden = true;
   }
 
   if (showComponentBadges && steerDir !== 0) {
     const sp = projectToScreen(componentsRig.getSteerMotorTagPos());
-    steerMotorTagEl.style.display = sp.visible ? 'block' : 'none';
-    steerMotorTagEl.textContent = steerDir === -1 ? '↺ 转向电机左转 (CCW)' : '↻ 转向电机右转 (CW)';
+    if (steerMotorTagEl.hidden === sp.visible) steerMotorTagEl.hidden = !sp.visible;
     if (sp.visible) {
-      steerMotorTagEl.style.left = `${sp.x}px`;
-      steerMotorTagEl.style.top = `${sp.y}px`;
+      const txt = steerDir === -1 ? '↺ 转向电机左转 (CCW)' : '↻ 转向电机右转 (CW)';
+      if (steerMotorTagEl.textContent !== txt) steerMotorTagEl.textContent = txt;
+      const pos = `${Math.round(sp.x)}px ${Math.round(sp.y)}px`;
+      if (steerMotorTagEl.style.translate !== pos) steerMotorTagEl.style.translate = pos;
     }
-  } else {
-    steerMotorTagEl.style.display = 'none';
+  } else if (!steerMotorTagEl.hidden) {
+    steerMotorTagEl.hidden = true;
   }
 }
 

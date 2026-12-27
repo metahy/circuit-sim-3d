@@ -594,11 +594,14 @@ export function computeWireInspectTrace(
   const singleNeighbors = new Set<string>();
   const busHighlightMap = new Map<string, TraceBusHighlight>();
 
-  for (const ep of [startWire.from, startWire.to]) {
-    if (ep.type === 'pin') {
-      if (!idx.compMap.has(ep.compUid)) continue;
-      singleNeighbors.add(ep.compUid);
-      const pl = idx.pinPlacements.get(pinKey(ep.compUid, ep.pinId));
+  const addPinAndLinkedStrips = (compUid: string, pinId: string) => {
+    const seen = new Set<string>();
+    const stack = [pinKey(compUid, pinId)];
+    while (stack.length > 0) {
+      const pk = stack.pop()!;
+      if (seen.has(pk)) continue;
+      seen.add(pk);
+      const pl = idx.pinPlacements.get(pk);
       if (pl?.boardUid && pl.busId && pl.holeId) {
         const bk = busKey(pl.boardUid, pl.busId);
         const stripHoles: string[] = [pl.holeId];
@@ -608,6 +611,17 @@ export function computeWireInspectTrace(
         }
         addBusHighlightHoles(busHighlightMap, pl.boardUid, pl.busId, stripHoles, WIRE_SINGLE_BUS_COLOR);
       }
+      for (const linked of idx.pinLinks.get(pk) ?? []) {
+        if (!seen.has(linked)) stack.push(linked);
+      }
+    }
+  };
+
+  for (const ep of [startWire.from, startWire.to]) {
+    if (ep.type === 'pin') {
+      if (!idx.compMap.has(ep.compUid)) continue;
+      singleNeighbors.add(ep.compUid);
+      addPinAndLinkedStrips(ep.compUid, ep.pinId);
     } else {
       const bModel = idx.boardModelMap.get(ep.boardUid);
       if (!bModel) continue;

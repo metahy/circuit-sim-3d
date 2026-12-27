@@ -111,7 +111,7 @@ export const SIM_PRESETS: SimPreset[] = [
         { uid: 'bat1', modelId: 'bat-2s', x: 6 * PITCH, y: 0.72, z: 0, rotQuarter: 2 },
         { uid: 'm1', modelId: 'motor-130', x: -6 * PITCH, y: 0.72, z: -2 * PITCH, rotQuarter: 1, stalled: false },
         { uid: 'g1', modelId: 'gear-spur', x: -8 * PITCH, y: 0.43, z: 1 * PITCH, rotQuarter: 1, customValue: 24 },
-        { uid: 'ax1', modelId: 'axle-steel', x: -8 * PITCH, y: 0.75, z: 0, rotQuarter: 0, customValue: 125 },
+        { uid: 'ax1', modelId: 'axle-steel', x: -8 * PITCH, y: 0.75, z: 0, rotQuarter: 0, customValue: 125, mechanicalMates: ['g1', 'whL', 'whR'] },
         { uid: 'whL', modelId: 'wheel-rubber', x: -8 * PITCH, y: 0, z: -8 * PITCH, rotQuarter: 1 },
         { uid: 'whR', modelId: 'wheel-rubber', x: -8 * PITCH, y: 0, z: 8 * PITCH, rotQuarter: 1 },
         // Layer 2 (y = 2.28, sitting right on top of the upper acrylic deck!)

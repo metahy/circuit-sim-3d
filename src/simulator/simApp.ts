@@ -215,6 +215,7 @@ let hoveredCompUid: string | null = null;
 let hoveredWireUid: string | null = null;
 let hoveredPlug: { wireUid: string; end: 'from' | 'to' } | null = null;
 let palettePointerDrag: {
+  pointerId: number;
   modelId: string;
   startX: number;
   startY: number;
@@ -226,6 +227,7 @@ let palettePointerDrag: {
   shiftAxisLock: 'x' | 'z' | null;
   shiftAnchor: { x: number; z: number } | null;
 } | null = null;
+let windowFocused = typeof document === 'undefined' ? true : document.hasFocus();
 let nudgeAidTimer: number | null = null;
 
 function clearPlacementAid() {
@@ -296,15 +298,11 @@ function syncHistoryButtons() {
   if (btnRedo) btnRedo.disabled = isReadOnly || redoStack.length === 0;
 }
 
-function scheduleAutosave(customValueChanged?: SimComponentInstance) {
+function scheduleAutosave(_customValueChanged?: SimComponentInstance) {
   if (suppressAutosave) return;
   if (autosaveTimer !== null) window.clearTimeout(autosaveTimer);
-  const savedComponent = customValueChanged && pendingAutosave?.components.find((item) => item.uid === customValueChanged.uid);
-  if (savedComponent && customValueChanged && customValueChanged !== activeRfHold?.component) {
-    savedComponent.customValue = customValueChanged.customValue;
-  } else {
-    pendingAutosave = cloneSnapshot(getCommittedProject());
-  }
+  // Always clone the full committed snapshot so preceding switch/motor toggles are never lost to partial patches
+  pendingAutosave = cloneSnapshot(getCommittedProject());
   autosaveTimer = window.setTimeout(flushAutosave, 350);
 }
 
@@ -380,16 +378,20 @@ const wireTargetTagEl = document.getElementById('wire-target-tag')!;
 const probeBadgeEl = document.getElementById('probe-badge')!;
 const viewGizmoEl = document.getElementById('view-gizmo');
 
+function canUseViewGizmo(): boolean {
+  return simScene.controls.enabled && !palettePointerDrag;
+}
+
 function fitCircuitView() {
-  if (simScene.controls.enabled && !palettePointerDrag) simScene.fitCameraToCircuit();
+  if (canUseViewGizmo()) simScene.fitCameraToCircuit();
 }
 
 const viewGizmo = viewGizmoEl
   ? new ViewOrientationGizmo(viewGizmoEl, {
-      onSelectDirection: (dir) => simScene.animateCameraToDirection(dir),
-      onHome: () => simScene.resetCameraHome(),
+      onSelectDirection: (dir) => { if (canUseViewGizmo()) simScene.animateCameraToDirection(dir); },
+      onHome: () => { if (canUseViewGizmo()) simScene.resetCameraHome(); },
       onFitCircuit: fitCircuitView,
-      onOrbitDelta: (dAz, dPol) => simScene.orbitByDelta(dAz, dPol)
+      onOrbitDelta: (dAz, dPol) => { if (canUseViewGizmo()) simScene.orbitByDelta(dAz, dPol); }
     })
   : null;
 const wiringBanner = document.getElementById('wiring-banner')!;
@@ -471,7 +473,11 @@ function releaseComponentControls() {
 function captureCanvasControl(pointerId: number) {
   canvasControlPointerId = pointerId;
   simScene.controls.enabled = false;
-  domEl.setPointerCapture(pointerId);
+  try {
+    domEl.setPointerCapture(pointerId);
+  } catch {
+    // Ignore pointer capture rejection (e.g. synthetic/cancelled pointer); window pointerup/cancel still releases!
+  }
 }
 
 function releaseCanvasControls() {
@@ -538,7 +544,7 @@ function toggleCanvasActuator(comp: SimComponentInstance) {
     statusHoverEl.textContent = `${spec.shortName}：${comp.stalled ? '已模拟堵转' : '已恢复自由转动'}`;
   } else return;
   stepSimulation(0.016);
-  if (state.kind === 'inspect') scheduleAutosave();
+  scheduleAutosave();
   measurements.update();
 }
 
@@ -844,6 +850,7 @@ function commitComponentPose(
 }
 
 function tryRotateComponent(comp: SimComponentInstance) {
+  releaseComponentControls();
   const nextRot = (comp.rotQuarter + 1) % 4;
   const assembly = getActiveAssembly(comp);
   const riders = assembly.length > 0
@@ -873,6 +880,7 @@ function tryRotateComponent(comp: SimComponentInstance) {
 }
 
 function tryChangeElevation(comp: SimComponentInstance, targetY: number) {
+  releaseComponentControls();
   const clampedY = Math.max(0, Math.min(2 * LAYER_HEIGHT, targetY));
   if (getActiveAssembly(comp).length > 0) {
     setExactElevation(comp, clampedY);
@@ -969,6 +977,7 @@ function syncPaletteUI() {
       if (state.kind !== 'edit-idle') transitionTo({ kind: 'edit-idle' });
       measurements.close();
       palettePointerDrag = {
+        pointerId: e.pointerId,
         modelId,
         startX: e.clientX,
         startY: e.clientY,
@@ -2173,6 +2182,7 @@ function importProjectJsonText(rawText: string, fileName?: string) {
 
 function deleteSelected() {
   if (!isEditFamily() || state.kind === 'dragging-comp') return;
+  releaseComponentControls();
   if (selectedWireUid) {
     pushUndo();
     wires = wires.filter((w) => w.uid !== selectedWireUid);
@@ -2212,6 +2222,7 @@ btnRun.addEventListener('click', () => setRunning(!running));
 btnRepair.addEventListener('click', () => {
   solver.repairBurnedComponents();
   stepSimulation(0.016);
+  measurements.update();
   syncInspectorUI();
   updateAlertBanner(lastSimResult);
   statusModeEl.textContent = '已修复全部烧毁/过热元器件，可重新运行验证！';
@@ -2566,7 +2577,7 @@ function updatePalettePointerGhost(clientX: number, clientY: number, shiftKey = 
 }
 
 window.addEventListener('pointermove', (e) => {
-  if (!palettePointerDrag) return;
+  if (!palettePointerDrag || palettePointerDrag.pointerId !== e.pointerId) return;
   palettePointerDrag.lastX = e.clientX;
   palettePointerDrag.lastY = e.clientY;
   if (!palettePointerDrag.moved) {
@@ -2603,7 +2614,7 @@ function appendPlacedComponent(component: SimComponentInstance): boolean {
 window.addEventListener('pointerup', (e) => {
   if (canvasControlPointerId === e.pointerId && e.button === 0) releaseCanvasControls();
   if (measurementPress?.pointerId === e.pointerId && e.button === 0) measurementPress = null;
-  if (!palettePointerDrag) return;
+  if (!palettePointerDrag || palettePointerDrag.pointerId !== e.pointerId) return;
   const drag = palettePointerDrag;
   palettePointerDrag = null;
   document.body.style.cursor = '';
@@ -2911,7 +2922,7 @@ domEl.addEventListener('pointerdown', (e) => {
           return;
         }
         if (comp && spec?.kind === 'rf_yk04') {
-          const rfCh = hit.compHits[0]?.object.userData.rfChannel as number | undefined;
+          const rfCh = frontCompHit?.object.userData.rfChannel as number | undefined;
           if (rfCh !== undefined && rfCh >= 0 && rfCh <= 3 && holdRfChannel(comp, rfCh, true)) {
             captureCanvasControl(e.pointerId);
             domEl.style.cursor = 'pointer';
@@ -3214,7 +3225,7 @@ domEl.addEventListener('pointermove', (e) => {
             statusHoverEl.textContent = `${spec.shortName}（常开点动）· 按住接通，松开弹起`;
             domEl.style.cursor = 'pointer';
           } else if (spec.kind === 'rf_yk04') {
-            const rfCh = hit.compHits[0].object.userData.rfChannel as number | undefined;
+            const rfCh = playCompHit?.object.userData.rfChannel as number | undefined;
             statusHoverEl.textContent =
               rfCh !== undefined
                 ? `📡 ${spec.shortName} 键 ${['A (D0)', 'B (D1)', 'C (D2)', 'D (D3)'][rfCh]} · 按住输出高电平`
@@ -3455,11 +3466,18 @@ domEl.addEventListener('lostpointercapture', (e) => {
   if (topOrbitDrag?.pointerId === e.pointerId) topOrbitDrag = null;
   if (carrierPress?.pointerId === e.pointerId) carrierPress = null;
   if (canvasControlPointerId === e.pointerId) releaseCanvasControls();
+  if (state.kind === 'dragging-comp') {
+    transitionTo({ kind: 'edit-idle' });
+  } else if (state.kind === 'replugging') {
+    transitionTo(state.returnToWireFocus ? { kind: 'wire-focus', wireUid: state.wireUid } : { kind: 'edit-idle' });
+  }
+  simScene.controls.enabled = true;
 });
 
 window.addEventListener('pointercancel', (e) => {
   if (canvasControlPointerId === e.pointerId) releaseCanvasControls();
   if (measurementPress?.pointerId === e.pointerId) measurementPress = null;
+  if (palettePointerDrag?.pointerId === e.pointerId) cancelPalettePointerDrag();
 });
 
 domEl.addEventListener('pointercancel', (e) => {
@@ -3575,6 +3593,8 @@ domEl.addEventListener('pointerup', (e) => {
           Math.abs(part.z - original.z) >= 1e-4 || part.rotQuarter !== original.rotQuarter;
       });
       if (poseChanged) {
+        stepSimulation(0.016);
+        lastPinTagOwner = null;
         simScene.syncCircuitGeometry(components, wires);
         measurements.invalidate();
       } else {
@@ -3583,6 +3603,7 @@ domEl.addEventListener('pointerup', (e) => {
           Object.assign(components[i], { x: original.x, y: original.y, z: original.z });
         }
         simScene.restoreCircuitPlacement(components);
+        measurements.update();
       }
       if (poseChanged || jointsChanged || comp.motorSnapLift !== drag.origMotorSnapLift) {
         pushUndo(drag.beforeMove);
@@ -3590,6 +3611,7 @@ domEl.addEventListener('pointerup', (e) => {
       }
       syncHistoryButtons();
       syncInspectorUI();
+      syncOverlays();
       return;
     }
     // Short click (< 260ms): 1st click selects only; clicking an already-selected switch/button toggles ON/OFF!
@@ -3606,6 +3628,8 @@ domEl.addEventListener('pointerup', (e) => {
       selectedCompUid = comp.uid;
       selectedWireUid = null;
       syncInspectorUI();
+      measurements.update();
+      syncOverlays();
     }
     return;
   }
@@ -3803,7 +3827,12 @@ function endAltPeek() {
   if (state.kind === 'edit-idle') simScene.showBreadboardBusHighlights([]);
 }
 
+window.addEventListener('focus', () => {
+  windowFocused = true;
+});
+
 window.addEventListener('blur', () => {
+  windowFocused = false;
   topOrbitDrag = null;
   measurementPress = null;
   clearCarrierDragGesture();
@@ -3825,6 +3854,7 @@ const _nudgeCamDir = new THREE.Vector3();
 
 function nudgeSelectedComponent(code: string, fineStep = false) {
   if (!selectedCompUid || state.kind !== 'edit-idle') return;
+  releaseComponentControls();
   const comp = components.find((c) => c.uid === selectedCompUid);
   if (!comp) return;
 
@@ -3978,7 +4008,7 @@ function nudgeSelectedComponent(code: string, fineStep = false) {
     },
     750
   );
-  statusHoverEl.textContent = `⌨️ 微调【${spec.shortName}】→ (${(nextX / PITCH).toFixed(1)}, ${(nextZ / PITCH).toFixed(1)}) 格${fineStep ? ' · 半格精调' : '（Shift+方向键半格精调）'}`;
+  statusHoverEl.textContent = `⌨️ 微调【${spec.shortName}】→ (${(finalNextX / PITCH).toFixed(1)}, ${(finalNextZ / PITCH).toFixed(1)}) 格${fineStep ? ' · 半格精调' : '（Shift+方向键半格精调）'}`;
 }
 
 window.addEventListener('keydown', (e) => {
@@ -4116,7 +4146,13 @@ window.addEventListener('keydown', (e) => {
 const clock = new THREE.Clock();
 let uiThrottleAccum = 0;
 let lastPinTagOwner: string | null = null;
-let pinTagPool: { pinId: string; compUid: string; el: HTMLDivElement }[] = [];
+let pinTagPool: { pinId: string; compUid: string; el: HTMLDivElement; visible: boolean; x: number; y: number }[] = [];
+let lastProbeText = '';
+let lastProbeVisible = false;
+let lastProbeHot = false;
+let lastProbeBurned = false;
+let lastProbeX = NaN;
+let lastProbeY = NaN;
 
 function buildSceneRenderState(): SceneRenderState {
   const isWireFocus = state.kind === 'wiring' || state.kind === 'replugging';
@@ -4191,20 +4227,42 @@ function syncOverlays() {
             txt = `${tel.voltage.toFixed(2)}V · ${formatCurrent(tel.current)}${tempStr}`;
           }
         }
-        probeBadgeEl.textContent = txt;
-        probeBadgeEl.classList.remove('hidden');
-        probeBadgeEl.classList.toggle('is-hot', tel?.health === 'hot');
-        probeBadgeEl.classList.toggle('is-burned', tel?.health === 'burned');
-        probeBadgeEl.style.left = `${scr.x}px`;
-        probeBadgeEl.style.top = `${scr.y}px`;
-      } else {
+        if (txt !== lastProbeText) {
+          probeBadgeEl.textContent = txt;
+          lastProbeText = txt;
+        }
+        if (!lastProbeVisible) {
+          probeBadgeEl.classList.remove('hidden');
+          lastProbeVisible = true;
+        }
+        const isHot = tel?.health === 'hot';
+        const isBurned = tel?.health === 'burned';
+        if (isHot !== lastProbeHot) {
+          probeBadgeEl.classList.toggle('is-hot', isHot);
+          lastProbeHot = isHot;
+        }
+        if (isBurned !== lastProbeBurned) {
+          probeBadgeEl.classList.toggle('is-burned', isBurned);
+          lastProbeBurned = isBurned;
+        }
+        const rx = Math.round(scr.x);
+        const ry = Math.round(scr.y);
+        if (rx !== lastProbeX || ry !== lastProbeY) {
+          probeBadgeEl.style.translate = `${rx}px ${ry}px`;
+          lastProbeX = rx;
+          lastProbeY = ry;
+        }
+      } else if (lastProbeVisible) {
         probeBadgeEl.classList.add('hidden');
+        lastProbeVisible = false;
       }
-    } else {
+    } else if (lastProbeVisible) {
       probeBadgeEl.classList.add('hidden');
+      lastProbeVisible = false;
     }
-  } else {
+  } else if (lastProbeVisible) {
     probeBadgeEl.classList.add('hidden');
+    lastProbeVisible = false;
   }
 
   // Component pin tags in Edit Idle / Dragging
@@ -4225,7 +4283,7 @@ function syncOverlays() {
             el.className = 'sim-pin-tag';
             el.innerHTML = `${p.name.split(' ')[0]}${holeId ? `<span class="hole-pill">${holeId}</span>` : ''}`;
             simPinLabelsEl.appendChild(el);
-            pinTagPool.push({ pinId: p.id, compUid: comp.uid, el });
+            pinTagPool.push({ pinId: p.id, compUid: comp.uid, el, visible: true, x: NaN, y: NaN });
           }
         }
       }
@@ -4235,14 +4293,25 @@ function syncOverlays() {
   for (const item of pinTagPool) {
     const worldPos = simScene.getComponentPinWorldPos(item.compUid, item.pinId);
     if (!worldPos) {
-      item.el.style.display = 'none';
+      if (item.visible) {
+        item.el.hidden = true;
+        item.visible = false;
+      }
       continue;
     }
     const scr = simScene.projectToCanvas(worldPos, canvasW, canvasH);
-    item.el.style.display = scr.visible ? 'block' : 'none';
+    if (scr.visible !== item.visible) {
+      item.el.hidden = !scr.visible;
+      item.visible = scr.visible;
+    }
     if (scr.visible) {
-      item.el.style.left = `${scr.x}px`;
-      item.el.style.top = `${scr.y}px`;
+      const rx = Math.round(scr.x);
+      const ry = Math.round(scr.y);
+      if (rx !== item.x || ry !== item.y) {
+        item.el.style.translate = `${rx}px ${ry}px`;
+        item.x = rx;
+        item.y = ry;
+      }
     }
   }
 }
@@ -4258,7 +4327,7 @@ function animate() {
     simScene.previewCircuitPlacement(components, state.beforeMove.components);
     state.geometryDirty = false;
   }
-  if (running && !document.hidden) {
+  if (running && !document.hidden && windowFocused) {
     let maxBuz = 0;
     passiveBuzzerTones.length = 0;
     for (const c of components) {
@@ -4278,12 +4347,14 @@ function animate() {
     syncOverlays();
   }
 
-  uiThrottleAccum += dt;
-  if (uiThrottleAccum >= 0.1) {
-    uiThrottleAccum = 0;
-    updateInspectorLiveNumbers(inspContent, selectedCompUid, selectedWireUid, lastSimResult);
-    measurements.update();
-    updateAlertBanner(lastSimResult);
+  if (running) {
+    uiThrottleAccum += dt;
+    if (uiThrottleAccum >= 0.1) {
+      uiThrottleAccum = 0;
+      updateInspectorLiveNumbers(inspContent, selectedCompUid, selectedWireUid, lastSimResult);
+      measurements.update();
+      updateAlertBanner(lastSimResult);
+    }
   }
 }
 

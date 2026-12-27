@@ -185,14 +185,17 @@ export class MeasurementTools {
       ? project.wires.find((item) => item.uid === wireHit.object.userData.wireUid)
       : undefined;
     const pinHit = hit.pinHits[0];
-    const endpoint: WireEndpoint | null = pinHit && pinHit.distance <= front + 0.08
-      ? { type: 'pin', compUid: pinHit.object.userData.compUid, pinId: pinHit.object.userData.pinId }
+    const validPinHit = pinHit && pinHit.distance <= front + 0.08 ? pinHit : undefined;
+    const endpoint: WireEndpoint | null = validPinHit
+      ? { type: 'pin', compUid: validPinHit.object.userData.compUid, pinId: validPinHit.object.userData.pinId }
       : hit.holeHit && (xray || boardDist <= bodyDist + 0.02)
         ? { type: 'hole', boardUid: hit.holeHit.boardUid, holeId: hit.holeHit.holeId }
         : null;
+    // Prefer whichever of wire vs pin is actually closer to the camera so a background wire never steals a closer pin click!
+    const wireWins = Boolean(wire && wireHit && (!validPinHit || wireHit.distance <= validPinHit.distance + 0.02));
 
     if (this.picking === 'branch') {
-      if (wire) this.selectBranch({ kind: 'wire', uid: wire.uid });
+      if (wireWins && wire) this.selectBranch({ kind: 'wire', uid: wire.uid });
       else if (endpoint) this.pickBranchAt(endpoint, project);
       else {
         this.clearChoices();
@@ -200,7 +203,7 @@ export class MeasurementTools {
       }
     } else {
       let point: Point | null = endpoint;
-      if (wire && wireHit) {
+      if (wireWins && wire && wireHit) {
         const from = this.scene.resolveEndpointWorldPos(wire.from, project.components);
         const to = this.scene.resolveEndpointWorldPos(wire.to, project.components);
         const end = from && to && wireHit.point.distanceToSquared(to) < wireHit.point.distanceToSquared(from) ? 'to' : 'from';
@@ -293,9 +296,11 @@ export class MeasurementTools {
     if (glyph.textContent !== symbol) glyph.textContent = symbol;
     if (center && moving) {
       const next = this.scene.projectToCanvas(this.directionPoint, width, height);
-      const angle = Math.atan2(next.y - center.y, next.x - center.x) + ((this.current ?? 0) < 0 ? Math.PI : 0);
-      const rotation = `${angle.toFixed(3)}rad`;
-      if (glyph.style.rotate !== rotation) glyph.style.rotate = rotation;
+      if (next.visible) {
+        const angle = Math.atan2(next.y - center.y, next.x - center.x) + ((this.current ?? 0) < 0 ? Math.PI : 0);
+        const rotation = `${angle.toFixed(3)}rad`;
+        if (glyph.style.rotate !== rotation) glyph.style.rotate = rotation;
+      }
     } else if (glyph.style.rotate) glyph.style.rotate = '';
   }
 

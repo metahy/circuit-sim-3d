@@ -363,10 +363,29 @@ export function initSchematicModal(
   });
 
   let openState = false;
+  let lastLiveState: ControlState | null = null;
+  let lastLampState: ControlState | null = null;
+
+  // Pre-index SVG net paths & status labels once instead of 26 DOM queries per input tick
+  const netPaths = new Map<string, SVGPathElement[]>();
+  container.querySelectorAll<SVGPathElement>('[data-net]').forEach((p) => {
+    const name = p.dataset.net;
+    if (!name) return;
+    const list = netPaths.get(name);
+    if (list) list.push(p);
+    else netPaths.set(name, [p]);
+  });
+  const swText = container.querySelector<SVGTextElement>('#sch-sw-state');
+  const drvText = container.querySelector<SVGTextElement>('#sch-drv-status');
+  const strText = container.querySelector<SVGTextElement>('#sch-str-status');
 
   function setOpen(open: boolean) {
     openState = open;
     modal.classList.toggle('hidden', !open);
+    if (open) {
+      if (lastLiveState) applyLiveState(lastLiveState);
+      if (lastLampState) applyLampState(lastLampState);
+    }
     onVisibilityChange?.(open);
   }
 
@@ -376,14 +395,15 @@ export function initSchematicModal(
   });
 
   const setNetFlow = (netName: string, mode: 'off' | 'fwd' | 'rev') => {
-    container.querySelectorAll<SVGPathElement>(`[data-net="${netName}"]`).forEach((p) => {
-      p.classList.remove('flow-fwd', 'flow-rev');
-      if (mode === 'fwd') p.classList.add('flow-fwd');
-      else if (mode === 'rev') p.classList.add('flow-rev');
-    });
+    const paths = netPaths.get(netName);
+    if (!paths) return;
+    for (const p of paths) {
+      p.classList.toggle('flow-fwd', mode === 'fwd');
+      p.classList.toggle('flow-rev', mode === 'rev');
+    }
   };
 
-  function updateLampState(state: ControlState) {
+  function applyLampState(state: ControlState) {
     const head = isLampOn(state, 'head');
     const left = isLampOn(state, 'left');
     const right = isLampOn(state, 'right');
@@ -399,11 +419,13 @@ export function initSchematicModal(
     }
   }
 
-  function updateLiveState(state: ControlState) {
-    const swText = document.getElementById('sch-sw-state');
-    const drvText = document.getElementById('sch-drv-status');
-    const strText = document.getElementById('sch-str-status');
+  function updateLampState(state: ControlState) {
+    lastLampState = state;
+    if (!openState) return;
+    applyLampState(state);
+  }
 
+  function applyLiveState(state: ControlState) {
     if (swText) {
       swText.textContent = state.powerOn ? '6A · ON' : '6A · OFF';
       swText.setAttribute('fill', state.powerOn ? '#4ade80' : '#fb7185');
@@ -489,6 +511,12 @@ export function initSchematicModal(
       if (s === 1) parts.push('D 右转（D3 → P1.7 → 3,4EN+4A → 130马达右转）');
       liveBanner.textContent = `🚀 实时触发中：${parts.join(' ｜ ')}`;
     }
+  }
+
+  function updateLiveState(state: ControlState) {
+    lastLiveState = state;
+    if (!openState) return;
+    applyLiveState(state);
   }
 
   return {

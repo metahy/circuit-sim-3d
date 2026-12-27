@@ -68,17 +68,29 @@ function dedupePts2D(pts: Pt2D[]): Pt2D[] {
       out.push(p);
     }
   }
-  // Remove collinear middle points
+  // Remove collinear middle points using normalized sine (preserves short valid 90° elbows & avoids [A, A] collapse)
   if (out.length <= 2) return out;
   const clean: Pt2D[] = [out[0]];
   for (let i = 1; i < out.length - 1; i++) {
     const a = clean[clean.length - 1];
     const b = out[i];
     const c = out[i + 1];
-    const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
-    if (Math.abs(cross) > 1e-5) clean.push(b);
+    const abx = b[0] - a[0];
+    const abz = b[1] - a[1];
+    const bcx = c[0] - b[0];
+    const bcz = c[1] - b[1];
+    const abLen = Math.hypot(abx, abz);
+    const bcLen = Math.hypot(bcx, bcz);
+    if (abLen < 1e-4 || bcLen < 1e-4) continue;
+    const sinTheta = Math.abs(abx * bcz - abz * bcx) / (abLen * bcLen);
+    const dot = (abx * bcx + abz * bcz) / (abLen * bcLen);
+    if (sinTheta > 1e-3 || dot < -0.5) clean.push(b);
   }
-  clean.push(out[out.length - 1]);
+  const tail = out[out.length - 1];
+  const prev = clean[clean.length - 1];
+  if (Math.hypot(tail[0] - prev[0], tail[1] - prev[1]) > 1e-4 || clean.length === 1) {
+    clean.push(tail);
+  }
   return clean;
 }
 
@@ -1612,7 +1624,14 @@ export function buildFilletedPath(corners: THREE.Vector3[], r = DEFAULT_FILLET_R
     if (lIn < 1e-4 || lOut < 1e-4) continue;
     vIn.divideScalar(lIn);
     vOut.divideScalar(lOut);
-    if (vIn.dot(vOut) > 0.9999) continue;
+    const dot = vIn.dot(vOut);
+    if (dot > 0.9999) continue;
+    if (dot < -0.9999) {
+      // 180° hairpin: avoid degenerate QuadraticBezierCurve3(a, p, a) whose zero-length chord pinches tube normals
+      if (cur.distanceTo(p) > 1e-4) path.add(new THREE.LineCurve3(cur, p.clone()));
+      cur = p.clone();
+      continue;
+    }
     const rad = Math.min(r, lIn * 0.4, lOut * 0.4);
     const a = p.clone().addScaledVector(vIn, -rad);
     const b = p.clone().addScaledVector(vOut, rad);

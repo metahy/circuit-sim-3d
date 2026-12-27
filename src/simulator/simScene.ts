@@ -74,10 +74,13 @@ import {
 } from './wireRouter';
 
 interface SmokePuff {
-  mesh: THREE.Mesh;
+  x: number;
+  y: number;
+  z: number;
   velY: number;
   life: number;
   maxLife: number;
+  burned: boolean;
 }
 
 type PreviewPlugKind = 'none' | 'male' | 'female';
@@ -213,8 +216,8 @@ export class SimulatorScene3D {
   private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private workPlaneGroup = new THREE.Group();
   private workPlaneSheetMat!: THREE.MeshBasicMaterial;
-  private workPlaneGridL2!: THREE.Group;
-  private workPlaneGridL3!: THREE.Group;
+  private workPlaneGridL2!: ReturnType<typeof buildWorkbenchGrid>;
+  private workPlaneGridL3!: ReturnType<typeof buildWorkbenchGrid>;
   private activeWorkY = 0;
 
   // Bus highlight markers (3 InstancedMeshes = at most 3 draw calls even for 830-hole rails & 16-pin DIP ICs!)
@@ -229,8 +232,8 @@ export class SimulatorScene3D {
   private busHighlightMat!: THREE.MeshBasicMaterial;
   private pinHoleHighlightMat!: THREE.MeshBasicMaterial;
   private blockedHoleHighlightMat!: THREE.MeshBasicMaterial;
-  /** Quantized (x, z) keys of breadboard holes currently showing an active highlight circle */
-  private activeHighlightKeySet = new Set<string>();
+  /** Quantized numeric keys of breadboard holes currently showing an active highlight circle */
+  private activeHighlightKeySet = new Set<number>();
 
   // Observation-mode glowing copper bus strips & active hole rings
   private readonly traceBusGroup = new THREE.Group();
@@ -239,7 +242,7 @@ export class SimulatorScene3D {
   private readonly traceRingMat = createTraceMaterial(0.96);
   private readonly traceGlowMat = createTraceMaterial(0.28);
   private readonly traceCoreMat = createTraceMaterial(0.92);
-  private activeTraceKeySet = new Set<string>();
+  private activeTraceKeySet = new Set<number>();
   private lastTraceBusSig = '';
 
   // Target snap reticle during wire drawing / re-plugging
@@ -319,10 +322,27 @@ export class SimulatorScene3D {
   private ledLightPool: THREE.PointLight[] = [];
   private ledLightSlots: { x: number; y: number; z: number; hex: number; intensity: number }[] = [];
 
-  // Smoke particle system for hot/burned components
+  // Pooled single-draw-call instanced smoke puffs & wire current arrows (0 per-frame material/mesh allocations!)
+  private readonly SMOKE_POOL_CAP = 48;
   private smokePuffs: SmokePuff[] = [];
   private smokeGeo = new THREE.SphereGeometry(0.08, 8, 8);
+  private smokeMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.56, depthWrite: false });
+  private smokeInstMesh!: THREE.InstancedMesh;
   private smokeSpawnAccum = 0;
+
+  private readonly ARROW_POOL_CAP = 512;
+  private arrowInstMat = new THREE.MeshStandardMaterial({
+    color: 0xfef08a,
+    emissive: 0xfacc15,
+    emissiveIntensity: 0.9,
+    roughness: 0.25
+  });
+  private arrowInstMesh!: THREE.InstancedMesh;
+  private readonly instMatrix = new THREE.Matrix4();
+  private readonly instScale = new THREE.Vector3();
+  private readonly instQuat = new THREE.Quaternion();
+  private readonly instColor = new THREE.Color();
+  private readonly onWebGLContextRestored: () => void;
 
   private thermalMode = false;
   private xrayMode = false;
@@ -343,6 +363,7 @@ export class SimulatorScene3D {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     container.appendChild(this.renderer.domElement);
     const requestRender = () => { this.renderDirty = true; };
+    this.onWebGLContextRestored = requestRender;
     this.renderer.domElement.addEventListener('webglcontextrestored', requestRender);
 
     this.perspectiveControls = new OrbitControls(this.perspectiveCamera, this.renderer.domElement);
@@ -415,14 +436,25 @@ export class SimulatorScene3D {
       this.ledLightPool.push(pt);
       this.ledLightSlots.push({ x: 0, y: 0, z: 0, hex: 0xffffff, intensity: 0 });
     }
+
+    this.smokeInstMesh = new THREE.InstancedMesh(this.smokeGeo, this.smokeMat, this.SMOKE_POOL_CAP);
+    this.smokeInstMesh.count = 0;
+    this.smokeInstMesh.frustumCulled = false;
+    this.smokeInstMesh.renderOrder = 28;
+    this.fxRoot.add(this.smokeInstMesh);
+
+    this.arrowInstMesh = new THREE.InstancedMesh(this.assets.arrowGeo, this.arrowInstMat, this.ARROW_POOL_CAP);
+    this.arrowInstMesh.count = 0;
+    this.arrowInstMesh.frustumCulled = false;
+    this.fxRoot.add(this.arrowInstMesh);
   }
 
   private setupWorkplaneHelper() {
     // Full-workbench elevated translucent reference workplanes for Layer 2 (cyan) & Layer 3 (indigo),
     // Match the workbench footprint and 4×PITCH grid.
-    this.workPlaneGridL2 = buildWorkbenchGrid(0x38bdf8, 0x0ea5e9, 0x38bdf8, 0.28, 0.56).group;
-    this.workPlaneGridL3 = buildWorkbenchGrid(0xa5b4fc, 0x818cf8, 0x818cf8, 0.3, 0.58).group;
-    this.workPlaneGridL3.visible = false;
+    this.workPlaneGridL2 = buildWorkbenchGrid(0x38bdf8, 0x0ea5e9, 0x38bdf8, 0.28, 0.56, -1);
+    this.workPlaneGridL3 = buildWorkbenchGrid(0xa5b4fc, 0x818cf8, 0x818cf8, 0.3, 0.58, -1);
+    this.workPlaneGridL3.group.visible = false;
     this.workPlaneSheetMat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
       transparent: true,
@@ -436,8 +468,7 @@ export class SimulatorScene3D {
     );
     wpSheet.rotation.x = -Math.PI / 2;
     wpSheet.renderOrder = -1;
-    this.workPlaneGroup.renderOrder = -1;
-    this.workPlaneGroup.add(wpSheet, this.workPlaneGridL2, this.workPlaneGridL3);
+    this.workPlaneGroup.add(wpSheet, this.workPlaneGridL2.group, this.workPlaneGridL3.group);
     this.workPlaneGroup.visible = false;
     this.scene.add(this.workPlaneGroup);
   }
@@ -507,6 +538,7 @@ export class SimulatorScene3D {
       new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85, depthWrite: false })
     );
     this.aidDropLine.renderOrder = 24;
+    this.aidDropLine.frustumCulled = false;
     const dropRingGeo = new THREE.RingGeometry(0.06, 0.11, 20);
     dropRingGeo.rotateX(-Math.PI / 2);
     this.aidDropRing = new THREE.Mesh(
@@ -533,6 +565,7 @@ export class SimulatorScene3D {
       });
       const gLine = new THREE.Line(gGeo, gMat);
       gLine.renderOrder = 24;
+      gLine.frustumCulled = false;
       gLine.visible = false;
       this.aidGuideLines.push({ line: gLine, mat: gMat });
       this.aidGroup.add(gLine);
@@ -662,8 +695,8 @@ export class SimulatorScene3D {
     this.workPlaneGroup.position.y = y;
     this.workPlaneGroup.visible = y > 0.05;
     const isLayer3 = y >= LAYER_HEIGHT * 1.5;
-    this.workPlaneGridL2.visible = !isLayer3;
-    this.workPlaneGridL3.visible = isLayer3;
+    this.workPlaneGridL2.group.visible = !isLayer3;
+    this.workPlaneGridL3.group.visible = isLayer3;
     this.workPlaneSheetMat.color.setHex(isLayer3 ? 0x818cf8 : 0x38bdf8);
   }
 
@@ -1071,6 +1104,7 @@ export class SimulatorScene3D {
     if (this.topView) {
       const zoom = this.topCamera.zoom;
       this.usePerspectiveView();
+      this.clearOrbitInertia();
       this.orbitProjection = { zoom, elapsed: 0 };
       this.blendTopProjection(this.controls.getDistance(), 1, zoom);
     }
@@ -1907,7 +1941,7 @@ export class SimulatorScene3D {
       }
       this.wireNodes.set(it.w.uid, node);
       this.wireVisuals.set(it.w.uid, { key, group, plugHits });
-      group.add(node.normalMesh, node.xrayMesh, node.hitLine, ...node.particles);
+      group.add(node.normalMesh, node.xrayMesh, node.hitLine);
       this.wireRoot.add(group);
       this.wireHitMeshes.push(node.hitLine);
       this.wirePlugHitMeshes.push(...plugHits);
@@ -1942,11 +1976,15 @@ export class SimulatorScene3D {
     if (ep.type === 'pin') return this.compNodes.get(ep.compUid)?.pinAnchors.get(ep.pinId)?.worldPos ?? null;
     const board = components.get(ep.boardUid);
     const hole = board && getHoleWorldPos(board, ep.holeId);
-    return hole ? new THREE.Vector3(hole.x, hole.y + 0.31, hole.z) : null;
+    return hole ? new THREE.Vector3(hole.x, hole.y + DUPONT_WIRE_EXIT_Y, hole.z) : null;
   }
 
-  private quantizeHoleXYZ(wx: number, wy: number, wz: number): string {
-    return `${Math.round(wx * 10)},${Math.round(wy * 5)},${Math.round(wz * 10)}`;
+  private quantizeHoleXYZ(wx: number, wy: number, wz: number): number {
+    // Pack quantized 3D grid coordinates into a safe 53-bit integer (zero per-frame string allocation!)
+    const qx = Math.round(wx * 10) + 2048;
+    const qy = Math.round(wy * 5) + 256;
+    const qz = Math.round(wz * 10) + 2048;
+    return qx * 4194304 + qy * 4096 + qz;
   }
 
   private hasHighlightAt(wx: number, wy: number, wz: number): boolean {
@@ -2037,6 +2075,7 @@ export class SimulatorScene3D {
       if (instances.length === 0) return;
       const mesh = new THREE.InstancedMesh(geometry, material, instances.length);
       mesh.renderOrder = renderOrder;
+      mesh.frustumCulled = false;
       instances.forEach((instance, index) => {
         transform.position.set(instance.x, instance.y + height, instance.z);
         setup(instance);
@@ -2753,7 +2792,11 @@ export class SimulatorScene3D {
     this.pinHoleHighlightMat.depthTest = true;
     this.blockedHoleHighlightMat.depthTest = true;
 
-    solveDrivetrainRpm(components, sim, (uid) => this.compNodes.get(uid)?.baseY, this.coupledRpm, this.motorWheelAdapters);
+    if (sim.running) {
+      solveDrivetrainRpm(components, sim, (uid) => this.compNodes.get(uid)?.baseY, this.coupledRpm, this.motorWheelAdapters);
+    } else if (this.coupledRpm.size > 0) {
+      this.coupledRpm.clear();
+    }
     const coupledRpm = this.coupledRpm;
     const camera = this.camera;
     const viewportHeightPx = this.viewportHeight * this.renderer.getPixelRatio();
@@ -3033,22 +3076,17 @@ export class SimulatorScene3D {
 
       const smoking = tel.temperature > 95 || (tel.health === 'burned' && tel.temperature > 35);
       if (smoking) this.renderDirty = true;
-      if (canSpawnSmoke && smoking) {
-        const puffMat = new THREE.MeshBasicMaterial({
-          color: tel.health === 'burned' ? 0x64748b : 0xe2e8f0,
-          transparent: true,
-          opacity: 0.72,
-          depthWrite: false
-        });
-        const puff = new THREE.Mesh(this.smokeGeo, puffMat);
+      if (canSpawnSmoke && smoking && this.smokePuffs.length < this.SMOKE_POOL_CAP) {
         const ctr = this.getBodyWorldCenterXZ(node);
-        puff.position.set(
-          ctr.x + (Math.random() - 0.5) * 0.26,
-          node.baseY + Math.max(0.5, spec.size.h * 0.8),
-          ctr.z + (Math.random() - 0.5) * 0.26
-        );
-        this.fxRoot.add(puff);
-        this.smokePuffs.push({ mesh: puff, velY: 0.55 + Math.random() * 0.35, life: 0, maxLife: 1.4 });
+        this.smokePuffs.push({
+          x: ctr.x + (Math.random() - 0.5) * 0.26,
+          y: node.baseY + Math.max(0.5, spec.size.h * 0.8),
+          z: ctr.z + (Math.random() - 0.5) * 0.26,
+          velY: 0.55 + Math.random() * 0.35,
+          life: 0,
+          maxLife: 1.4,
+          burned: tel.health === 'burned'
+        });
       }
     }
 
@@ -3065,19 +3103,33 @@ export class SimulatorScene3D {
       }
     }
 
+    // Update & pack pooled smoke puffs into a single InstancedMesh draw call
+    this.instQuat.identity();
     for (let i = this.smokePuffs.length - 1; i >= 0; i--) {
       const p = this.smokePuffs[i];
       p.life += dt;
       if (p.life >= p.maxLife) {
-        this.fxRoot.remove(p.mesh);
-        (p.mesh.material as THREE.Material).dispose();
         this.smokePuffs.splice(i, 1);
         continue;
       }
+      p.y += p.velY * dt;
+    }
+    const smokeCount = Math.min(this.SMOKE_POOL_CAP, this.smokePuffs.length);
+    for (let i = 0; i < smokeCount; i++) {
+      const p = this.smokePuffs[i];
       const t = p.life / p.maxLife;
-      p.mesh.position.y += p.velY * dt;
-      p.mesh.scale.setScalar(1 + t * 2.4);
-      (p.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.65;
+      // Grow quickly then fade down cleanly before despawn so puffs vanish without popping
+      const s = t < 0.72 ? 1 + t * 2.2 : Math.max(0.05, (1 + 0.72 * 2.2) * ((1 - t) / 0.28));
+      this.scratchPos.set(p.x, p.y, p.z);
+      this.instScale.setScalar(s);
+      this.instMatrix.compose(this.scratchPos, this.instQuat, this.instScale);
+      this.smokeInstMesh.setMatrixAt(i, this.instMatrix);
+      this.smokeInstMesh.setColorAt(i, this.instColor.setHex(p.burned ? 0x64748b : 0xe2e8f0));
+    }
+    this.smokeInstMesh.count = smokeCount;
+    if (smokeCount > 0) {
+      this.smokeInstMesh.instanceMatrix.needsUpdate = true;
+      if (this.smokeInstMesh.instanceColor) this.smokeInstMesh.instanceColor.needsUpdate = true;
     }
   }
 
@@ -3149,11 +3201,12 @@ export class SimulatorScene3D {
       }
     };
 
+    let arrowCount = 0;
+    this.instScale.set(1, 1, 1);
     this.wireNodes.forEach((wn) => {
       if (this.placementWirePreview?.affected.has(wn.uid)) {
         wn.fromPlug.group.visible = wn.toPlug.group.visible = false;
         wn.normalMesh.visible = wn.xrayMesh.visible = false;
-        for (const particle of wn.particles) particle.visible = false;
         return;
       }
       const isBeingReplugged = replugUid === wn.uid;
@@ -3209,7 +3262,6 @@ export class SimulatorScene3D {
       if (isBeingReplugged) {
         wn.normalMesh.visible = false;
         wn.xrayMesh.visible = false;
-        for (const p of wn.particles) p.visible = false;
         return;
       }
 
@@ -3278,28 +3330,22 @@ export class SimulatorScene3D {
       // Spawn rising smoke puffs from wire midpoint if overheating or melted!
       const smoking = wireTemp > 95 || (wireHealth === 'burned' && wireTemp > 35);
       if (smoking) this.renderDirty = true;
-      if (canSpawnSmoke && smoking) {
-        wn.curve.getPointAt(0.5, posTmp);
-        const puffMat = new THREE.MeshBasicMaterial({
-          color: wireHealth === 'burned' ? 0x64748b : 0xe2e8f0,
-          transparent: true,
-          opacity: 0.72,
-          depthWrite: false
+      if (canSpawnSmoke && smoking && this.smokePuffs.length < this.SMOKE_POOL_CAP) {
+        this.sampleWirePolyline(wn, 0.5, posTmp, tanTmp);
+        this.smokePuffs.push({
+          x: posTmp.x + (Math.random() - 0.5) * 0.16,
+          y: posTmp.y + 0.08,
+          z: posTmp.z + (Math.random() - 0.5) * 0.16,
+          velY: 0.55 + Math.random() * 0.35,
+          life: 0,
+          maxLife: 1.4,
+          burned: wireHealth === 'burned'
         });
-        const puff = new THREE.Mesh(this.smokeGeo, puffMat);
-        puff.position.set(
-          posTmp.x + (Math.random() - 0.5) * 0.16,
-          posTmp.y + 0.08,
-          posTmp.z + (Math.random() - 0.5) * 0.16
-        );
-        this.fxRoot.add(puff);
-        this.smokePuffs.push({ mesh: puff, velY: 0.55 + Math.random() * 0.35, life: 0, maxLife: 1.4 });
       }
 
       const amps = wt ? wt.current : 0;
       const absI = Math.abs(amps);
       if (!sim.running || absI < 0.0008 || wireHealth === 'burned' || (trace !== null && !isTraceWire)) {
-        for (const p of wn.particles) p.visible = false;
         return;
       }
 
@@ -3308,18 +3354,20 @@ export class SimulatorScene3D {
       wn.phase = (wn.phase + (dir * worldSpeed * dt) / wn.curveLength) % 1;
       if (wn.phase < 0) wn.phase += 1;
 
-      const n = wn.particles.length;
-      for (let i = 0; i < n; i++) {
+      const n = wn.particleCount;
+      for (let i = 0; i < n && arrowCount < this.ARROW_POOL_CAP; i++) {
         const u = (wn.phase + i / n) % 1;
-        wn.curve.getPointAt(u, posTmp);
-        wn.curve.getTangentAt(u, tanTmp);
+        this.sampleWirePolyline(wn, u, posTmp, tanTmp);
         if (dir === -1) tanTmp.negate();
-        const pm = wn.particles[i];
-        pm.visible = true;
-        pm.position.copy(posTmp);
-        pm.quaternion.setFromUnitVectors(up, tanTmp.normalize());
+        if (tanTmp.lengthSq() < 1e-10) tanTmp.set(0, 1, 0);
+        else tanTmp.normalize();
+        this.instQuat.setFromUnitVectors(up, tanTmp);
+        this.instMatrix.compose(posTmp, this.instQuat, this.instScale);
+        this.arrowInstMesh.setMatrixAt(arrowCount++, this.instMatrix);
       }
     });
+    this.arrowInstMesh.count = arrowCount;
+    if (arrowCount > 0) this.arrowInstMesh.instanceMatrix.needsUpdate = true;
 
     // Keep shared metallic busbar posts visually synced with Observation trace, wire focus, X-Ray, thermal & burned modes!
     for (const bp of this.busPosts) {
@@ -3382,5 +3430,67 @@ export class SimulatorScene3D {
         }
       }
     }
+  }
+
+  /** Zero-allocation position + tangent sampling from a wire's precomputed cumulative-length polyline */
+  private sampleWirePolyline(wn: Wire3DNode, u: number, outPos: THREE.Vector3, outTan: THREE.Vector3) {
+    const pts = wn.arcPts;
+    const cum = wn.arcCumLen;
+    const lastIdx = pts.length - 1;
+    if (lastIdx < 1) {
+      if (pts.length === 1) outPos.copy(pts[0]);
+      else outPos.set(0, 0, 0);
+      outTan.set(0, 1, 0);
+      return;
+    }
+    const total = cum[lastIdx];
+    const target = Math.max(0, Math.min(total, u * total));
+    let lo = 0;
+    let hi = lastIdx - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cum[mid + 1] < target) lo = mid + 1;
+      else hi = mid;
+    }
+    const segLen = cum[lo + 1] - cum[lo];
+    const alpha = segLen > 1e-6 ? (target - cum[lo]) / segLen : 0;
+    outPos.lerpVectors(pts[lo], pts[lo + 1], alpha);
+    outTan.subVectors(pts[lo + 1], pts[lo]);
+  }
+
+  /** Release all GPU geometries, materials, textures, controls, and event listeners on unmount/HMR */
+  dispose() {
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.onWebGLContextRestored);
+    this.perspectiveControls.dispose();
+    this.topControls.dispose();
+    disposeGroupChildren(this.compRoot, this.assets.sharedSet);
+    disposeGroupChildren(this.wireRoot, this.assets.sharedSet);
+    disposeGroupChildren(this.ghostGroup, this.assets.sharedSet);
+    this.ghostModelCache.clear();
+    for (const batch of this.traceBusGroup.children) (batch as THREE.InstancedMesh).dispose();
+    this.traceBusGroup.clear();
+    this.traceRingGeo.dispose();
+    this.traceSegmentGeo.dispose();
+    this.traceRingMat.dispose();
+    this.traceGlowMat.dispose();
+    this.traceCoreMat.dispose();
+    this.smokeInstMesh.dispose();
+    this.smokeGeo.dispose();
+    this.smokeMat.dispose();
+    this.arrowInstMesh.dispose();
+    this.arrowInstMat.dispose();
+    this.previewWireGeometry.dispose();
+    this.previewWireMat.dispose();
+    this.previewWireXrayMat.dispose();
+    this.workPlaneGridL2.dispose();
+    this.workPlaneGridL3.dispose();
+    this.workPlaneSheetMat.dispose();
+    for (const item of this.assets.sharedSet) item.dispose();
+    this.assets.geoCache.forEach((g) => g.dispose());
+    this.assets.texCache.forEach((t) => t.dispose());
+    this.assets.geoCache.clear();
+    this.assets.texCache.clear();
+    this.studioEnv.dispose();
+    this.renderer.dispose();
   }
 }

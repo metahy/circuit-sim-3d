@@ -1113,6 +1113,9 @@ export function createElectronicComponents(): ElectronicComponentsRig {
     refreshPinMaterials();
   }
 
+  const driveMotorTagPos = new THREE.Vector3(REAR_DRIVE.motorX, 2.28, 0);
+  const steerMotorTagPos = new THREE.Vector3(4.15, 2.7, 0);
+
   return {
     root,
     lampEffects: lamps.effects,
@@ -1122,8 +1125,8 @@ export function createElectronicComponents(): ElectronicComponentsRig {
     setHoveredComponent,
     setPinHighlights,
     updateLamps: lamps.update,
-    getDriveMotorTagPos: () => new THREE.Vector3(REAR_DRIVE.motorX, 2.28, 0),
-    getSteerMotorTagPos: () => new THREE.Vector3(4.15, 2.7, 0),
+    getDriveMotorTagPos: () => driveMotorTagPos,
+    getSteerMotorTagPos: () => steerMotorTagPos,
     updateAnimations(dt, elapsed, powerOn, driveDir, steerDir, wheelAngularVel, steerAngle) {
       // 1. KCD1-101 Rocker switch physical tilt + indicator LED
       const targetTilt = powerOn ? 0.22 : -0.22;

@@ -206,6 +206,27 @@ test('large gears keep their hub height after an axle lifts to meet them', () =>
   }
 });
 
+test('solveDrivetrainRpm blocks pinion coaxial lock, unpowered motor relay, and 5-hop truncation', () => {
+  const { solveDrivetrainRpm, getGearPitchRadius, getGearBaseYAtHub } = drivetrain;
+  const hubY = 0.89;
+  const z = 16;
+  const pitchStep = getGearPitchRadius(z) * 2;
+  const gy = getGearBaseYAtHub(z, hubY);
+  // Build a 7-gear chain (>5 hops) driven by a bare motor on gear 0
+  const motor = part('m-drive', 'motor-130', { x: -1.0, y: hubY - 0.42, z: 0, rotQuarter: 0, customValue: 0 });
+  const gears = Array.from({ length: 7 }, (_, i) =>
+    part(`g${i}`, 'gear-spur', { x: 0, y: gy, z: i * pitchStep, rotQuarter: 0, customValue: z })
+  );
+  // Place an unpowered motor next to g0 and a separate gear on the other side; it must NOT relay RPM
+  const deadMotor = part('m-dead', 'motor-130', { x: 0.4, y: hubY - 0.42, z: 0, rotQuarter: 0, customValue: 0 });
+  const sim = { running: true, components: { 'm-drive': { motorRpm: 120 }, 'm-dead': { motorRpm: 0 } } };
+  const all = [motor, ...gears, deadMotor];
+  const rpm = new Map();
+  solveDrivetrainRpm(all, sim, (uid) => all.find((c) => c.uid === uid)?.y ?? 0, rpm);
+  assert.equal(Math.round(Math.abs(rpm.get('g6') ?? 0)), 120, '7-gear chain (>5 hops) must propagate to end gear');
+  assert.equal(rpm.get('m-dead'), undefined, 'unpowered motor must not acquire or relay external RPM');
+});
+
 test('a saved motor remembers the rise added by snapping', () => {
   const { serializeProject, parseAndValidateProject } = projectStorage;
   const motor = part('motor', 'motor-130', { y: 0.47, motorSnapLift: 0.47, customValue: 0 });

@@ -957,22 +957,22 @@ export function renderInspectorPanel(
   document.getElementById('btn-toggle-sw')?.addEventListener('click', () => cb.onToggleSwitch(comp));
   const btnTact = document.getElementById('btn-press-tact');
   if (btnTact && cb.onSetButtonPressed) {
-    const release = () => {
-      cb.onSetButtonPressed?.(comp, false);
-      btnTact.classList.toggle('run-btn', comp.switchClosed === true);
-    };
     btnTact.addEventListener('pointerdown', (ev) => {
-      if (ev.button !== 0) return;
+      if (ev.button !== 0 || !ev.isPrimary) return;
       ev.preventDefault();
-      btnTact.setPointerCapture(ev.pointerId);
       cb.onSetButtonPressed?.(comp, true);
       btnTact.classList.toggle('run-btn', comp.switchClosed === true);
-    });
-    btnTact.addEventListener('pointerup', release);
-    btnTact.addEventListener('pointercancel', release);
-    btnTact.addEventListener('lostpointercapture', release);
-    btnTact.addEventListener('pointerleave', (ev) => {
-      if ((ev.buttons & 1) !== 0) release();
+      const listeners = new AbortController();
+      const release = (event: Event) => {
+        if (event instanceof PointerEvent && event.pointerId !== ev.pointerId) return;
+        listeners.abort();
+        cb.onSetButtonPressed?.(comp, false);
+        btnTact.classList.toggle('run-btn', comp.switchClosed === true);
+      };
+      const options = { signal: listeners.signal };
+      window.addEventListener('pointerup', release, options);
+      window.addEventListener('pointercancel', release, options);
+      window.addEventListener('blur', release, options);
     });
   }
   const potSlider = document.getElementById('inp-pot-slider') as HTMLInputElement | null;
@@ -989,8 +989,9 @@ export function renderInspectorPanel(
         const r1 = (rTot * val) / 100;
         splitEl.textContent = `1↔2: ${fmtK(r1)} ｜ 2↔3: ${fmtK(rTot - r1)}`;
       }
+      const changed = comp.customValue !== val;
       cb.onChangeCustomValue(comp, val, !potUndoRecorded);
-      potUndoRecorded = true;
+      if (changed) potUndoRecorded = true;
     });
     potSlider.addEventListener('change', () => {
       potUndoRecorded = false;
@@ -1006,8 +1007,9 @@ export function renderInspectorPanel(
       const resEl = document.getElementById('ldr-res-val');
       if (pctEl) pctEl.textContent = `${icon} ${val}%`;
       if (resEl) resEl.textContent = `当前等效阻值：${fmtR}（暗态 100kΩ → 强光 1kΩ）`;
+      const changed = comp.customValue !== val;
       cb.onChangeCustomValue(comp, val, !ldrUndoRecorded);
-      ldrUndoRecorded = true;
+      if (changed) ldrUndoRecorded = true;
     });
     ldrSlider.addEventListener('change', () => {
       ldrUndoRecorded = false;
@@ -1057,7 +1059,20 @@ export function renderInspectorPanel(
   document.getElementById('inp-custom-val')?.addEventListener('change', (ev) => {
     const inp = ev.target as HTMLInputElement;
     const raw = Number(inp.value);
-    if (!Number.isFinite(raw) || raw <= 0) return;
+    if (!Number.isFinite(raw) || raw <= 0) {
+      const fallback =
+        spec.kind === 'battery'
+          ? (comp.customValue ?? spec.voltage ?? 7.4)
+          : spec.kind === 'gear'
+            ? getGearTeeth(comp)
+            : spec.kind === 'axle'
+              ? Math.round(comp.customValue ?? 125)
+              : spec.kind === 'motor'
+                ? getMotorPinionTeeth(comp)
+                : (comp.customValue ?? spec.resistance ?? 220);
+      inp.value = String(fallback);
+      return;
+    }
     const min =
       spec.kind === 'battery'
         ? 0.5
@@ -1139,26 +1154,33 @@ export function updateInspectorLiveNumbers(
   selectedWireUid: string | null,
   simResult: SimFrameResult
 ) {
+  const setTextIfChanged = (el: Element | null, txt: string) => {
+    if (el && el.textContent !== txt) el.textContent = txt;
+  };
+  const setHtmlIfChanged = (el: HTMLElement | null, html: string) => {
+    if (!el || el.dataset.lastHtml === html) return;
+    el.dataset.lastHtml = html;
+    el.innerHTML = html;
+  };
+
   if (selectedWireUid) {
     const wt = simResult.wires[selectedWireUid];
     if (wt) {
-      const elI = document.getElementById('m-wire-i');
-      const elV = document.getElementById('m-wire-v');
-      const elT = document.getElementById('m-wire-t');
+      setTextIfChanged(document.getElementById('m-wire-i'), formatCurrent(wt.current));
+      setTextIfChanged(document.getElementById('m-wire-v'), `${wt.voltage.toFixed(2)} V`);
+      setTextIfChanged(document.getElementById('m-wire-t'), `${wt.temperature.toFixed(0)} °C`);
       const elH = document.getElementById('m-wire-health');
-      const elB = document.getElementById('m-wire-burn');
-      if (elI) elI.textContent = formatCurrent(wt.current);
-      if (elV) elV.textContent = `${wt.voltage.toFixed(2)} V`;
-      if (elT) elT.textContent = `${wt.temperature.toFixed(0)} °C`;
       if (elH) {
-        elH.className = `health-pill ${wt.health}`;
-        elH.textContent = wt.health === 'burned' ? '💥 已熔断' : wt.health === 'hot' ? '🔥 导线发烫' : '✓ 正常导通';
+        const cls = `health-pill ${wt.health}`;
+        if (elH.className !== cls) elH.className = cls;
+        setTextIfChanged(elH, wt.health === 'burned' ? '💥 已熔断' : wt.health === 'hot' ? '🔥 导线发烫' : '✓ 正常导通');
       }
+      const elB = document.getElementById('m-wire-burn');
       if (elB) {
         if (wt.burnReason) {
-          elB.style.display = 'block';
-          elB.innerHTML = `💥 <b>故障尸检报告：</b>${escapeHtml(wt.burnReason)}`;
-        } else {
+          if (elB.style.display !== 'block') elB.style.display = 'block';
+          setHtmlIfChanged(elB, `💥 <b>故障尸检报告：</b>${escapeHtml(wt.burnReason)}`);
+        } else if (elB.style.display !== 'none') {
           elB.style.display = 'none';
         }
       }
@@ -1169,48 +1191,44 @@ export function updateInspectorLiveNumbers(
   const tel = simResult.components[selectedCompUid];
   if (!tel) return;
 
-  const setText = (id: string, txt: string) => {
-    const el = document.getElementById(id);
-    if (el) el.textContent = txt;
-  };
-  setText('m-v', `${tel.voltage.toFixed(2)} V`);
-  setText('m-i', formatCurrent(tel.current));
-  setText('m-p', `${tel.power.toFixed(2)} W`);
-  setText('m-t', `${tel.temperature.toFixed(0)} °C`);
-  setText('m-freq', tel.buzzerFrequency ? `${Math.round(tel.buzzerFrequency)} Hz` : '静音');
+  setTextIfChanged(document.getElementById('m-v'), `${tel.voltage.toFixed(2)} V`);
+  setTextIfChanged(document.getElementById('m-i'), formatCurrent(tel.current));
+  setTextIfChanged(document.getElementById('m-p'), `${tel.power.toFixed(2)} W`);
+  setTextIfChanged(document.getElementById('m-t'), `${tel.temperature.toFixed(0)} °C`);
+  setTextIfChanged(document.getElementById('m-freq'), tel.buzzerFrequency ? `${Math.round(tel.buzzerFrequency)} Hz` : '静音');
 
   const hEl = document.getElementById('m-health');
   if (hEl) {
-    hEl.className = `health-pill ${tel.health}`;
-    hEl.textContent = tel.health === 'burned' ? '💥 已烧毁' : tel.health === 'hot' ? '🔥 过热警告' : '✓ 正常';
+    const cls = `health-pill ${tel.health}`;
+    if (hEl.className !== cls) hEl.className = cls;
+    setTextIfChanged(hEl, tel.health === 'burned' ? '💥 已烧毁' : tel.health === 'hot' ? '🔥 过热警告' : '✓ 正常');
   }
   const bEl = document.getElementById('m-burn-box');
   if (bEl) {
     if (tel.burnReason) {
-      bEl.style.display = 'block';
-      bEl.innerHTML = `💥 <b>故障尸检报告：</b>${escapeHtml(tel.burnReason)}`;
-    } else {
+      if (bEl.style.display !== 'block') bEl.style.display = 'block';
+      setHtmlIfChanged(bEl, `💥 <b>故障尸检报告：</b>${escapeHtml(tel.burnReason)}`);
+    } else if (bEl.style.display !== 'none') {
       bEl.style.display = 'none';
     }
   }
   Object.entries(tel.pinVoltages).forEach(([pid, v]) => {
-    const td = inspContent.querySelector(`[data-pin-v="${pid}"]`);
-    if (td) td.textContent = `${v.toFixed(2)} V`;
+    setTextIfChanged(inspContent.querySelector(`[data-pin-v="${pid}"]`), `${v.toFixed(2)} V`);
   });
 
-  // Live updates for dynamic device status readouts (YK04, Relay, L293D, RGB LED)
+  // Live updates for dynamic device status readouts (diffed before writing innerHTML to avoid 10Hz DOM thrashing!)
   const rfEl = document.getElementById('m-rf-status');
   if (rfEl) {
     const mask = Number(rfEl.dataset.rfMask ?? 0);
     const vMax = Number(rfEl.dataset.rfVmax ?? 6.2);
-    rfEl.innerHTML = formatRfStatusHtml(tel.voltage, mask, vMax);
+    setHtmlIfChanged(rfEl, formatRfStatusHtml(tel.voltage, mask, vMax));
   }
   const relayEl = document.getElementById('m-relay-state');
-  if (relayEl) relayEl.innerHTML = formatRelayStateHtml(Boolean(tel.relayClosed));
+  if (relayEl) setHtmlIfChanged(relayEl, formatRelayStateHtml(Boolean(tel.relayClosed)));
   const l293El = document.getElementById('m-l293d-status');
-  if (l293El) l293El.innerHTML = formatL293dStatusHtml(tel.pinVoltages);
+  if (l293El) setHtmlIfChanged(l293El, formatL293dStatusHtml(tel.pinVoltages));
   const rgbEl = document.getElementById('m-rgb-readout');
-  if (rgbEl) rgbEl.innerHTML = formatRgbReadoutHtml(tel.rgbBrightness);
+  if (rgbEl) setHtmlIfChanged(rgbEl, formatRgbReadoutHtml(tel.rgbBrightness));
 }
 
 export function createAlertStackUpdater(alertStack: HTMLElement) {

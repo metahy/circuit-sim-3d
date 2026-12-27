@@ -23,6 +23,9 @@ export interface BreadboardSpec {
   holes: BreadboardHoleDef[];
   holeMap: Map<string, BreadboardHoleDef>;
   gridMap: Map<string, BreadboardHoleDef>;
+  /** Flat dense 2D lookup table indexed by (gx - minGx) * spanZ + (gz - minGz) for zero-alloc O(1) snapping */
+  gridTable: (BreadboardHoleDef | undefined)[];
+  spanZ: number;
   busToHoles: Map<string, BreadboardHoleDef[]>;
   minGx: number;
   maxGx: number;
@@ -110,7 +113,14 @@ function buildBreadboardSpec(modelId: string, cols: number, railBlocks: number):
     if (h.gz > maxGz) maxGz = h.gz;
   }
 
-  return { modelId, cols, railBlocks, holes, holeMap, gridMap, busToHoles, minGx, maxGx, minGz, maxGz };
+  const spanX = maxGx - minGx + 1;
+  const spanZ = maxGz - minGz + 1;
+  const gridTable: (BreadboardHoleDef | undefined)[] = new Array(spanX * spanZ);
+  for (const h of holes) {
+    gridTable[(h.gx - minGx) * spanZ + (h.gz - minGz)] = h;
+  }
+
+  return { modelId, cols, railBlocks, holes, holeMap, gridMap, gridTable, spanZ, busToHoles, minGx, maxGx, minGz, maxGz };
 }
 
 const BREADBOARD_SPEC_400: BreadboardSpec = buildBreadboardSpec('breadboard-400', 30, 5);
@@ -178,7 +188,8 @@ export function findNearestBoardHole(
     dist: number;
   } | null = null;
 
-  const rGrid = Math.ceil(maxDist / PITCH) + 1;
+  const fastSingleCell = maxDist <= PITCH * 0.5;
+  const rGrid = fastSingleCell ? 0 : Math.ceil(maxDist / PITCH) + 1;
 
   for (const board of boards) {
     if (compY !== undefined && !isCompOnBoardLayer(compY, board)) continue;
@@ -190,6 +201,21 @@ export function findNearestBoardHole(
     const gxF = lx / PITCH;
     const gzF = lz / PITCH;
 
+    const topY = (board.y ?? 0) + BREADBOARD_TOP_Y;
+    if (fastSingleCell) {
+      const gx = Math.round(gxF);
+      const gz = Math.round(gzF);
+      if (gx < bSpec.minGx || gx > bSpec.maxGx || gz < bSpec.minGz || gz > bSpec.maxGz) continue;
+      const h = bSpec.gridTable[(gx - bSpec.minGx) * bSpec.spanZ + (gz - bSpec.minGz)];
+      if (!h) continue;
+      const d = Math.hypot((gxF - gx) * PITCH, (gzF - gz) * PITCH);
+      if (d <= maxDist && (!best || d < best.dist)) {
+        const [rx, rz] = rotateGridOffset(h.gx, h.gz, board.rotQuarter);
+        best = { boardUid: board.uid, hole: h, x: board.x + rx * PITCH, y: topY, z: board.z + rz * PITCH, dist: d };
+      }
+      continue;
+    }
+
     const minGx = Math.max(bSpec.minGx, Math.floor(gxF - rGrid));
     const maxGx = Math.min(bSpec.maxGx, Math.ceil(gxF + rGrid));
     if (minGx > maxGx) continue;
@@ -197,10 +223,10 @@ export function findNearestBoardHole(
     const maxGz = Math.min(bSpec.maxGz, Math.ceil(gzF + rGrid));
     if (minGz > maxGz) continue;
 
-    const topY = (board.y ?? 0) + BREADBOARD_TOP_Y;
     for (let gx = minGx; gx <= maxGx; gx++) {
+      const rowOff = (gx - bSpec.minGx) * bSpec.spanZ;
       for (let gz = minGz; gz <= maxGz; gz++) {
-        const h = bSpec.gridMap.get(`${gx},${gz}`);
+        const h = bSpec.gridTable[rowOff + (gz - bSpec.minGz)];
         if (!h) continue;
         const d = Math.hypot((gxF - gx) * PITCH, (gzF - gz) * PITCH);
         if (d <= maxDist && (!best || d < best.dist)) {
@@ -272,16 +298,17 @@ export function resolveComponentBaseY(
     return rawY;
   }
 
+  let fallbackTopY: number | null = null;
   for (const p of spec.pins) {
     const wp = getPinWorldXZ(comp.x, comp.z, comp.rotQuarter, p.gx, p.gz);
     const hit = findNearestBoardHole(boards, wp.x, wp.z, HOLE_SNAP_RADIUS, rawY);
     if (hit) return hit.y;
+    if (fallbackTopY === null) {
+      const overBoard = findBreadboardAtXZ(boards, wp.x, wp.z, rawY);
+      if (overBoard) fallbackTopY = overBoard.topY;
+    }
   }
-  for (const p of spec.pins) {
-    const wp = getPinWorldXZ(comp.x, comp.z, comp.rotQuarter, p.gx, p.gz);
-    const overBoard = findBreadboardAtXZ(boards, wp.x, wp.z, rawY);
-    if (overBoard) return overBoard.topY;
-  }
+  if (fallbackTopY !== null) return fallbackTopY;
 
   const [rbx, rbz] = spec.bodyCenter
     ? rotateGridOffset(spec.bodyCenter.x, spec.bodyCenter.z, comp.rotQuarter)

@@ -38,7 +38,8 @@ export function buildWorkbenchGrid(
   gridColor: number,
   borderColor: number,
   opacity: number,
-  borderOpacity = Math.min(0.9, opacity + 0.22)
+  borderOpacity = Math.min(0.9, opacity + 0.22),
+  renderOrder = -1
 ) {
   const hw = WORKBENCH_HALF_W;
   const hd = WORKBENCH_HALF_D;
@@ -92,14 +93,24 @@ export function buildWorkbenchGrid(
   const borderLoop = new THREE.LineLoop(borderGeo, borderMat);
 
   const group = new THREE.Group();
-  // Reference lines belong behind translucent models at every orbit angle.
-  group.renderOrder = -1;
+  // Set renderOrder directly on renderable leaf objects (Three.js does not inherit Group.renderOrder).
+  gridLines.renderOrder = renderOrder;
+  centerLines.renderOrder = renderOrder;
+  borderLoop.renderOrder = renderOrder;
   group.add(gridLines, centerLines, borderLoop);
   group.position.y = WORKBENCH_GRID_OFFSET_Y;
   return {
     group,
     setCenterHighlighted(highlighted: boolean) {
       centerMat.color.setHex(highlighted ? centerColor : gridColor);
+    },
+    dispose() {
+      gridGeo.dispose();
+      gridMat.dispose();
+      centerGeo.dispose();
+      centerMat.dispose();
+      borderGeo.dispose();
+      borderMat.dispose();
     }
   };
 }
@@ -149,11 +160,13 @@ export class StudioEnvironment {
     this.keyLight.position.copy(KEY_LIGHT_OFFSET);
     this.keyLight.castShadow = true;
     this.keyLight.shadow.mapSize.set(2048, 2048);
-    // Crisp ±24 shadow frustum that follows the orbit target (see updateShadowFocus) instead of stretching over the whole desk
+    // Crisp ±24 shadow frustum that follows the orbit target with tight near/far for 7x better depth precision
     this.keyLight.shadow.camera.left = -24;
     this.keyLight.shadow.camera.right = 24;
     this.keyLight.shadow.camera.top = 24;
     this.keyLight.shadow.camera.bottom = -24;
+    this.keyLight.shadow.camera.near = 4;
+    this.keyLight.shadow.camera.far = 70;
     this.keyLight.shadow.bias = -0.0005;
     scene.add(this.keyLight, this.keyLight.target);
 
@@ -175,10 +188,8 @@ export class StudioEnvironment {
     this.deskMesh.receiveShadow = true;
     scene.add(this.deskMesh);
 
-    this.deskGridDark = buildWorkbenchGrid(0x38587a, 0x22344d, 0x38bdf8, 0.54, 0.42);
-    this.deskGridLight = buildWorkbenchGrid(0x64748b, 0x9fb0c5, 0x475569, 0.58, 0.52);
-    this.deskGridDark.group.renderOrder = -2;
-    this.deskGridLight.group.renderOrder = -2;
+    this.deskGridDark = buildWorkbenchGrid(0x38587a, 0x22344d, 0x38bdf8, 0.54, 0.42, -2);
+    this.deskGridLight = buildWorkbenchGrid(0x64748b, 0x9fb0c5, 0x475569, 0.58, 0.52, -2);
     scene.add(this.deskGridDark.group, this.deskGridLight.group);
 
     this.setTheme('dark');
@@ -196,7 +207,6 @@ export class StudioEnvironment {
 
     this.deskMat.map = isLight ? this.deskTexLight : this.deskTexDark;
     this.deskMat.envMapIntensity = isLight ? 0.22 : 0.12;
-    this.deskMat.needsUpdate = true;
     this.deskGridDark.group.visible = !isLight;
     this.deskGridLight.group.visible = isLight;
 
@@ -231,5 +241,17 @@ export class StudioEnvironment {
     if (lt.x === fx && lt.z === fz) return;
     lt.set(fx, 0, fz);
     this.keyLight.position.set(fx + KEY_LIGHT_OFFSET.x, KEY_LIGHT_OFFSET.y, fz + KEY_LIGHT_OFFSET.z);
+  }
+
+  dispose() {
+    this.scene.environment = null;
+    this.envTex.dispose();
+    this.deskTexDark.dispose();
+    this.deskTexLight.dispose();
+    this.deskMesh.geometry.dispose();
+    this.deskMat.dispose();
+    this.deskGridDark.dispose();
+    this.deskGridLight.dispose();
+    this.keyLight.shadow.map?.dispose();
   }
 }

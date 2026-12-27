@@ -12,6 +12,7 @@ export const DUPONT_WIRE_EXIT_Y = DUPONT_BOOT_CENTER_Y + DUPONT_BOOT_HEIGHT / 2;
 
 /** Match tessellation to the path: straight runs need one span, each fillet needs five. */
 export function sampleWirePath(path: THREE.CurvePath<THREE.Vector3>): THREE.Vector3[] {
+  if (path.curves.length === 0) return [];
   const points = [path.curves[0].getPoint(0)];
   for (const segment of path.curves) {
     const spans = segment instanceof THREE.LineCurve3 ? 1 : 5;
@@ -36,6 +37,10 @@ export class WireTubeGeometry extends THREE.BufferGeometry {
 
   updatePath(points: THREE.Vector3[], radius: number) {
     const count = points.length;
+    if (count < 2) {
+      this.setDrawRange(0, 0);
+      return;
+    }
     if (count > this.capacity) {
       if (this.capacity > 0) this.dispose();
       this.capacity = this.dynamic ? Math.max(count, this.capacity * 2, 32) : count;
@@ -57,15 +62,32 @@ export class WireTubeGeometry extends THREE.BufferGeometry {
     const position = this.getAttribute('position') as THREE.BufferAttribute;
     const normalAttribute = this.getAttribute('normal') as THREE.BufferAttribute;
     const { tangent, normal, binormal, radial } = this;
+    let lastValidTx = 0;
+    let lastValidTy = 1;
+    let lastValidTz = 0;
     for (let i = 0; i < count; i++) {
       const point = points[i];
-      tangent.subVectors(points[Math.min(i + 1, count - 1)], points[Math.max(0, i - 1)]).normalize();
-      if (tangent.lengthSq() < 0.5) tangent.subVectors(points[i + 1], point).normalize();
+      tangent.subVectors(points[Math.min(i + 1, count - 1)], points[Math.max(0, i - 1)]);
+      if (tangent.lengthSq() < 1e-10 && i + 1 < count) tangent.subVectors(points[i + 1], point);
+      if (tangent.lengthSq() < 1e-10 && i > 0) tangent.subVectors(point, points[i - 1]);
+      if (tangent.lengthSq() < 1e-10) {
+        tangent.set(lastValidTx, lastValidTy, lastValidTz);
+      } else {
+        tangent.normalize();
+        lastValidTx = tangent.x;
+        lastValidTy = tangent.y;
+        lastValidTz = tangent.z;
+      }
       if (i === 0 || Math.abs(normal.dot(tangent)) > 0.99) {
         if (Math.abs(tangent.y) < 0.85) normal.set(0, 1, 0);
         else normal.set(1, 0, 0);
       }
-      binormal.crossVectors(tangent, normal).normalize();
+      binormal.crossVectors(tangent, normal);
+      if (binormal.lengthSq() < 1e-10) {
+        normal.set(Math.abs(tangent.x) < 0.85 ? 1 : 0, 0, Math.abs(tangent.x) < 0.85 ? 0 : 1);
+        binormal.crossVectors(tangent, normal);
+      }
+      binormal.normalize();
       normal.crossVectors(binormal, tangent).normalize();
       for (let j = 0; j < RADIAL_SEGMENTS; j++) {
         const angle = (j / RADIAL_SEGMENTS) * Math.PI * 2;

@@ -588,6 +588,8 @@ body,
 /* 3D Projected Pin Callouts (Shown when hovering a component) */
 .pin-callout {
   position: absolute;
+  left: 0;
+  top: 0;
   transform: translate(-50%, -135%);
   padding: 2px 6px;
   border-radius: 4px;
@@ -628,6 +630,8 @@ body,
 /* 3D Projected Wire Endpoint Badges (Shown when hovering a flying wire) */
 .wire-ep-badge {
   position: absolute;
+  left: 0;
+  top: 0;
   transform: translate(-50%, -155%);
   padding: 4px 10px;
   border-radius: 7px;
@@ -796,6 +800,8 @@ body,
 /* 3D Motor Spin Status Tag */
 .motor-tag {
   position: absolute;
+  left: 0;
+  top: 0;
   transform: translate(-50%, -50%);
   padding: 3px 9px;
   border-radius: 999px;

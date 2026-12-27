@@ -233,3 +233,27 @@ test('preview bounds filtering preserves clearance at a rounded corner', () => {
   assert.equal(aroundBody.plan.filletRadius, 0.035);
   assert.ok(!aroundBody.plan.clearanceConflict);
 });
+
+test('WireTubeGeometry handles coincident endpoints, <2 points, and 180-degree hairpins safely', () => {
+  const tube = new geometry.WireTubeGeometry(true);
+  tube.updatePath([], geometry.WIRE_RADIUS);
+  assert.equal(tube.drawRange.count, 0);
+
+  const dupPts = [new Vector3(0, 0, 0), new Vector3(1, 0, 0), new Vector3(1, 0, 0)];
+  tube.updatePath(dupPts, geometry.WIRE_RADIUS);
+  const normals = tube.getAttribute('normal');
+  for (let i = 0; i < dupPts.length * 8; i++) {
+    const len = Math.hypot(normals.getX(i), normals.getY(i), normals.getZ(i));
+    assert.ok(Number.isFinite(len) && Math.abs(len - 1) < 1e-4);
+  }
+
+  const hairpin = router.buildFilletedPath([new Vector3(0, 0, 0), new Vector3(1, 0, 0), new Vector3(0, 0, 0)]);
+  const sampled = geometry.sampleWirePath(hairpin);
+  tube.updatePath(sampled, geometry.WIRE_RADIUS);
+  const hNormals = tube.getAttribute('normal');
+  for (let i = 0; i < sampled.length * 8; i++) {
+    const len = Math.hypot(hNormals.getX(i), hNormals.getY(i), hNormals.getZ(i));
+    assert.ok(Number.isFinite(len) && Math.abs(len - 1) < 1e-4);
+  }
+  tube.dispose();
+});

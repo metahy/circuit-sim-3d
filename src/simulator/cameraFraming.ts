@@ -10,10 +10,11 @@ export function perspectiveFrameDistance(
   direction: THREE.Vector3,
   camera: THREE.PerspectiveCamera
 ): number {
-  const right = new THREE.Vector3().crossVectors(camera.up, direction);
-  if (right.lengthSq() === 0) right.setFromMatrixColumn(camera.matrixWorld, 0);
+  const dir = direction.clone().normalize();
+  const right = new THREE.Vector3().crossVectors(camera.up, dir);
+  if (right.lengthSq() < 1e-10) right.setFromMatrixColumn(camera.matrixWorld, 0);
   right.normalize();
-  const up = new THREE.Vector3().crossVectors(direction, right);
+  const up = new THREE.Vector3().crossVectors(dir, right).normalize();
   const vertical = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)) / camera.zoom * CAMERA_FRAME_FILL;
   const horizontal = vertical * camera.aspect;
   const corner = new THREE.Vector3();
@@ -24,7 +25,7 @@ export function perspectiveFrameDistance(
         corner.set(x, y, z).sub(target);
         requiredDistance = Math.max(
           requiredDistance,
-          corner.dot(direction) + Math.max(
+          corner.dot(dir) + Math.max(
             Math.abs(corner.dot(right)) / horizontal,
             Math.abs(corner.dot(up)) / vertical,
             camera.near * 2

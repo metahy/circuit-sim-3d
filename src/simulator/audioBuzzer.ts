@@ -23,6 +23,8 @@ export class BuzzerAudioEngine {
   private gainMaster: GainNode | null = null;
   private muted = false;
   private currentLevel = 0;
+  private lastAppliedGainLevel = -1;
+  private lastResumeAttemptAt = 0;
   private passiveVoices = new Map<string, PassiveVoice>();
 
   isMuted(): boolean {
@@ -92,7 +94,11 @@ export class BuzzerAudioEngine {
       this.unlock();
     }
     if (this.ctx && this.ctx.state === 'suspended' && hasSound && !this.muted) {
-      this.ctx.resume().catch(() => {});
+      const nowMs = performance.now();
+      if (nowMs - this.lastResumeAttemptAt >= 1000) {
+        this.lastResumeAttemptAt = nowMs;
+        this.ctx.resume().catch(() => {});
+      }
     }
     this.applyGain(this.muted ? 0 : clamped);
     this.syncPassiveVoices(tones);
@@ -102,26 +108,32 @@ export class BuzzerAudioEngine {
     const ctx = this.ctx;
     if (!ctx) return;
     const time = ctx.currentTime;
-    const mix = 0.045 / Math.max(1, Math.sqrt(tones.length));
-    for (const tone of tones) {
-      let voice = this.passiveVoices.get(tone.uid);
-      if (!voice) {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.value = tone.frequency;
-        gain.gain.value = 0;
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.onended = () => { osc.disconnect(); gain.disconnect(); };
-        osc.start();
-        voice = { osc, gain, level: 0, active: false };
-        this.passiveVoices.set(tone.uid, voice);
+    if (!this.muted && tones.length > 0) {
+      const mix = 0.045 / Math.max(1, Math.sqrt(tones.length));
+      for (const tone of tones) {
+        if (!Number.isFinite(tone.frequency) || tone.frequency <= 0 || !Number.isFinite(tone.level)) continue;
+        const safeFreq = Math.max(20, Math.min(20000, tone.frequency));
+        const safeLevel = Math.max(0, Math.min(1, tone.level));
+        if (safeLevel <= 0.005) continue;
+        let voice = this.passiveVoices.get(tone.uid);
+        if (!voice) {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = safeFreq;
+          gain.gain.value = 0;
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.onended = () => { osc.disconnect(); gain.disconnect(); };
+          osc.start();
+          voice = { osc, gain, level: 0, active: false };
+          this.passiveVoices.set(tone.uid, voice);
+        }
+        voice.active = true;
+        voice.level = safeLevel * mix;
+        voice.osc.frequency.setTargetAtTime(safeFreq, time, 0.018);
+        voice.gain.gain.setTargetAtTime(voice.level, time, 0.015);
       }
-      voice.active = true;
-      voice.level = Math.max(0, Math.min(1, tone.level)) * mix;
-      voice.osc.frequency.setTargetAtTime(tone.frequency, time, 0.018);
-      voice.gain.gain.setTargetAtTime(this.muted ? 0 : voice.level, time, 0.015);
     }
     for (const [uid, voice] of this.passiveVoices) {
       if (voice.active) {
@@ -136,6 +148,9 @@ export class BuzzerAudioEngine {
 
   private applyGain(level: number): void {
     if (!this.ctx || !this.gainMaster || !this.oscMain || !this.oscHarm) return;
+    // Skip redundant AudioParam scheduling (180 writes/sec) while level is unchanged or silent
+    if (Math.abs(level - this.lastAppliedGainLevel) < 1e-4) return;
+    this.lastAppliedGainLevel = level;
     const now = this.ctx.currentTime;
     // Subtle pitch shift with drive voltage (2520Hz -> 2740Hz) like a real piezo active buzzer
     const freq = 2520 + level * 220;

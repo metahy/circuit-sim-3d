@@ -80,7 +80,10 @@ export function settleReleasedAssemblies(
     const members = collectAssemblyUids(neighbors, uid, visited).map((id) => byUid.get(id)!);
     const restHeights = members.map(getSupportedRestY);
     const originalHeights = members.map((part) => part.y);
-    const hubY = Math.max(...members.map((part, i) => getMechanicalHubY(part, restHeights[i])));
+    const minSupportedHubY = Math.max(...members.map((part, i) => getMechanicalHubY(part, restHeights[i])));
+    const currentMinHubY = Math.min(...members.map((part) => getMechanicalHubY(part)));
+    const hubY = Math.min(minSupportedHubY, currentMinHubY);
+    if (currentMinHubY - minSupportedHubY <= 1e-4) continue;
     let moved = false;
     for (let i = 0; i < members.length; i++) {
       const part = members[i];
@@ -90,7 +93,7 @@ export function settleReleasedAssemblies(
         ? restY
         : getMechanicalBaseYAtHub(part, hubY);
       const targetY = Number(Math.max(restY, y).toFixed(4));
-      if (targetY >= currentY - 1e-4) continue;
+      if (Math.abs(targetY - currentY) <= 1e-4 || targetY > currentY + 1e-4) continue;
       part.y = targetY;
       moved = true;
     }

@@ -278,10 +278,12 @@ export function resolveDeckPostPositions(
     const maxDeckZ = Math.max(0.25, d * 0.5 - 0.22);
     const placedW: { x: number; z: number }[] = [];
     return corners.map(({ sx, sz }) => {
-      let lx = sx * idealPx;
-      let lz = sz * idealPz;
-      const [wx0, wz0] = rotateGridOffset(lx, lz, deck.rotQuarter);
-      if (overlapsNotch(lx, lz) || hitsBlockerWorld(deck.x + wx0, deck.z + wz0, placedW)) {
+      const anchorX = sx * idealPx;
+      const anchorZ = sz * idealPz;
+      let bestX = anchorX;
+      let bestZ = anchorZ;
+      const [wx0, wz0] = rotateGridOffset(anchorX, anchorZ, deck.rotQuarter);
+      if (overlapsNotch(anchorX, anchorZ) || hitsBlockerWorld(deck.x + wx0, deck.z + wz0, placedW)) {
         let bestDist = Infinity;
         for (let r = 1; r <= 12; r++) {
           const step = r * 0.22;
@@ -289,15 +291,15 @@ export function resolveDeckPostPositions(
           for (let dx = -step; dx <= step + 1e-4; dx += 0.22) {
             for (let dz = -step; dz <= step + 1e-4; dz += 0.22) {
               if (Math.abs(Math.abs(dx) - step) > 0.05 && Math.abs(Math.abs(dz) - step) > 0.05) continue;
-              const cx = Math.max(-maxDeckX, Math.min(maxDeckX, lx + dx));
-              const cz = Math.max(-maxDeckZ, Math.min(maxDeckZ, lz + dz));
+              const cx = Math.max(-maxDeckX, Math.min(maxDeckX, anchorX + dx));
+              const cz = Math.max(-maxDeckZ, Math.min(maxDeckZ, anchorZ + dz));
               const [wx, wz] = rotateGridOffset(cx, cz, deck.rotQuarter);
               if (!overlapsNotch(cx, cz) && !hitsBlockerWorld(deck.x + wx, deck.z + wz, placedW)) {
-                const dist = Math.hypot(cx - lx, cz - lz);
+                const dist = Math.hypot(cx - anchorX, cz - anchorZ);
                 if (dist < bestDist) {
                   bestDist = dist;
-                  lx = cx;
-                  lz = cz;
+                  bestX = cx;
+                  bestZ = cz;
                   found = true;
                 }
               }
@@ -306,9 +308,9 @@ export function resolveDeckPostPositions(
           if (found) break;
         }
       }
-      const [fwx, fwz] = rotateGridOffset(lx, lz, deck.rotQuarter);
+      const [fwx, fwz] = rotateGridOffset(bestX, bestZ, deck.rotQuarter);
       placedW.push({ x: deck.x + fwx, z: deck.z + fwz });
-      return { x: Number(lx.toFixed(4)), z: Number(lz.toFixed(4)) };
+      return { x: Number(bestX.toFixed(4)), z: Number(bestZ.toFixed(4)) };
     });
   }
 
@@ -739,6 +741,10 @@ export function findMotorDirectDriveSnap(
       const endX = axle.x + end * halfLength * ax;
       const endZ = axle.z + end * halfLength * az;
       const rot = (axle.rotQuarter + (end === -1 ? 1 : 3)) % 4;
+      // Reject if another bare motor is already seated on this same axle end
+      if (bareMotors.some((motor) => (motor.rotQuarter - rot + 4) % 4 === 0 && isMechanicalJointSeated(motor, axle))) {
+        continue;
+      }
       // The output shaft can enter a hub; the bearing nose needs to stay outside it.
       if (hubs.some((hub) => {
         const offset = getCoaxialHubOffset(axle, hub.part, hub.y);
@@ -763,6 +769,7 @@ export function findMotorDirectDriveSnap(
       if (isWheel && bareMotors.some((motor) =>
         (motor.rotQuarter - rot) % 4 === 0 && isMotorSeatedInWheel(motor, motor.y ?? 0, part, part.y ?? 0)
       )) continue;
+      if (!isWheel && bareMotors.some((motor) => isMechanicalJointSeated(motor, part))) continue;
       const [dx, dz] = rotateGridOffset(hubFace, 0, rot);
       consider(part.x - dx, hubY, part.z - dz, rot, shaftAtSeat,
         isWheel ? '已通过 2 转 3 mm 转接套对准轮毂' : '已同轴对准齿轮中心', part.uid);
@@ -1148,47 +1155,50 @@ export function solveDrivetrainRpm(
     wheelAdapters = resolved;
   }
 
-  for (let pass = 0; pass < 5; pass++) {
-    let progressed = false;
+  // BFS propagation: supports arbitrary compound gear-train depth (no 5-hop truncation),
+  // blocks pinion motors from fake 1:1 coaxial lock, and prevents unpowered motors from relaying external RPM.
+  const queue: MechElem[] = [];
+  for (const elem of elems) {
+    if (outRpm.has(elem.uid)) queue.push(elem);
+  }
+  let head = 0;
+  while (head < queue.length) {
+    const src = queue[head++];
+    const srcRpm = outRpm.get(src.uid);
+    if (srcRpm === undefined) continue;
     for (const dst of elems) {
-      if (outRpm.has(dst.uid)) continue;
-      for (const src of elems) {
-        const srcRpm = outRpm.get(src.uid);
-        if (srcRpm === undefined) continue;
-        const axisDot = src.ax * dst.ax + src.az * dst.az;
-        if (Math.abs(axisDot) < 0.95) continue;
-        const axisSign = axisDot >= 0 ? 1 : -1;
+      if (outRpm.has(dst.uid) || dst.kind === 'motor') continue;
+      const axisDot = src.ax * dst.ax + src.az * dst.az;
+      if (Math.abs(axisDot) < 0.95) continue;
+      const axisSign = axisDot >= 0 ? 1 : -1;
 
-        const dx = dst.cx - src.cx;
-        const dy = dst.cy - src.cy;
-        const dz = dst.cz - src.cz;
-        const axialProj = dx * src.ax + dz * src.az;
-        const axialDist = Math.abs(axialProj);
-        const rx = dx - axialProj * src.ax;
-        const rz = dz - axialProj * src.az;
-        const radDist = Math.hypot(rx, dy, rz);
+      const dx = dst.cx - src.cx;
+      const dy = dst.cy - src.cy;
+      const dz = dst.cz - src.cz;
+      const axialProj = dx * src.ax + dz * src.az;
+      const axialDist = Math.abs(axialProj);
+      const rx = dx - axialProj * src.ax;
+      const rz = dz - axialProj * src.az;
+      const radDist = Math.hypot(rx, dy, rz);
 
-        // Case 1: Coaxial shaft coupling (same RPM & direction)
-        if (radDist <= 0.18 && axialDist <= src.halfLen + dst.halfLen + 0.14) {
-          if (src.kind === 'motor' && dst.kind === 'wheel' && wheelAdapters?.get(src.uid) !== dst.uid) continue;
-          if (dst.kind === 'motor' && src.kind === 'wheel' && wheelAdapters?.get(dst.uid) !== src.uid) continue;
-          outRpm.set(dst.uid, srcRpm * axisSign);
-          progressed = true;
-          break;
-        }
-        // Case 2: External radial spur-gear meshing (opposite direction & exact Z1/Z2 ratio)
-        if (
-          src.teeth > 0 &&
-          dst.teeth > 0 &&
-          axialDist <= src.halfLen + dst.halfLen + 0.16 &&
-          Math.abs(radDist - (src.rPitch + dst.rPitch)) <= 0.18
-        ) {
-          outRpm.set(dst.uid, -srcRpm * (src.teeth / dst.teeth) * axisSign);
-          progressed = true;
-          break;
-        }
+      // Case 1: Coaxial shaft coupling (bare motors only — pinion motors mesh radially in Case 2!)
+      const pinionMotorBlock = src.kind === 'motor' && src.teeth > 0;
+      if (!pinionMotorBlock && radDist <= 0.18 && axialDist <= src.halfLen + dst.halfLen + 0.14) {
+        if (src.kind === 'motor' && dst.kind === 'wheel' && wheelAdapters?.get(src.uid) !== dst.uid) continue;
+        outRpm.set(dst.uid, srcRpm * axisSign);
+        queue.push(dst);
+        continue;
+      }
+      // Case 2: External radial spur-gear meshing (opposite direction & exact Z1/Z2 ratio)
+      if (
+        src.teeth > 0 &&
+        dst.teeth > 0 &&
+        axialDist <= src.halfLen + dst.halfLen + 0.16 &&
+        Math.abs(radDist - (src.rPitch + dst.rPitch)) <= 0.18
+      ) {
+        outRpm.set(dst.uid, -srcRpm * (src.teeth / dst.teeth) * axisSign);
+        queue.push(dst);
       }
     }
-    if (!progressed) break;
   }
 }

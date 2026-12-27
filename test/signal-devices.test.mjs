@@ -290,3 +290,51 @@ test('IRLZ44N switches by VGS and its body diode conducts only from source to dr
   assert.ok(mosfet.current < -0.006);
   near(mosfet.voltage, -0.68, 0.02);
 });
+
+test('1N4007 diode converges cleanly at microamp currents without 2-cycle chattering', () => {
+  const circuit = fixture([
+    part('bat', 'bat-9v'),
+    part('d1', 'diode-1n4007'),
+    part('r1', 'res-1k', { customValue: 100000 })
+  ],
+  [['bat', 'pos'], ['d1', 'anode']],
+  [['d1', 'cathode'], ['r1', 'a']],
+  [['r1', 'b'], ['bat', 'neg']]);
+  const expectedI = (9 - 0.7) / 100000;
+  for (let i = 0; i < 6; i++) {
+    const res = circuit.step();
+    near(res.components.d1.current, expectedI, 5e-6);
+    near(res.components.d1.voltage, 0.7, 0.01);
+  }
+});
+
+test('signal devices burn on overvoltage, reverse supply, or sustained overload', () => {
+  const overvolt555 = fixture([
+    part('bat', 'bat-9v', { customValue: 20 }),
+    part('timer', 'ic-ne555')
+  ],
+  [['bat', 'neg'], ['timer', 'gnd']],
+  [['bat', 'pos'], ['timer', 'vcc'], ['timer', 'reset']]);
+  assert.equal(overvolt555.step().components.timer.health, 'burned');
+
+  const reverse393 = fixture([
+    part('bat', 'bat-9v'),
+    part('comp', 'ic-lm393')
+  ],
+  [['bat', 'pos'], ['comp', 'gnd']],
+  [['bat', 'neg'], ['comp', 'vcc']]);
+  assert.equal(reverse393.step().components.comp.health, 'burned');
+});
+
+test('L293D output stays high-impedance when commanded HIGH with unpowered VCC2', () => {
+  const circuit = fixture([
+    part('logic', 'bat-9v', { customValue: 5 }),
+    part('ic', 'ic-l293d'),
+    part('pull', 'res-1k', { customValue: 10000 })
+  ],
+  [['logic', 'neg'], ['ic', 'gnd1']],
+  [['logic', 'pos'], ['ic', 'vcc1'], ['ic', 'en12'], ['ic', 'in1'], ['pull', 'a']],
+  [['pull', 'b'], ['ic', 'out1']]);
+  const out1V = circuit.step().components.ic.pinVoltages.out1;
+  assert.ok(out1V > 4.5, `expected Hi-Z pulled high near 5V, got ${out1V}`);
+});

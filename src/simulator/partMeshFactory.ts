@@ -21,7 +21,7 @@ import {
   createTo220Texture,
   flattenMotorCan
 } from '../scene/componentAppearance';
-import { BREADBOARD_TOP_Y, getBreadboardSpec } from './breadboard';
+import { getBreadboardSpec } from './breadboard';
 import { BreadboardFace, SOCKET_OPENING_WIDTH, SOCKET_RIM_WIDTH } from './breadboardFace';
 import { PITCH } from './catalog';
 import { getDeckWireNotchProfile } from './deckWireNotches';
@@ -367,8 +367,10 @@ export interface Wire3DNode {
   xrayMesh: THREE.Mesh;
   xrayMat: THREE.MeshBasicMaterial;
   hitLine: THREE.Line;
-  particles: THREE.Mesh[];
-  particleMat: THREE.MeshStandardMaterial;
+  /** Pre-sampled polyline & cumulative arc lengths for zero-alloc instanced current-arrow animation */
+  arcPts: THREE.Vector3[];
+  arcCumLen: Float32Array;
+  particleCount: number;
   phase: number;
 }
 
@@ -1750,7 +1752,6 @@ export function buildComponentNode(
     }
   } else if (spec.kind === 'button') {
     // 6 mm tactile pushbutton with a steel retaining plate and stepped plunger.
-    const pinTopY = spec.pins[0]?.pinY ?? 0.21;
     const bodyW = 0.66;
     const bodyD = 0.66;
     const bodyH = 0.16;
@@ -2392,8 +2393,11 @@ export function buildComponentNode(
     const legH = h - plateT;
     const plateY = legH + plateT * 0.5;
 
+    const plateGeo = getCachedGeo(assets, `deck-plate:${w.toFixed(2)}:${d.toFixed(2)}:${plateT}`, () =>
+      buildUpperDeckPlate(w, d, plateT)
+    );
     const plate = new THREE.Mesh(
-      buildUpperDeckPlate(w, d, plateT),
+      plateGeo,
       new THREE.MeshStandardMaterial({
         color: 0x38bdf8,
         roughness: 0.28,
@@ -2691,12 +2695,15 @@ export function buildComponentNode(
       const plate = new THREE.BoxGeometry(w * 0.88, 0.035, d * 0.86);
       plate.translate(0, pinTopY + bodyH + 0.015, 0);
       parts.push(plate.toNonIndexed());
+      plate.dispose();
       const bushing = new THREE.CylinderGeometry(0.115, 0.125, 0.11, 14);
       bushing.translate(0, pinTopY + bodyH + 0.08, 0);
       parts.push(bushing.toNonIndexed());
+      bushing.dispose();
       const nut = new THREE.CylinderGeometry(0.165, 0.165, 0.045, 6);
       nut.translate(0, pinTopY + bodyH + 0.055, 0);
       parts.push(nut.toNonIndexed());
+      nut.dispose();
       const merged = mergeGeometries(parts, false)!;
       parts.forEach((g) => g.dispose());
       return merged;
@@ -2898,9 +2905,11 @@ export function buildComponentNode(
       const pt = new THREE.BoxGeometry(0.68, 0.24, 0.065);
       pt.translate(0.18, pcbBottomY + 0.64, pcbT * 0.5 + 0.03);
       parts.push(pt.toNonIndexed());
+      pt.dispose();
       const rf = new THREE.BoxGeometry(0.42, 0.24, 0.07);
       rf.translate(-0.56, pcbBottomY + 0.64, pcbT * 0.5 + 0.032);
       parts.push(rf.toNonIndexed());
+      rf.dispose();
       const merged = mergeGeometries(parts, false)!;
       parts.forEach((g) => g.dispose());
       return merged;
@@ -3304,19 +3313,11 @@ export function buildWireNode(
   hitLine.visible = false;
   hitLine.userData = { hitKind: 'wire', wireUid: w.uid };
 
-  const particleMat = new THREE.MeshStandardMaterial({
-    color: 0xfef08a,
-    emissive: 0xfacc15,
-    emissiveIntensity: 0.9,
-    roughness: 0.25
-  });
-  const count = Math.max(2, Math.min(7, Math.floor(curveLength / 0.95)));
-  const particles: THREE.Mesh[] = [];
-  for (let k = 0; k < count; k++) {
-    const m = new THREE.Mesh(assets.arrowGeo, particleMat);
-    m.visible = false;
-    particles.push(m);
+  const arcCumLen = new Float32Array(points.length);
+  for (let k = 1; k < points.length; k++) {
+    arcCumLen[k] = arcCumLen[k - 1] + points[k].distanceTo(points[k - 1]);
   }
+  const particleCount = Math.max(2, Math.min(7, Math.floor(curveLength / 0.95)));
 
   return {
     uid: w.uid,
@@ -3331,8 +3332,9 @@ export function buildWireNode(
     xrayMesh,
     xrayMat,
     hitLine,
-    particles,
-    particleMat,
+    arcPts: points,
+    arcCumLen,
+    particleCount,
     phase: Math.random()
   };
 }
