@@ -507,6 +507,40 @@ export const PART_CATALOG: SimPartCatalogItem[] = [
 
   // ========= DRIVERS & WIRELESS =========
   {
+    modelId: 'mcu-dip16',
+    kind: 'mcu',
+    category: 'driver',
+    name: 'MCU-16 可编程单片机 (DIP-16)',
+    shortName: 'MCU-16 单片机',
+    specBadge: '5V · 13 GPIO / PWM / ADC',
+    description: '可编程 5V DIP-16 单片机（STC8G / Arduino 风格），支持每实例独立代码编辑与在线烧录。13 路 GPIO（含 4 路 PWM 与 4 路 10-bit ADC），具备真实 2.4V 欠压复位、40mA 单脚过流与 5.8V 过压烧毁物理耦合。',
+    voltage: 5.0,
+    maxVoltage: 5.8,
+    ratedCurrent: 0.04,
+    maxCurrent: 0.15,
+    maxPower: 0.55,
+    pins: [
+      { id: 'rst', name: '1: RST 复位(低有效)', gx: -3, gz: 1, pinY: 0.16 },
+      { id: 'd0', name: '2: D0 (GPIO)', gx: -2, gz: 1, pinY: 0.16 },
+      { id: 'd1', name: '3: D1 (GPIO)', gx: -1, gz: 1, pinY: 0.16 },
+      { id: 'd2', name: '4: D2~ (PWM)', gx: 0, gz: 1, pinY: 0.16 },
+      { id: 'd3', name: '5: D3~ (PWM)', gx: 1, gz: 1, pinY: 0.16 },
+      { id: 'd4', name: '6: D4 (GPIO)', gx: 2, gz: 1, pinY: 0.16 },
+      { id: 'd5', name: '7: D5~ (PWM)', gx: 3, gz: 1, pinY: 0.16 },
+      { id: 'gnd', name: '8: GND 接地', gx: 4, gz: 1, pinY: 0.16, polarity: '-' },
+      { id: 'd6', name: '9: D6~ (PWM)', gx: 4, gz: -2, pinY: 0.16 },
+      { id: 'd7', name: '10: D7 (GPIO)', gx: 3, gz: -2, pinY: 0.16 },
+      { id: 'a3', name: '11: A3 (ADC/GPIO)', gx: 2, gz: -2, pinY: 0.16 },
+      { id: 'a2', name: '12: A2 (ADC/GPIO)', gx: 1, gz: -2, pinY: 0.16 },
+      { id: 'a1', name: '13: A1 (ADC/GPIO)', gx: 0, gz: -2, pinY: 0.16 },
+      { id: 'a0', name: '14: A0 (ADC/GPIO)', gx: -1, gz: -2, pinY: 0.16 },
+      { id: 'd8', name: '15: D8 (LED_BUILTIN)', gx: -2, gz: -2, pinY: 0.16 },
+      { id: 'vcc', name: '16: VCC (+5V 供电)', gx: -3, gz: -2, pinY: 0.16, polarity: '+' }
+    ],
+    size: { w: 8 * PITCH + 0.16, h: 0.42, d: 3 * PITCH + 0.12 },
+    bodyCenter: { x: 0.5 * PITCH, z: -0.5 * PITCH }
+  },
+  {
     modelId: 'rf-yk04',
     kind: 'rf_yk04',
     category: 'driver',

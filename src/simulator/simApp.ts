@@ -51,6 +51,8 @@ import {
 } from './drivetrain';
 import { connectMechanicalJoint, getMechanicalAssembly, settleReleasedAssemblies } from './mechanicalAssembly';
 import { MeasurementTools } from './measurementTools';
+import { createMcuEditorDrawer } from './mcuEditor';
+import type { McuCompileSuccess } from './mcuEngine';
 import { CircuitMNASolver } from './mnaSolver';
 import { SIM_PRESETS } from './presets';
 import {
@@ -396,6 +398,7 @@ const viewGizmo = viewGizmoEl
   : null;
 const wiringBanner = document.getElementById('wiring-banner')!;
 const alertStack = document.getElementById('alert-stack')!;
+const mcuEditorHost = document.getElementById('mcu-editor-host')!;
 const statusModeEl = document.getElementById('status-mode')!;
 const statusHoverEl = document.getElementById('status-hover')!;
 const inspEmpty = document.getElementById('insp-empty')!;
@@ -410,6 +413,58 @@ const measurements = new MeasurementTools(
 );
 
 const updateAlertBanner = createAlertStackUpdater(alertStack);
+
+function isReadOnlyMode(): boolean {
+  return state.kind === 'inspect' || state.kind === 'play';
+}
+
+function flashMcuInstance(compUid: string, code: string, precompiled?: McuCompileSuccess['factory']) {
+  if (isReadOnlyMode()) return;
+  const comp = components.find((c) => c.uid === compUid);
+  if (!comp) return;
+  const wasBurned = lastSimResult.components[compUid]?.health === 'burned';
+  pushUndo();
+  comp.mcuCode = code;
+  comp.mcuRev = (comp.mcuRev ?? 0) + 1;
+  solver.flashMcu(compUid, code, comp.mcuRev, precompiled);
+  if (!wasBurned) simScene.triggerMcuFlashPulse(compUid);
+  stepSimulation(running ? 0.016 : 0);
+  scheduleAutosave(comp);
+  syncInspectorUI();
+  mcuEditor.syncTelemetry(components, lastSimResult);
+  statusModeEl.textContent = wasBurned
+    ? `⚡ 已写入新固件至 ${compUid}（芯片已烧毁，请先点顶部「🔧 修复」恢复供电）`
+    : running
+      ? `⚡ 已在线烧录新固件至 ${compUid}（芯片已自动复位运行）`
+      : `⚡ 已在线烧录新固件至 ${compUid}（当前仿真已暂停，点「▶ 运行」通电启动）`;
+}
+
+function resetMcuInstance(compUid: string) {
+  if (isReadOnlyMode()) return;
+  if (lastSimResult.components[compUid]?.health === 'burned') {
+    statusModeEl.textContent = `⚠️ ${compUid} 已烧毁，请先点顶部「🔧 修复」再复位`;
+    return;
+  }
+  solver.resetMcu(compUid);
+  simScene.triggerMcuFlashPulse(compUid);
+  stepSimulation(running ? 0.016 : 0);
+  syncInspectorUI();
+  mcuEditor.syncTelemetry(components, lastSimResult);
+}
+
+const mcuEditor = createMcuEditorDrawer(mcuEditorHost, {
+  onFlashFirmware: (compUid, code, precompiled) => flashMcuInstance(compUid, code, precompiled),
+  onResetMcu: (compUid) => resetMcuInstance(compUid),
+  onClearSerial: (compUid) => {
+    solver.clearMcuSerial(compUid);
+    stepSimulation(0);
+    syncInspectorUI();
+    mcuEditor.syncTelemetry(components, lastSimResult);
+  },
+  onRequestRun: () => {
+    if (!running) setRunning(true);
+  }
+});
 
 // ============================================================================
 // 3. State Transition Helpers & UI Sync
@@ -1179,9 +1234,20 @@ function syncInspectorUI() {
         selectedCompUid = null;
         wireTraceMode = 'net';
         syncInspectorUI();
-      }
+      },
+      onOpenMcuEditor: (comp) => {
+        mcuEditor.open(comp, lastSimResult.components[comp.uid]?.mcu, running, isReadOnlyMode());
+      },
+      onResetMcu: (comp) => resetMcuInstance(comp.uid)
     }
   );
+  // Keep open MCU code editor synced when clicking a different MCU in the 3D scene
+  if (mcuEditor.isOpen() && selectedCompUid && selectedCompUid !== mcuEditor.getActiveUid()) {
+    const nextComp = components.find((c) => c.uid === selectedCompUid);
+    if (nextComp && getCatalogItem(nextComp.modelId).kind === 'mcu') {
+      mcuEditor.open(nextComp, lastSimResult.components[nextComp.uid]?.mcu, running, isReadOnlyMode());
+    }
+  }
 }
 
 function transitionTo(next: InteractionState) {
@@ -1244,16 +1310,19 @@ function transitionTo(next: InteractionState) {
   } else if (next.kind === 'edit-idle') {
     selectedWireUid = null;
     wireTraceMode = 'net';
+    if (mcuEditor.isOpen()) mcuEditor.setReadOnly(false);
     statusModeEl.textContent =
       '✏️ 编辑模式 (E)：拖拽摆放元件 ｜ 点左侧「连接导线」色块连线 ｜ 拖动导线端点改接';
   } else if (next.kind === 'inspect') {
     wireTraceMode = 'net';
+    if (mcuEditor.isOpen()) mcuEditor.setReadOnly(true);
     statusModeEl.textContent =
       '🔍 检查模式 (I)：点击查看连接 ｜ 选中后可操作开关等元件';
   } else if (next.kind === 'play') {
     selectedCompUid = null;
     selectedWireUid = null;
     wireTraceMode = 'net';
+    mcuEditor.close();
     if (!running) setRunning(true);
     statusModeEl.textContent =
       '👁️ 预览模式 (P)：沉浸实景运行中（点击开关/马达、按住轻触按键、拖动电位器旋钮直接操作）';
@@ -1296,6 +1365,7 @@ function rebuildScene() {
   measurements.invalidate();
   lastPinTagOwner = null;
   syncInspectorUI();
+  mcuEditor.syncTelemetry(components, lastSimResult);
   scheduleAutosave();
 }
 
@@ -2068,6 +2138,7 @@ function loadPreset(presetId: string, recordUndo = true) {
   components = snap.components;
   wires = snap.wires;
   measurements.reset();
+  mcuEditor.clearDrafts();
   selectedCompUid = null;
   selectedWireUid = null;
   solver.resetAllStates();
@@ -2093,6 +2164,7 @@ function setRunning(next: boolean) {
   if (selectedCompUid || selectedWireUid) {
     updateInspectorLiveNumbers(inspContent, selectedCompUid, selectedWireUid, lastSimResult);
   }
+  mcuEditor.syncTelemetry(components, lastSimResult);
   measurements.update();
   if (state.kind === 'play') {
     statusModeEl.textContent = running
@@ -2119,6 +2191,7 @@ function performUndo() {
   solver.repairBurnedComponents();
   transitionTo({ kind: 'edit-idle' });
   rebuildScene();
+  mcuEditor.syncHistory(components, lastSimResult);
 }
 
 function performRedo() {
@@ -2136,6 +2209,7 @@ function performRedo() {
   solver.repairBurnedComponents();
   transitionTo({ kind: 'edit-idle' });
   rebuildScene();
+  mcuEditor.syncHistory(components, lastSimResult);
 }
 
 function exportProjectJson() {
@@ -2168,6 +2242,7 @@ function importProjectJsonText(rawText: string, fileName?: string) {
   components = res.snapshot.components;
   wires = res.snapshot.wires;
   measurements.reset();
+  mcuEditor.clearDrafts();
   uidCounter = Math.max(uidCounter, getMaxUidSuffix(components, wires));
   selectedCompUid = null;
   selectedWireUid = null;
@@ -2202,6 +2277,7 @@ function deleteSelected() {
         !(w.to.type === 'hole' && w.to.boardUid === uid)
     );
     settleBrokenAssemblies(removed);
+    mcuEditor.deleteDraft(uid);
     selectedCompUid = null;
     rebuildScene();
   }
@@ -2221,9 +2297,10 @@ btnToggleRight?.addEventListener('click', () => {
 btnRun.addEventListener('click', () => setRunning(!running));
 btnRepair.addEventListener('click', () => {
   solver.repairBurnedComponents();
-  stepSimulation(0.016);
+  stepSimulation(running ? 0.016 : 0);
   measurements.update();
   syncInspectorUI();
+  mcuEditor.syncTelemetry(components, lastSimResult);
   updateAlertBanner(lastSimResult);
   statusModeEl.textContent = '已修复全部烧毁/过热元器件，可重新运行验证！';
 });
@@ -2271,6 +2348,10 @@ btnImport?.addEventListener('click', () => {
 importFileInput?.addEventListener('change', () => {
   const file = importFileInput.files?.[0];
   if (!file) return;
+  if (file.size > 4 * 1024 * 1024) {
+    statusModeEl.textContent = '⛔ 项目文件超过 4MB 大小上限，已拒绝导入';
+    return;
+  }
   projectReader?.abort();
   const reader = new FileReader();
   projectReader = reader;
@@ -2301,6 +2382,7 @@ btnClear.addEventListener('click', () => {
   components = [];
   wires = [];
   measurements.reset();
+  mcuEditor.clearDrafts();
   selectedCompUid = null;
   selectedWireUid = null;
   solver.resetAllStates();
@@ -3819,6 +3901,23 @@ domEl.addEventListener('pointerup', (e) => {
   }
 });
 
+// Double-click any 3D MCU chip in Edit or Inspect mode to open its firmware code editor directly
+domEl.addEventListener('dblclick', (e) => {
+  if (state.kind !== 'edit-idle' && state.kind !== 'inspect') return;
+  updateNDCFromClient(e.clientX, e.clientY);
+  const hit = simScene.raycastWorkbench(pointerNDC, components);
+  const topComp = pickUnoccludedCompHit(hit, false);
+  if (!topComp) return;
+  const uid = topComp.object.userData.compUid as string | undefined;
+  if (!uid) return;
+  const comp = components.find((c) => c.uid === uid);
+  if (!comp || getCatalogItem(comp.modelId).kind !== 'mcu') return;
+  selectedCompUid = comp.uid;
+  selectedWireUid = null;
+  syncInspectorUI();
+  mcuEditor.open(comp, lastSimResult.components[comp.uid]?.mcu, running, state.kind === 'inspect');
+});
+
 // Keyboard shortcuts
 function endAltPeek() {
   if (!altPeekActive) return;
@@ -4012,8 +4111,11 @@ function nudgeSelectedComponent(code: string, fineStep = false) {
 }
 
 window.addEventListener('keydown', (e) => {
-  const tag = (e.target as HTMLElement)?.tagName;
+  const targetEl = e.target as HTMLElement | null;
+  const tag = targetEl?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  // Never fire canvas shortcuts (Backspace delete, R rotate, Tab mode switch, P/I/E) while interacting inside MCU drawer
+  if (targetEl?.closest?.('#mcu-editor-host') && e.code !== 'Escape') return;
 
   if (e.key === 'Alt') {
     e.preventDefault();
@@ -4079,6 +4181,8 @@ window.addEventListener('keydown', (e) => {
     } else if (state.kind === 'replugging') {
       transitionTo(state.returnToWireFocus ? { kind: 'wire-focus', wireUid: state.wireUid } : { kind: 'edit-idle' });
       statusModeEl.textContent = '已取消改接，导线端点保持原位';
+    } else if (mcuEditor.isOpen()) {
+      mcuEditor.close();
     } else {
       selectedCompUid = null;
       selectedWireUid = null;
@@ -4265,27 +4369,27 @@ function syncOverlays() {
     lastProbeVisible = false;
   }
 
-  // Component pin tags in Edit Idle / Dragging
-  const targetUid = state.kind === 'edit-idle' ? (hoveredCompUid ?? selectedCompUid) : null;
+  // Component pin tags in Edit Idle (filter selected-but-unhovered MCU BEFORE comparing lastPinTagOwner!)
+  const rawTagUid = state.kind === 'edit-idle' ? (hoveredCompUid ?? selectedCompUid) : null;
+  const rawTagComp = rawTagUid ? components.find((c) => c.uid === rawTagUid) : undefined;
+  const rawTagSpec = rawTagComp ? getCatalogItem(rawTagComp.modelId) : undefined;
+  const targetUid =
+    rawTagComp && rawTagSpec && rawTagSpec.kind !== 'breadboard' && (rawTagSpec.kind !== 'mcu' || hoveredCompUid === rawTagUid)
+      ? rawTagUid
+      : null;
   if (targetUid !== lastPinTagOwner) {
     lastPinTagOwner = targetUid;
     simPinLabelsEl.innerHTML = '';
     pinTagPool = [];
-    if (targetUid) {
-      const comp = components.find((c) => c.uid === targetUid);
-      if (comp) {
-        const spec = getCatalogItem(comp.modelId);
-        if (spec.kind !== 'breadboard') {
-          const plugged = new Map(getComponentPluggedHoles(comp).map((x) => [x.pinId, x.holeId]));
-          for (const p of spec.pins) {
-            const holeId = plugged.get(p.id);
-            const el = document.createElement('div');
-            el.className = 'sim-pin-tag';
-            el.innerHTML = `${p.name.split(' ')[0]}${holeId ? `<span class="hole-pill">${holeId}</span>` : ''}`;
-            simPinLabelsEl.appendChild(el);
-            pinTagPool.push({ pinId: p.id, compUid: comp.uid, el, visible: true, x: NaN, y: NaN });
-          }
-        }
+    if (targetUid && rawTagComp && rawTagSpec) {
+      const plugged = new Map(getComponentPluggedHoles(rawTagComp).map((x) => [x.pinId, x.holeId]));
+      for (const p of rawTagSpec.pins) {
+        const holeId = plugged.get(p.id);
+        const el = document.createElement('div');
+        el.className = 'sim-pin-tag';
+        el.innerHTML = `${p.name.split(' ')[0]}${holeId ? `<span class="hole-pill">${holeId}</span>` : ''}`;
+        simPinLabelsEl.appendChild(el);
+        pinTagPool.push({ pinId: p.id, compUid: rawTagComp.uid, el, visible: true, x: NaN, y: NaN });
       }
     }
   }
@@ -4352,6 +4456,7 @@ function animate() {
     if (uiThrottleAccum >= 0.1) {
       uiThrottleAccum = 0;
       updateInspectorLiveNumbers(inspContent, selectedCompUid, selectedWireUid, lastSimResult);
+      mcuEditor.syncTelemetry(components, lastSimResult);
       measurements.update();
       updateAlertBanner(lastSimResult);
     }

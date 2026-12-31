@@ -318,22 +318,24 @@ test('a bare motor also returns to its own resting height when its wheel is remo
 });
 
 test('each new breadboard seats the 7.62 mm DIP on E/F for both orientations', () => {
-  const dip = catalog.getCatalogItem('ic-l293d');
-  assert.equal(dip.pins.length, 16);
-  assert.equal(Math.max(...dip.pins.map(p => p.gz)) - Math.min(...dip.pins.map(p => p.gz)), 3);
-  for (const id of ['breadboard-400', 'breadboard-830']) {
-    const boardSpec = breadboard.getBreadboardSpec(id);
-    assert.equal(boardSpec.holes.length, Number(id.slice(-3)));
-    assert.equal(boardSpec.holeMap.get('F1').gz - boardSpec.holeMap.get('E1').gz, 3);
-    for (const [rotQuarter, z] of [[0, 0], [2, -catalog.PITCH]]) {
-      const board = part('bb', id);
-      const comp = part('ic', 'ic-l293d', { rotQuarter, z });
-      const hits = dip.pins.map(p => {
-        const pos = catalog.getPinWorldXZ(comp.x, comp.z, rotQuarter, p.gx, p.gz);
-        return breadboard.findNearestBoardHole([board], pos.x, pos.z)?.hole.holeId;
-      });
-      assert.equal(new Set(hits).size, 16);
-      assert.ok(hits.every(holeId => /^[EF]/.test(holeId)));
+  for (const modelId of ['ic-l293d', 'mcu-dip16']) {
+    const dip = catalog.getCatalogItem(modelId);
+    assert.equal(dip.pins.length, 16);
+    assert.equal(Math.max(...dip.pins.map(p => p.gz)) - Math.min(...dip.pins.map(p => p.gz)), 3);
+    for (const id of ['breadboard-400', 'breadboard-830']) {
+      const boardSpec = breadboard.getBreadboardSpec(id);
+      assert.equal(boardSpec.holes.length, Number(id.slice(-3)));
+      assert.equal(boardSpec.holeMap.get('F1').gz - boardSpec.holeMap.get('E1').gz, 3);
+      for (const [rotQuarter, z] of [[0, 0], [2, -catalog.PITCH]]) {
+        const board = part('bb', id);
+        const comp = part('ic', modelId, { rotQuarter, z });
+        const hits = dip.pins.map(p => {
+          const pos = catalog.getPinWorldXZ(comp.x, comp.z, rotQuarter, p.gx, p.gz);
+          return breadboard.findNearestBoardHole([board], pos.x, pos.z)?.hole.holeId;
+        });
+        assert.equal(new Set(hits).size, 16, `${modelId} on ${id} rot=${rotQuarter}`);
+        assert.ok(hits.every(holeId => /^[EF]/.test(holeId)), `${modelId} pins must land on E/F`);
+      }
     }
   }
 });

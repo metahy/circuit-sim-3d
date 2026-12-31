@@ -33,6 +33,7 @@ export type SimPartKind =
   | 'nmos'
   | 'ne555'
   | 'lm393'
+  | 'mcu'
   | 'relay'
   | 'rf_yk04'
   | 'l293d'
@@ -113,6 +114,10 @@ export interface SimComponentInstance {
   customValue?: number;
   /** Custom horizontal footprint in world units (for resizable chassis & upper-deck carriers) */
   customSize?: { w: number; d: number };
+  /** Per-instance MCU firmware source (Arduino-style JS) */
+  mcuCode?: string;
+  /** Monotonic flash revision counter to trigger hot recompile & hardware reset */
+  mcuRev?: number;
 }
 
 /** Endpoint of a user-drawn wire: either a component pin or a specific breadboard hole */
@@ -134,6 +139,31 @@ export interface SimWireInstance {
 
 export type ComponentHealth = 'ok' | 'hot' | 'burned';
 
+export type McuPinModeCode = 0 | 1 | 2 | 3;
+export type McuPowerState = 'off' | 'running' | 'brownout' | 'reset_pin' | 'burned';
+
+export interface McuPinTelemetry {
+  id: string;
+  label: string;
+  mode: McuPinModeCode;
+  level: number;
+  pwm: number;
+  voltage: number;
+  current: number;
+}
+
+export interface McuComponentTelemetry {
+  powerState: McuPowerState;
+  supplyV: number;
+  totalCurrent: number;
+  resetCount: number;
+  brownoutCount: number;
+  runtimeError?: string;
+  serialSeq: number;
+  serialLog: readonly { timeMs: number; text: string }[];
+  pins: McuPinTelemetry[];
+}
+
 export interface SimComponentTelemetry {
   uid: string;
   voltage: number;      // Voltage across main 2 pins (V)
@@ -150,6 +180,7 @@ export interface SimComponentTelemetry {
   buzzerFrequency?: number; // Frequency of the external AC drive (Hz)
   motorRpm?: number;      // signed RPM
   capChargeV?: number;    // capacitor stored voltage
+  mcu?: McuComponentTelemetry;
   pinVoltages: Record<string, number>;
 }
 

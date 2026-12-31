@@ -181,6 +181,7 @@ export class SimulatorScene3D {
   private wireNodes = new Map<string, Wire3DNode>();
   private wireVisuals = new Map<string, WireVisual>();
   private busPosts: BusPost3D[] = [];
+  private mcuFlashPulseUntil = new Map<string, number>();
   private previewWireRouter = createPreviewWireRouter([]);
   private raycaster = new THREE.Raycaster();
   private allowPlugGrab = false;
@@ -1404,6 +1405,10 @@ export class SimulatorScene3D {
     disposeGroupChildren(this.wireRoot, this.assets.sharedSet);
     this.compNodes = new Map();
     this.compDataMap.clear();
+    const aliveUids = new Set(components.map((c) => c.uid));
+    this.mcuFlashPulseUntil.forEach((_, uid) => {
+      if (!aliveUids.has(uid)) this.mcuFlashPulseUntil.delete(uid);
+    });
     this.wireNodes = new Map();
     this.wireVisuals = new Map();
     this.busPosts = [];
@@ -1972,6 +1977,12 @@ export class SimulatorScene3D {
     if (!board) return null;
     const pos = getHoleWorldPos(board, ep.holeId);
     return pos ? new THREE.Vector3(pos.x, pos.y + DUPONT_WIRE_EXIT_Y, pos.z) : null;
+  }
+
+  /** Trigger a brief 400ms cyan LED flash animation on a 3D MCU chip after online firmware upload. */
+  triggerMcuFlashPulse(uid: string): void {
+    this.mcuFlashPulseUntil.set(uid, performance.now() + 420);
+    this.renderDirty = true;
   }
 
   hasWireClearanceConflict(uid: string): boolean {
@@ -2812,6 +2823,7 @@ export class SimulatorScene3D {
     const viewportHeightPx = this.viewportHeight * this.renderer.getPixelRatio();
     let activeLightCount = 0;
 
+    const frameNowMs = this.mcuFlashPulseUntil.size > 0 ? performance.now() : 0;
     for (const comp of components) {
       const node = this.compNodes.get(comp.uid);
       const tel = sim.components[comp.uid];
@@ -3050,6 +3062,7 @@ export class SimulatorScene3D {
             rawMat.emissiveIntensity = 0.25;
           } else {
             const isRfVtIndicator = rawMat === node.rfVtIndicatorMat;
+            const isMcuStatusLed = rawMat === node.mcuStatusLedMat;
             if (isLedDome && liveLedHex !== undefined && node.ledOffHex !== undefined) {
               this.scratchColorA.setHex(node.ledOffHex);
               this.scratchColorB.setHex(liveLedHex);
@@ -3061,6 +3074,36 @@ export class SimulatorScene3D {
               rawMat.color.setHex(on ? 0x38bdf8 : powered ? 0x1e3a5f : 0x1e293b);
               rawMat.emissive.setHex(on ? 0x38bdf8 : 0x000000);
               rawMat.emissiveIntensity = on ? 1.6 : 0;
+              continue;
+            } else if (isMcuStatusLed) {
+              const flashUntil = this.mcuFlashPulseUntil.get(comp.uid) ?? 0;
+              if (flashUntil > 0 && frameNowMs < flashUntil) {
+                const blink = (Math.floor(frameNowMs / 55) & 1) === 0;
+                rawMat.color.setHex(blink ? 0x38bdf8 : 0x0ea5e9);
+                rawMat.emissive.setHex(0x38bdf8);
+                rawMat.emissiveIntensity = blink ? 2.2 : 0.7;
+                this.renderDirty = true;
+              } else {
+                if (flashUntil > 0) this.mcuFlashPulseUntil.delete(comp.uid);
+                const mcu = tel.mcu;
+                if (!sim.running || !mcu || mcu.powerState === 'off' || mcu.powerState === 'burned') {
+                  rawMat.color.setHex(0x1e293b);
+                  rawMat.emissive.setHex(0x000000);
+                  rawMat.emissiveIntensity = 0;
+                } else if (mcu.runtimeError) {
+                  rawMat.color.setHex(0xef4444);
+                  rawMat.emissive.setHex(0xef4444);
+                  rawMat.emissiveIntensity = 1.6;
+                } else if (mcu.powerState === 'brownout' || mcu.powerState === 'reset_pin') {
+                  rawMat.color.setHex(0xf59e0b);
+                  rawMat.emissive.setHex(0xf59e0b);
+                  rawMat.emissiveIntensity = 1.4;
+                } else {
+                  rawMat.color.setHex(0x22c55e);
+                  rawMat.emissive.setHex(0x22c55e);
+                  rawMat.emissiveIntensity = 1.3;
+                }
+              }
               continue;
             } else {
               const orig = node.originalColors.get(m === node.breadboardFace ? node.breadboardFace.baseMaterial : rawMat);

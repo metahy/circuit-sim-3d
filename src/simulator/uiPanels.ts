@@ -22,8 +22,10 @@ import {
   MIN_MOTOR_PINION_TEETH,
   MOTOR_PINION_TEETH
 } from './drivetrain';
+import { formatMcuPowerBadge } from './mcuEngine';
 import { escapeHtml } from './projectStorage';
 import {
+  McuComponentTelemetry,
   SimComponentInstance,
   SimFrameResult,
   SimPartCatalogItem,
@@ -457,6 +459,8 @@ export interface InspectorCallbacks {
   onChangeWireColor?: (wire: SimWireInstance, color: number) => void;
   onFocusComp?: (compUid: string) => void;
   onFocusWire?: (wireUid: string) => void;
+  onOpenMcuEditor?: (comp: SimComponentInstance) => void;
+  onResetMcu?: (comp: SimComponentInstance) => void;
 }
 
 export function renderInspectorPanel(
@@ -639,6 +643,7 @@ export function renderInspectorPanel(
   const spec = getCatalogItem(comp.modelId);
   const voltageLabel = spec.kind === 'regulator' ? '稳压输出'
     : spec.kind === 'potentiometer' ? '滑动端压差'
+    : spec.kind === 'mcu' ? 'VCC 供电'
     : spec.kind === 'ne555' ? 'OUT 输出'
     : spec.kind === 'lm393' ? 'OUT1 输出'
     : spec.kind === 'nmos' ? '漏源电压 VDS' : '两端压差';
@@ -727,6 +732,18 @@ export function renderInspectorPanel(
     customControlHtml = `
       <div id="m-relay-state" class="insp-pot-meta">
         ${formatRelayStateHtml(Boolean(tel?.relayClosed))}
+      </div>`;
+  } else if (spec.kind === 'mcu') {
+    const isBurned = tel?.mcu?.powerState === 'burned';
+    customControlHtml = `
+      <div class="mcu-insp-card">
+        <div id="m-mcu-status">${formatMcuStatusHtml(tel?.mcu, simResult.running)}</div>
+        <div style="display:flex;gap:6px">
+          <button id="btn-mcu-edit" type="button" class="tb-btn ${isReadOnlyView ? '' : 'run-btn'}" style="flex:1;justify-content:center">
+            ${isReadOnlyView ? '👁️ 查看固件代码' : '💻 编辑代码 / 在线烧录'}
+          </button>
+          ${isReadOnlyView ? '' : `<button id="btn-mcu-reset" type="button" class="tb-btn" style="padding:5px 10px" title="复位单片机"${isBurned ? ' disabled' : ''}>↻</button>`}
+        </div>
       </div>`;
   } else if (spec.kind === 'l293d') {
     customControlHtml = `
@@ -1051,6 +1068,8 @@ export function renderInspectorPanel(
   document.getElementById('btn-rf-clear')?.addEventListener('click', () => {
     cb.onChangeCustomValue(comp, 0, false);
   });
+  document.getElementById('btn-mcu-edit')?.addEventListener('click', () => cb.onOpenMcuEditor?.(comp));
+  document.getElementById('btn-mcu-reset')?.addEventListener('click', () => cb.onResetMcu?.(comp));
   document.getElementById('btn-toggle-stall')?.addEventListener('click', () => cb.onToggleStall(comp));
   document.getElementById('btn-toggle-pinion')?.addEventListener('click', () => {
     const cur = getMotorPinionTeeth(comp);
@@ -1229,6 +1248,27 @@ export function updateInspectorLiveNumbers(
   if (l293El) setHtmlIfChanged(l293El, formatL293dStatusHtml(tel.pinVoltages));
   const rgbEl = document.getElementById('m-rgb-readout');
   if (rgbEl) setHtmlIfChanged(rgbEl, formatRgbReadoutHtml(tel.rgbBrightness));
+  const mcuEl = document.getElementById('m-mcu-status');
+  if (mcuEl) setHtmlIfChanged(mcuEl, formatMcuStatusHtml(tel.mcu, simResult.running));
+  const mcuResetBtn = document.getElementById('btn-mcu-reset') as HTMLButtonElement | null;
+  if (mcuResetBtn) mcuResetBtn.disabled = tel.mcu?.powerState === 'burned';
+}
+
+function formatMcuStatusHtml(mcu?: McuComponentTelemetry, simRunning = true): string {
+  const badge = formatMcuPowerBadge(mcu, simRunning);
+  const resetInfo = mcu && simRunning
+    ? `复位 ${mcu.resetCount} 次${mcu.brownoutCount > 0 ? `（欠压 ${mcu.brownoutCount}）` : ''}`
+    : simRunning ? '等待上电' : '点击 ▶ 运行上电';
+  const lastLog = mcu?.serialLog.length ? mcu.serialLog[mcu.serialLog.length - 1].text : '';
+  const errLine = mcu?.runtimeError
+    ? `<div class="mcu-insp-serial" style="color:#f87171">⚠️ ${escapeHtml(mcu.runtimeError)}</div>`
+    : lastLog
+      ? `<div class="mcu-insp-serial">📟 ${escapeHtml(lastLog)}</div>`
+      : '';
+  return `<div class="mcu-insp-row">
+    <span class="mcu-pill ${badge.cls}">${escapeHtml(badge.text)}</span>
+    <span style="color:#94a3b8;font-size:11px">${escapeHtml(resetInfo)}</span>
+  </div>${errLine}`;
 }
 
 export function createAlertStackUpdater(alertStack: HTMLElement) {

@@ -25,6 +25,7 @@ import { getBreadboardSpec } from './breadboard';
 import { BreadboardFace, SOCKET_OPENING_WIDTH, SOCKET_RIM_WIDTH } from './breadboardFace';
 import { PITCH } from './catalog';
 import { getDeckWireNotchProfile } from './deckWireNotches';
+import { MCU_DIP16_SILK_BOT, MCU_DIP16_SILK_TOP } from './mcuEngine';
 import {
   AXLE_HUB_LOCAL_Y,
   AXLE_RADIUS,
@@ -190,7 +191,7 @@ function buildStampedLead(sections: LeadSection[]): THREE.BufferGeometry {
 }
 
 const stampedLeadKinds = new Set<SimPartCatalogItem['kind']>([
-  'l293d', 'ne555', 'lm393', 'regulator', 'nmos', 'npn', 'button', 'switch', 'dpdt', 'potentiometer',
+  'l293d', 'ne555', 'lm393', 'mcu', 'regulator', 'nmos', 'npn', 'button', 'switch', 'dpdt', 'potentiometer',
   'relay', 'rf_yk04', 'led', 'rgb_led'
 ]);
 
@@ -204,6 +205,7 @@ function buildStampedLeads(spec: SimPartCatalogItem, mounted: boolean): THREE.Bu
     const tipY = mounted ? -0.027 : 0;
     switch (spec.kind) {
       case 'l293d':
+      case 'mcu':
       case 'ne555':
       case 'lm393': {
         const side = Math.sign(z - bz);
@@ -338,6 +340,7 @@ export interface Comp3DNode {
   rotorGroup?: THREE.Group;
   rotorAxis?: 'x' | 'z';
   rfVtIndicatorMat?: THREE.MeshStandardMaterial;
+  mcuStatusLedMat?: THREE.MeshStandardMaterial;
   baseY: number;
   /** True only when at least one pin is physically plugged into a same-layer breadboard hole */
   isPluggedOnBoard: boolean;
@@ -1023,8 +1026,8 @@ function createRelayTopTexture(): THREE.CanvasTexture {
 }
 
 /** Molded DIP top marking with the pin-one index dot. */
-function createDipTopTexture(kind: SimPartCatalogItem['kind']): THREE.CanvasTexture {
-  const wide = kind === 'l293d';
+function createDipTopTexture(kind: SimPartCatalogItem['kind'], topW = 2.15): THREE.CanvasTexture {
+  const wide = kind === 'l293d' || kind === 'mcu';
   const c = document.createElement('canvas');
   c.width = 512;
   c.height = wide ? 192 : 288;
@@ -1032,19 +1035,43 @@ function createDipTopTexture(kind: SimPartCatalogItem['kind']): THREE.CanvasText
   const ctx = c.getContext('2d')!;
   ctx.fillStyle = '#181c24';
   ctx.fillRect(0, 0, 512, h);
-  // Pin 1 index dot (bottom-left)
+  // Pin 1 index dot (bottom-left Pin-1 corner, JEDEC standard)
   ctx.fillStyle = '#cbd5e1';
   ctx.beginPath();
-  ctx.arc(46, h * 152 / 192, 11, 0, Math.PI * 2);
+  ctx.arc(kind === 'mcu' ? 26 : 46, kind === 'mcu' ? h * 0.72 : h * 152 / 192, kind === 'mcu' ? 8 : 11, 0, Math.PI * 2);
   ctx.fill();
-  ctx.fillStyle = '#e2e8f0';
-  ctx.font = `bold ${wide ? 54 : 66}px monospace`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(kind.toUpperCase(), 268, h * 76 / 192);
-  ctx.fillStyle = '#94a3b8';
-  ctx.font = 'bold 24px monospace';
-  ctx.fillText(wide ? 'DUAL H-BRIDGE · 16-DIP' : kind === 'ne555' ? 'PRECISION TIMER' : 'DUAL COMPARATOR', 268, h * 134 / 192);
+
+  if (kind === 'mcu') {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#f1f5f9';
+    ctx.font = 'bold 42px monospace';
+    ctx.fillText('MCU-16', 256, 80);
+    ctx.fillStyle = '#38bdf8';
+    ctx.font = 'bold 19px monospace';
+    ctx.fillText('STC / ARDUINO · 5V', 256, 118);
+
+    // Crisp edge pinout legend aligned mathematically to physical 2.54mm leads via PITCH / topW
+    ctx.font = 'bold 18px monospace';
+    for (let i = 0; i < 8; i++) {
+      const px = c.width * (0.5 + ((i - 3.5) * PITCH) / topW);
+      const topLbl = MCU_DIP16_SILK_TOP[i];
+      const botLbl = MCU_DIP16_SILK_BOT[i];
+      ctx.fillStyle = topLbl === 'VCC' ? '#f87171' : '#94a3b8';
+      ctx.fillText(topLbl, px, 22);
+      ctx.fillStyle = botLbl === 'GND' ? '#60a5fa' : botLbl === 'RST' ? '#fbbf24' : '#94a3b8';
+      ctx.fillText(botLbl, px, h - 22);
+    }
+  } else {
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = `bold ${wide ? 54 : 66}px monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(kind.toUpperCase(), 268, h * 76 / 192);
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = 'bold 24px monospace';
+    ctx.fillText(wide ? 'DUAL H-BRIDGE · 16-DIP' : kind === 'ne555' ? 'PRECISION TIMER' : 'DUAL COMPARATOR', 268, h * 134 / 192);
+  }
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 4;
@@ -1364,6 +1391,7 @@ export function buildComponentNode(
   let rotorGroup: THREE.Group | undefined;
   let rotorAxis: 'x' | 'z' | undefined;
   let rfVtIndicatorMat: THREE.MeshStandardMaterial | undefined;
+  let mcuStatusLedMat: THREE.MeshStandardMaterial | undefined;
 
   const bcX = spec.bodyCenter?.x ?? 0;
   const bcZ = spec.bodyCenter?.z ?? 0;
@@ -2974,7 +3002,7 @@ export function buildComponentNode(
       trackBody(btn, true, false);
       btn.castShadow = false;
     }
-  } else if (spec.kind === 'l293d' || spec.kind === 'ne555' || spec.kind === 'lm393') {
+  } else if (spec.kind === 'l293d' || spec.kind === 'ne555' || spec.kind === 'lm393' || spec.kind === 'mcu') {
     const { w, h, d } = spec.size;
     const pinTopY = spec.pins[0]?.pinY ?? 0.16;
     const bodyH = h - pinTopY;
@@ -2989,9 +3017,10 @@ export function buildComponentNode(
     body.position.set(bcX, pinTopY, bcZ);
     trackBody(body);
 
-    const topTex = getCachedTex(assets, `dip-top-silk:${spec.modelId}`, () => createDipTopTexture(spec.kind));
+    const topW = w - 0.25;
+    const topTex = getCachedTex(assets, `dip-top-silk:${spec.modelId}`, () => createDipTopTexture(spec.kind, topW));
     const topFaceGeo = getCachedGeo(assets, `dip-top:${w.toFixed(2)}:${bodyD.toFixed(2)}`, () =>
-      new THREE.PlaneGeometry(w - 0.25, bodyD - 0.06)
+      new THREE.PlaneGeometry(topW, bodyD - 0.06)
     );
     const topFace = new THREE.Mesh(
       topFaceGeo,
@@ -3001,6 +3030,20 @@ export function buildComponentNode(
     topFace.position.set(bcX, pinTopY + bodyH + 0.002, bcZ);
     trackBody(topFace, false);
 
+    if (spec.kind === 'mcu') {
+      // Micro onboard status LED (green=RUN, cyan=FLASH, amber=BOR/RST, red=ERR)
+      mcuStatusLedMat = new THREE.MeshStandardMaterial({
+        color: 0x1e293b,
+        emissive: 0x000000,
+        emissiveIntensity: 0,
+        roughness: 0.25,
+        metalness: 0.1
+      });
+      const ledGeo = getCachedGeo(assets, 'mcu-status-led', () => new THREE.CylinderGeometry(0.042, 0.046, 0.024, 14));
+      const ledMesh = new THREE.Mesh(ledGeo, mcuStatusLedMat);
+      ledMesh.position.set(bcX + (w - 0.42) * 0.42, pinTopY + bodyH + 0.014, bcZ);
+      trackBody(ledMesh, false, true);
+    }
   }
 
   // Automatically register EVERY non-pin body/sub-part mesh (including motor shaft/blade, resistor rod,
@@ -3185,6 +3228,7 @@ export function buildComponentNode(
     rotorGroup,
     rotorAxis,
     rfVtIndicatorMat,
+    mcuStatusLedMat,
     baseY,
     isPluggedOnBoard
   };

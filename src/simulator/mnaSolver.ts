@@ -10,6 +10,19 @@ import {
   type SignalDeviceState
 } from './signalDevices';
 import {
+  advanceMcuDevice,
+  convergeMcuDevice,
+  createMcuDeviceState,
+  MCU_P_MAX,
+  resetMcuDevice,
+  stampMcuDevice,
+  syncMcuFirmware,
+  updateBurnedMcuVoltages,
+  updateMcuTelemetry,
+  type McuDeviceState
+} from './mcuDevice';
+import { MCU_DIP16_GPIOS, MCU_DIP16_PHYS, MCU_PIN_MODE, type McuCompileSuccess } from './mcuEngine';
+import {
   ComponentHealth,
   SimComponentInstance,
   SimComponentTelemetry,
@@ -63,6 +76,7 @@ interface CompDynamicState {
   l293VPwr: number;
   l293BridgeMask: number;
   signal?: SignalDeviceState;
+  mcu?: McuDeviceState;
 }
 
 class UnionFind {
@@ -217,6 +231,10 @@ export class CircuitMNASolver {
   private finalCompCurrent = new Float64Array(0);
   private finalCompPower = new Float64Array(0);
   private finalCompVoltage = new Float64Array(0);
+  private toneVisitStamp = new Int32Array(0);
+  private toneQueue = new Int32Array(0);
+  private toneResist = new Float64Array(0);
+  private toneStampSeq = 0;
   private curN = 0;
   private readonly stampConductanceBound = (i: number, j: number, g: number) => {
     const N = this.curN;
@@ -274,6 +292,9 @@ export class CircuitMNASolver {
       st.l293VPwr = 0;
       st.l293BridgeMask = 0;
       st.signal = undefined;
+      if (st.mcu) {
+        resetMcuDevice(st.mcu, this.simTime * 1000, true);
+      }
     });
     this.wireStates.forEach((ws) => {
       ws.temp = 25;
@@ -281,6 +302,153 @@ export class CircuitMNASolver {
       ws.burnReason = undefined;
     });
     this.lastV.fill(0);
+  }
+
+  private ensureMcuState(st: CompDynamicState, comp: SimComponentInstance): McuDeviceState {
+    if (!st.mcu) {
+      st.mcu = createMcuDeviceState(comp.mcuCode, comp.mcuRev);
+    } else {
+      syncMcuFirmware(st.mcu, comp.mcuCode, comp.mcuRev);
+    }
+    return st.mcu;
+  }
+
+  private burnMcu(st: CompDynamicState, reason: string): void {
+    st.health = 'burned';
+    st.burnReason = reason;
+    if (st.mcu) {
+      st.mcu.powerState = 'burned';
+      st.mcu.reflectedPwmI = 0;
+      st.mcu.toneCount = 0;
+      st.mcu.runtime.hardReset(this.simTime * 1000, false, false);
+    }
+  }
+
+  /** Flash precompiled firmware into a single MCU instance without double-compiling. */
+  flashMcu(uid: string, code: string, rev: number, precompiled?: McuCompileSuccess['factory']): void {
+    const st = this.getState(uid);
+    if (!st.mcu) {
+      st.mcu = createMcuDeviceState(code, rev, precompiled);
+    } else {
+      syncMcuFirmware(st.mcu, code, rev, precompiled);
+    }
+  }
+
+  /** Hardware-reset a single MCU instance (without resetting the rest of the circuit). */
+  resetMcu(uid: string): void {
+    const st = this.states.get(uid);
+    if (!st?.mcu || st.health === 'burned') return;
+    resetMcuDevice(st.mcu, this.simTime * 1000, false);
+  }
+
+  /** Clear buffered Serial Monitor lines for a single MCU instance. */
+  clearMcuSerial(uid: string): void {
+    this.states.get(uid)?.mcu?.runtime.clearSerial();
+  }
+
+  /**
+   * Zero-allocation BFS across intact wires, closed switches/buttons/relays, and optionally series resistors
+   * (<= 2.2kΩ) to compute total series resistance between two MNA nodes (returns -1 if unreachable).
+   */
+  private findTonePathResistance(
+    startNode: number,
+    targetNode: number,
+    allowResistors: boolean,
+    topo: CompiledTopology,
+    components: SimComponentInstance[],
+    compStates: CompDynamicState[],
+    wireStateList: WireDynamicState[],
+    maxR = 2200
+  ): number {
+    if (startNode === -2 || targetNode === -2) return -1;
+    if (startNode === targetNode) return 0;
+    const cap = topo.nodeCount + 2; // slot 0 represents reference node -1; slot (node + 1) represents node >= 0
+    if (this.toneVisitStamp.length < cap) {
+      this.toneVisitStamp = new Int32Array(cap);
+      this.toneQueue = new Int32Array(cap);
+      this.toneResist = new Float64Array(cap);
+    }
+    this.toneStampSeq = (this.toneStampSeq + 1) | 0;
+    if (this.toneStampSeq === 0) {
+      this.toneVisitStamp.fill(0);
+      this.toneStampSeq = 1;
+    }
+    const stamp = this.toneStampSeq;
+    const visited = this.toneVisitStamp;
+    const queue = this.toneQueue;
+    const resist = this.toneResist;
+    const specs = topo.specs;
+
+    const sIdx = startNode + 1;
+    visited[sIdx] = stamp;
+    resist[sIdx] = 0;
+    queue[0] = startNode;
+    let qHead = 0;
+    let qTail = 1;
+
+    const relax = (nextNode: number, nextR: number): boolean => {
+      if (nextNode === -2 || nextR > maxR) return false;
+      const nIdx = nextNode + 1;
+      if (nIdx < 0 || nIdx >= cap) return false;
+      if (visited[nIdx] === stamp && resist[nIdx] <= nextR) return false;
+      visited[nIdx] = stamp;
+      resist[nIdx] = nextR;
+      if (qTail >= this.toneQueue.length) {
+        const grown = new Int32Array(this.toneQueue.length * 2);
+        grown.set(this.toneQueue);
+        this.toneQueue = grown;
+      }
+      this.toneQueue[qTail++] = nextNode;
+      return nextNode === targetNode && !allowResistors;
+    };
+
+    let bestR = Infinity;
+    while (qHead < qTail) {
+      const cur = this.toneQueue[qHead++];
+      const curR = resist[cur + 1];
+      if (curR >= bestR) continue;
+      if (cur === targetNode) {
+        bestR = curR;
+        if (!allowResistors) return 0;
+        continue;
+      }
+
+      for (let wi = 0; wi < wireStateList.length; wi++) {
+        if (wireStateList[wi].health === 'burned') continue;
+        const u = topo.wireNodes[wi * 2];
+        const v = topo.wireNodes[wi * 2 + 1];
+        if (cur === u && relax(v, curR)) return 0;
+        else if (cur === v && relax(u, curR)) return 0;
+      }
+
+      for (const ci of topo.activeComponentIndices) {
+        const st = compStates[ci];
+        if (st.health === 'burned') continue;
+        const spec = specs[ci];
+        const pins = topo.compPinNodes[ci];
+        if (spec.kind === 'switch' || spec.kind === 'button') {
+          if (!components[ci].switchClosed) continue;
+          const u = pins[0];
+          const v = pins[1];
+          if (cur === u && relax(v, curR)) return 0;
+          else if (cur === v && relax(u, curR)) return 0;
+        } else if (spec.kind === 'relay' && pins.length >= 5) {
+          const u = pins[2]; // COM
+          const v = st.relayClosed ? pins[3] : pins[4]; // NO or NC
+          if (cur === u && relax(v, curR)) return 0;
+          else if (cur === v && relax(u, curR)) return 0;
+        } else if (allowResistors && spec.kind === 'resistor') {
+          const rVal = components[ci].customValue ?? spec.resistance ?? 1000;
+          if (rVal > maxR) continue;
+          const u = pins[0];
+          const v = pins[1];
+          if (cur === u) relax(v, curR + rVal);
+          else if (cur === v) relax(u, curR + rVal);
+        }
+      }
+    }
+
+    return bestR <= maxR ? bestR : -1;
   }
 
   private getWireState(uid: string): WireDynamicState {
@@ -549,6 +717,7 @@ export class CircuitMNASolver {
             spec.kind === 'regulator' ||
             spec.kind === 'ne555' ||
             spec.kind === 'lm393' ||
+            spec.kind === 'mcu' ||
             spec.kind === 'nmos' ||
             spec.kind === 'piezo'
           ) {
@@ -666,6 +835,11 @@ export class CircuitMNASolver {
         const spec = getCatalogItem(comp.modelId);
         const pinVoltages: Record<string, number> = {};
         spec.pins.forEach((p) => (pinVoltages[p.id] = 0));
+        let mcuTel;
+        if (spec.kind === 'mcu') {
+          const mcu = this.ensureMcuState(st, comp);
+          mcuTel = updateMcuTelemetry(mcu, st.health === 'burned', true);
+        }
         compOut[comp.uid] = {
           uid: comp.uid,
           voltage: 0,
@@ -678,6 +852,7 @@ export class CircuitMNASolver {
           buzzerLevel: 0,
           motorRpm: 0,
           capChargeV: st.capV,
+          mcu: mcuTel,
           pinVoltages
         };
       }
@@ -716,6 +891,11 @@ export class CircuitMNASolver {
         }
       } else if (state.signal) {
         state.signal = undefined;
+      }
+      if (spec.kind === 'mcu') {
+        this.ensureMcuState(state, components[i]);
+      } else if (state.mcu) {
+        state.mcu = undefined;
       }
     }
 
@@ -782,6 +962,9 @@ export class CircuitMNASolver {
             case 'nmos':
             case 'piezo':
               if (st.signal) stampSignalDevice(st.signal, pins, dt, signalStamps);
+              break;
+            case 'mcu':
+              if (st.mcu) stampMcuDevice(st.mcu, pins, signalStamps);
               break;
             case 'battery': {
               const vNom = sanitizeCustomValue(comp.customValue, spec.voltage ?? 7.4, 0.1, 48);
@@ -1070,6 +1253,8 @@ export class CircuitMNASolver {
 
           if (st.signal) {
             if (convergeSignalDevice(st.signal, pins, readVoltage)) anyNonlinearChanged = true;
+          } else if (st.mcu) {
+            if (convergeMcuDevice(st.mcu, pins, readVoltage, this.simTime)) anyNonlinearChanged = true;
           } else if ((spec.kind === 'led' || spec.kind === 'diode' || spec.kind === 'buzzer') && pins.length >= 2) {
             const v0 = pins[0] >= 0 ? lastV[pins[0]] : 0;
             const v1 = pins[1] >= 0 ? lastV[pins[1]] : 0;
@@ -1240,8 +1425,14 @@ export class CircuitMNASolver {
         if (st.health === 'burned') {
           st.temp += (25 - st.temp) * 0.4 * dt;
           st.motorOmega *= Math.max(0, 1 - 6 * dt);
+          if (st.mcu) updateBurnedMcuVoltages(st.mcu, pins, readVoltage);
           if (isFinalStep) {
-            finalCompVoltage[ci] = spec.kind === 'regulator' && pins.length >= 3 ? (pins[2] >= 0 ? lastV[pins[2]] : 0) - v1 : vDiff;
+            finalCompVoltage[ci] =
+              spec.kind === 'mcu' && st.mcu
+                ? st.mcu.supplyV
+                : spec.kind === 'regulator' && pins.length >= 3
+                  ? (pins[2] >= 0 ? lastV[pins[2]] : 0) - v1
+                  : vDiff;
             finalCompCurrent[ci] = 0;
             finalCompPower[ci] = 0;
           }
@@ -1256,6 +1447,25 @@ export class CircuitMNASolver {
         let ratedPower = spec.maxPower ?? 0.5;
 
         switch (spec.kind) {
+          case 'mcu': {
+            if (!st.mcu) break;
+            const stress = advanceMcuDevice(st.mcu, pins, readVoltage, this.simTime, isFinalStep);
+            displayVoltage = st.mcu.supplyV;
+            current = st.mcu.totalCurrent;
+            powerLoss = st.mcu.powerLoss;
+            displayPower = powerLoss;
+            ratedPower = spec.maxPower ?? MCU_P_MAX;
+            if (stress.instantBurnReason) {
+              this.burnMcu(st, stress.instantBurnReason);
+            } else if (stress.overstressed) {
+              overstressed = true;
+              st.temp += stress.heatRate * dt;
+              if (st.temp >= 155) {
+                this.burnMcu(st, stress.thermalBurnReason ?? `${spec.shortName} 过流过热烧毁！`);
+              }
+            }
+            break;
+          }
           case 'ne555':
           case 'lm393':
           case 'nmos':
@@ -1887,6 +2097,69 @@ export class CircuitMNASolver {
         const frequency = getPiezoFrequency(st.signal, this.simTime);
         buzzerLevel = getPiezoLevel(st.signal, frequency);
         if (frequency > 0) buzzerFrequency = frequency;
+        // Also detect MCU tone(pin, freq) driving this piezo (across wires, closed switches, or series resistors)
+        if (buzzerLevel <= 0.01 && pins.length >= 2) {
+          const n0 = pins[0];
+          const n1 = pins[1];
+          // Guard: a directly wire-shorted piezo has 0V differential and must remain silent
+          const piezoShorted =
+            n0 === n1 ||
+            this.findTonePathResistance(n0, n1, false, topo, components, compStates, wireStateList) >= 0;
+          if (!piezoShorted) {
+            for (let mi = 0; mi < components.length; mi++) {
+              const ms = compStates[mi];
+              const mcu = ms.mcu;
+              if (!mcu || ms.health === 'burned' || mcu.powerState !== 'running' || mcu.toneCount === 0) continue;
+              const mPins = topo.compPinNodes[mi];
+              const mGnd = mPins[MCU_DIP16_PHYS.gnd];
+              const mVcc = mPins[MCU_DIP16_PHYS.vcc];
+              for (let ti = 0; ti < mcu.toneCount; ti++) {
+                const tn = mcu.toneNodes[ti];
+                // Guard: if tone pin itself is shorted to GND or VCC, it cannot drive unrelated rail piezos
+                if (
+                  this.findTonePathResistance(tn, mGnd, false, topo, components, compStates, wireStateList) >= 0 ||
+                  this.findTonePathResistance(tn, mVcc, false, topo, components, compStates, wireStateList) >= 0
+                ) {
+                  continue;
+                }
+                let rDrive = this.findTonePathResistance(n0, tn, true, topo, components, compStates, wireStateList);
+                let other = n1;
+                if (rDrive < 0) {
+                  rDrive = this.findTonePathResistance(n1, tn, true, topo, components, compStates, wireStateList);
+                  other = n0;
+                }
+                if (rDrive < 0) continue;
+                let rRet = this.findTonePathResistance(other, mGnd, true, topo, components, compStates, wireStateList);
+                if (rRet < 0) {
+                  rRet = this.findTonePathResistance(other, mVcc, true, topo, components, compStates, wireStateList);
+                }
+                if (rRet < 0) {
+                  // Also support push-pull / differential return to another static MCU OUTPUT pin
+                  const rt = mcu.runtime;
+                  for (let gi = 0; gi < MCU_DIP16_GPIOS.length; gi++) {
+                    const gNode = mPins[MCU_DIP16_GPIOS[gi].physIndex];
+                    if (gNode === tn || rt.pinToneHz[gi] > 0) continue;
+                    const gm = rt.pinModes[gi];
+                    if (gm === MCU_PIN_MODE.OUTPUT || (gm === MCU_PIN_MODE.OUTPUT_OD && !rt.pinLevels[gi])) {
+                      const cand = this.findTonePathResistance(other, gNode, true, topo, components, compStates, wireStateList);
+                      if (cand >= 0) {
+                        rRet = cand;
+                        break;
+                      }
+                    }
+                  }
+                }
+                if (rRet >= 0) {
+                  const atten = 1 / (1 + (rDrive + rRet) / 1000);
+                  buzzerFrequency = mcu.toneFreqs[ti];
+                  buzzerLevel = Math.max(0.12, Math.min(1, (mcu.supplyV / 5) * atten));
+                  break;
+                }
+              }
+              if (buzzerLevel > 0.01) break;
+            }
+          }
+        }
       }
 
       if (st.health === 'burned' && st.burnReason) {
@@ -1894,6 +2167,9 @@ export class CircuitMNASolver {
       } else if (st.health === 'hot') {
         warnings.push(`${spec.shortName} 正在发烫 (${st.temp.toFixed(0)}°C)，请注意过流或超功率！`);
       }
+
+      const mcuTelemetry =
+        spec.kind === 'mcu' && st.mcu ? updateMcuTelemetry(st.mcu, st.health === 'burned') : undefined;
 
       compTelemetry[comp.uid] = {
         uid: comp.uid,
@@ -1910,6 +2186,7 @@ export class CircuitMNASolver {
         buzzerFrequency,
         motorRpm: (st.motorOmega * 60) / (2 * Math.PI),
         capChargeV: st.capV,
+        mcu: mcuTelemetry,
         pinVoltages
       };
     }

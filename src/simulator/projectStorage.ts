@@ -10,6 +10,7 @@ import {
   MIN_MOTOR_PINION_TEETH
 } from './drivetrain';
 import { connectMechanicalJoint } from './mechanicalAssembly';
+import { MCU_MAX_CODE_BYTES } from './mcuEngine';
 import {
   endpointsEqual,
   SimComponentInstance,
@@ -95,6 +96,14 @@ export function serializeProject(snapshot: SimProjectSnapshot, name?: string): s
           w: Number(c.customSize.w.toFixed(4)),
           d: Number(c.customSize.d.toFixed(4))
         };
+      }
+      if (CATALOG_MAP.get(c.modelId)?.kind === 'mcu') {
+        if (typeof c.mcuCode === 'string') {
+          out.mcuCode = c.mcuCode.replace(/\r\n?/g, '\n').replace(/\0/g, '').slice(0, MCU_MAX_CODE_BYTES);
+        }
+        if (typeof c.mcuRev === 'number' && Number.isSafeInteger(c.mcuRev) && c.mcuRev > 0) {
+          out.mcuRev = Math.min(1_000_000_000, c.mcuRev);
+        }
       }
       return out;
     }),
@@ -238,6 +247,31 @@ function parseProject(rawJson: string): ParseProjectResult {
       const cs = r.customSize as Record<string, unknown>;
       if (typeof cs.w === 'number' && Number.isFinite(cs.w) && typeof cs.d === 'number' && Number.isFinite(cs.d)) {
         comp.customSize = clampCarrierSizeWorld(spec.kind, cs.w, cs.d);
+      }
+    }
+    if (spec.kind === 'mcu') {
+      if (r.mcuCode !== undefined) {
+        if (typeof r.mcuCode === 'string') {
+          const normalized = r.mcuCode.replace(/\r\n?/g, '\n').replace(/\0/g, '');
+          if (normalized.length > MCU_MAX_CODE_BYTES) {
+            warnings.push(`${uid} 固件源码超过 ${MCU_MAX_CODE_BYTES / 1024}KB 上限，已自动截断`);
+            comp.mcuCode = normalized.slice(0, MCU_MAX_CODE_BYTES);
+          } else {
+            comp.mcuCode = normalized;
+          }
+        } else {
+          warnings.push(`${uid} 包含无效的 mcuCode 字段，已忽略`);
+        }
+      }
+      if (r.mcuRev !== undefined) {
+        if (typeof r.mcuRev === 'number' && Number.isSafeInteger(r.mcuRev) && r.mcuRev >= 0 && r.mcuRev <= 1_000_000_000) {
+          comp.mcuRev = r.mcuRev;
+        } else if (typeof r.mcuRev === 'number' && Number.isFinite(r.mcuRev) && r.mcuRev >= 0) {
+          comp.mcuRev = Math.min(1_000_000_000, Math.round(r.mcuRev));
+          warnings.push(`${uid} 的 mcuRev 超出安全范围，已钳制为 ${comp.mcuRev}`);
+        } else {
+          warnings.push(`${uid} 包含无效的 mcuRev 字段，已忽略`);
+        }
       }
     }
 

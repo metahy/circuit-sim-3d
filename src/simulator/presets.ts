@@ -221,5 +221,87 @@ export const SIM_PRESETS: SimPreset[] = [
         { uid: 'w21', from: { type: 'hole', boardUid: 'bb1', holeId: 'E55' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BN46' }, color: 0x475569 }
       ]
     })
+  },
+  {
+    id: 'mcu-blink-pwm',
+    name: '实验 8：MCU-16 可编程单片机闪烁与电位器 PWM 调光',
+    summary: '7.4V 经 LM7805 稳压至 5V 给 MCU-16 供电。D2 定时闪烁红 LED，A0 采集电位器分压实时控制 D3 PWM 调节绿 LED 亮度；点击 MCU 可在线修改代码并烧录！',
+    build: () => ({
+      components: [
+        { uid: 'bb1', modelId: 'breadboard-400', x: 0, z: 0, rotQuarter: 0 },
+        { uid: 'bat1', modelId: 'bat-2s', x: -24 * PITCH, z: -3 * PITCH, rotQuarter: 0 },
+        // LM7805 5V regulator: B4(IN), B5(GND), B6(OUT)
+        { uid: 'reg1', modelId: 'reg-7805', x: colX(5), z: rowZ('B'), rotQuarter: 0 },
+        // 10kΩ potentiometer: C8(CCW/GND), C9(WIPER->A0), C10(CW/+5V)
+        { uid: 'pot1', modelId: 'pot-10k', x: colX(9), z: rowZ('C'), rotQuarter: 0, customValue: 85 },
+        // MCU-16 DIP-16 straddling center channel: E12..E19 & F12..F19
+        {
+          uid: 'mcu1',
+          modelId: 'mcu-dip16',
+          x: colX(15),
+          z: 0,
+          rotQuarter: 0,
+          mcuCode: `// D2 闪烁红灯 + A0 电位器实时 PWM 控制 D3 绿灯亮度
+let lastBlink = 0;
+let lastLog = 0;
+let ledOn = false;
+
+function setup() {
+  pinMode(D2, OUTPUT);
+  pinMode(D3, OUTPUT);
+  pinMode(A0, INPUT);
+  Serial.println("MCU-16 启动：拖动电位器调节绿灯 PWM 亮度");
+}
+
+function loop() {
+  const now = millis();
+  if (now - lastBlink >= 400) {
+    lastBlink = now;
+    ledOn = !ledOn;
+    digitalWrite(D2, ledOn ? HIGH : LOW);
+  }
+  const adc = analogRead(A0);
+  const pwm = Math.round(adc / 4);
+  analogWrite(D3, pwm);
+
+  if (now - lastLog >= 600) {
+    lastLog = now;
+    Serial.println("A0=" + adc + " PWM=" + pwm + " D2=" + (ledOn ? "HIGH" : "LOW"));
+  }
+  delay(20);
+}
+`
+        },
+        // D2 -> 220Ω -> Red LED (lower bank H21..H25 -> I25/I26)
+        { uid: 'r1', modelId: 'res-220', x: colX(23), z: rowZ('H'), rotQuarter: 0 },
+        { uid: 'led1', modelId: 'led-red', x: colX(25), z: rowZ('I'), rotQuarter: 0 },
+        // D3 -> 100Ω -> Green LED (upper bank C21..C25 -> D25/D26)
+        { uid: 'r2', modelId: 'res-220', x: colX(23), z: rowZ('C'), rotQuarter: 0, customValue: 100 },
+        { uid: 'led2', modelId: 'led-green', x: colX(25), z: rowZ('D'), rotQuarter: 0 }
+      ],
+      wires: [
+        // 7.4V Battery -> Top Rail
+        { uid: 'w1', from: { type: 'pin', compUid: 'bat1', pinId: 'pos' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TP1' }, color: 0xef4444 },
+        { uid: 'w2', from: { type: 'pin', compUid: 'bat1', pinId: 'neg' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN1' }, color: 0x475569 },
+        { uid: 'w3', from: { type: 'hole', boardUid: 'bb1', holeId: 'TN2' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BN2' }, color: 0x475569 },
+        // LM7805 IN(A4)<-TP4, GND(A5)->TN4, OUT(E6)->BP5 (+5V bottom rail)
+        { uid: 'w4', from: { type: 'hole', boardUid: 'bb1', holeId: 'TP4' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A4' }, color: 0xef4444 },
+        { uid: 'w5', from: { type: 'hole', boardUid: 'bb1', holeId: 'A5' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN4' }, color: 0x475569 },
+        { uid: 'w6', from: { type: 'hole', boardUid: 'bb1', holeId: 'E6' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BP5' }, color: 0xf59e0b },
+        // Potentiometer: CCW(A8)->TN7(GND), CW(E10)->BP8(+5V), WIPER(A9)->A14(MCU A0)
+        { uid: 'w7', from: { type: 'hole', boardUid: 'bb1', holeId: 'A8' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN7' }, color: 0x475569 },
+        { uid: 'w8', from: { type: 'hole', boardUid: 'bb1', holeId: 'E10' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BP8' }, color: 0xf59e0b },
+        { uid: 'w9', from: { type: 'hole', boardUid: 'bb1', holeId: 'A9' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A14' }, color: 0x38bdf8 },
+        // MCU Power: VCC(A12)<-BP10(+5V), GND(J19)->BN16(GND)
+        { uid: 'w10', from: { type: 'hole', boardUid: 'bb1', holeId: 'BP10' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A12' }, color: 0xf59e0b },
+        { uid: 'w11', from: { type: 'hole', boardUid: 'bb1', holeId: 'J19' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BN16' }, color: 0x475569 },
+        // D2(I15) -> R1(I21) -> Red LED -> GND(BN22)
+        { uid: 'w12', from: { type: 'hole', boardUid: 'bb1', holeId: 'I15' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'I21' }, color: 0xef4444 },
+        { uid: 'w13', from: { type: 'hole', boardUid: 'bb1', holeId: 'J26' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'BN22' }, color: 0x475569 },
+        // D3(I16) -> R2(A21) -> Green LED -> GND(TN22)
+        { uid: 'w14', from: { type: 'hole', boardUid: 'bb1', holeId: 'I16' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'A21' }, color: 0x22c55e },
+        { uid: 'w15', from: { type: 'hole', boardUid: 'bb1', holeId: 'A26' }, to: { type: 'hole', boardUid: 'bb1', holeId: 'TN22' }, color: 0x475569 }
+      ]
+    })
   }
 ];
