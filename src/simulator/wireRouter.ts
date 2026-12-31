@@ -409,18 +409,27 @@ function isOwnEndpointRiser(
   exitA?: THREE.Vector3 | null,
   exitB?: THREE.Vector3 | null
 ): boolean {
-  if (!box.isPin || !box.uid.startsWith('__riser_')) return false;
+  if (!box.isPin) return false;
   const cx = (box.minX + box.maxX) * 0.5;
   const cz = (box.minZ + box.maxZ) * 0.5;
-  const matchesAnchor = (pt: THREE.Vector3) =>
-    Math.hypot(cx - pt.x, cz - pt.z) < 0.035 &&
-    (Math.abs(box.minY - pt.y) < 0.25 || Math.abs(box.maxY - pt.y) < 0.25);
-  return (
-    matchesAnchor(pA) ||
-    matchesAnchor(pB) ||
-    (exitA != null && matchesAnchor(exitA)) ||
-    (exitB != null && matchesAnchor(exitB))
-  );
+  if (box.uid.startsWith('__riser_')) {
+    const matchesAnchor = (pt: THREE.Vector3) =>
+      Math.hypot(cx - pt.x, cz - pt.z) < 0.035 &&
+      (Math.abs(box.minY - pt.y) < 0.25 || Math.abs(box.maxY - pt.y) < 0.25);
+    return (
+      matchesAnchor(pA) ||
+      matchesAnchor(pB) ||
+      (exitA != null && matchesAnchor(exitA)) ||
+      (exitB != null && matchesAnchor(exitB))
+    );
+  }
+  // Vertical component pin post belonging to this wire's own start/end endpoint (never match horizontal axial leads)
+  if (box.maxX - box.minX < 0.08 && box.maxZ - box.minZ < 0.08) {
+    const matchesPin = (pt: THREE.Vector3) =>
+      Math.hypot(cx - pt.x, cz - pt.z) < 0.035 && pt.y >= box.minY - 0.05 && pt.y <= box.maxY + 0.05;
+    return matchesPin(pA) || matchesPin(pB);
+  }
+  return false;
 }
 
 function appendPlanRiserObstacles(

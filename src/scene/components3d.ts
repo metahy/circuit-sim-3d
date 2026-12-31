@@ -493,8 +493,13 @@ export function createElectronicComponents(): ElectronicComponentsRig {
 
     const tabMat = new THREE.MeshStandardMaterial({ color: 0xdbeafe, roughness: 0.22, metalness: 0.92 });
     const bevelAllowance = 2 * TO220_TAB_BEVEL;
-    const heatsink = new THREE.Mesh(buildHeatsinkTabGeo(0.84 - bevelAllowance, 0.52 - bevelAllowance, 0.09 - bevelAllowance, 0.29), tabMat);
-    heatsink.position.set(0, 0.66 + TO220_TAB_BEVEL, 0.14);
+    // Slightly narrower & shallower-seated than the 0.84 × 0.34 epoxy body (top Y=0.80, rear Z=0.19)
+    // so zero side/rear faces are coplanar with the black package (eliminates Z-fighting flicker).
+    const heatsink = new THREE.Mesh(
+      buildHeatsinkTabGeo(0.84 - bevelAllowance - 0.012, 0.41 - bevelAllowance, 0.09 - bevelAllowance, 0.21),
+      tabMat
+    );
+    heatsink.position.set(0, 0.77 + TO220_TAB_BEVEL, 0.135);
     g.add(heatsink);
 
     const regTex = createTo220Texture('reg-7805');

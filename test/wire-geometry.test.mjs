@@ -257,3 +257,42 @@ test('WireTubeGeometry handles coincident endpoints, <2 points, and 180-degree h
   }
   tube.dispose();
 });
+
+test('multi-wire raised terminal takeoff stays clear of adjacent opposite-polarity lug', () => {
+  const batPos = new Vector3(1.2, 0.51, 0.28);
+  const batNeg = new Vector3(1.2, 0.51, -0.28);
+  const motPos = new Vector3(-1.2, 0.51, 0.14);
+  const motNeg = new Vector3(-1.2, 0.51, -0.28);
+  const obstacles = [
+    { uid: 'bat', minX: 1.28, maxX: 2.8, minY: 0, maxY: 1.1, minZ: -0.7, maxZ: 0.7 },
+    { uid: 'mot', minX: -2.6, maxX: -1.28, minY: 0, maxY: 0.9, minZ: -0.5, maxZ: 0.5 },
+    ...[
+      ['bat:pin:pos', batPos],
+      ['bat:pin:neg', batNeg],
+      ['mot:pin:pos', motPos],
+      ['mot:pin:neg', motNeg]
+    ].map(([uid, pt]) => ({
+      uid,
+      minX: pt.x - 0.028,
+      maxX: pt.x + 0.028,
+      minY: 0,
+      maxY: pt.y + 0.31,
+      minZ: pt.z - 0.028,
+      maxZ: pt.z + 0.028,
+      isPin: true
+    }))
+  ];
+  const red1 = { pA: batPos, pB: motPos, directSolder: true };
+  const red2 = { pA: batPos, pB: motPos, directSolder: true };
+  const grey = { pA: batNeg, pB: motNeg, directSolder: true };
+  const green = { pA: batPos, pB: motNeg, directSolder: true };
+  const solved = router.assignWireLayersWithPlans([red1, red2, grey, green], obstacles);
+
+  for (const w of [red1, red2, grey, green]) {
+    assert.ok(!solved.get(w).plan.clearanceConflict);
+  }
+  const greenPts = geometry.sampleWirePath(router.buildWirePlanCurve(solved.get(green).plan));
+  for (const pt of greenPts) {
+    assert.ok(Math.hypot(pt.x - batNeg.x, pt.z - batNeg.z) > 0.08, 'green wire must not pass over battery negative lug');
+  }
+});

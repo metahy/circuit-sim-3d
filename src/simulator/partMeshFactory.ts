@@ -1608,7 +1608,7 @@ export function buildComponentNode(
     labelPlane.position.set(bcX, shellY + bodyH * 0.5, bodyZ + bodyD * 0.5 + 0.002);
     trackBody(labelPlane, false);
 
-    const plateW = bodyW - (mosfet ? 0.08 : 0.012);
+    const plateW = bodyW - (mosfet ? 0.08 : 0.022);
     const plateY = mosfet ? shellY + 0.014 : shellY + bodyH - 0.012;
     const plateZ = mosfet ? bcZ - (packageD - plateDepth) * 0.5 : bcZ - packageD * 0.34;
     const plateH = mosfet ? spec.size.h - plateY - TO220_TAB_BEVEL : tabH;
@@ -3200,7 +3200,8 @@ export function buildWirePlugNode(
   wireRoot: THREE.Group,
   wirePlugHitMeshes: THREE.Mesh[],
   stackIndex = 0,
-  outDir?: THREE.Vector3
+  outDir?: THREE.Vector3,
+  onBusPost = false
 ): WirePlug3D {
   const group = new THREE.Group();
   const bootMat = new THREE.MeshStandardMaterial({ color: wireColor, roughness: 0.38 });
@@ -3249,14 +3250,19 @@ export function buildWirePlugNode(
   group.position.copy(basePos);
 
   const bead = new THREE.Mesh(assets.solderBeadGeo, housingMat);
-  bead.scale.set(1.0, 0.92, 1.0);
+  // Branches tapping a shared vertical busbar post use a compact flush solder fillet instead of stacking full marbles
+  if (onBusPost) {
+    bead.scale.set(0.64, 0.58, 0.64);
+  } else {
+    bead.scale.set(1.0, 0.92, 1.0);
+  }
   bead.castShadow = true;
   group.add(bead);
 
   const dir = outDir && outDir.lengthSq() > 1e-6 ? outDir.clone().normalize() : new THREE.Vector3(0, 1, 0);
   const sleeve = new THREE.Mesh(assets.solderSleeveGeo, bootMat);
   sleeve.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
-  sleeve.position.copy(dir).multiplyScalar(0.052);
+  sleeve.position.copy(dir).multiplyScalar(onBusPost ? 0.042 : 0.052);
   group.add(sleeve);
 
   // Offset hit box slightly along the wire's own exit vector when multiple wires share one solder joint

@@ -1578,12 +1578,19 @@ export class SimulatorScene3D {
         const pinMinY = isFlatAxialRes
           ? pa.worldPos.y - 0.028
           : Math.min(node.baseY, pa.worldPos.y - 0.14);
+        // Protect raised free-standing terminal lugs (battery +/-, motor tabs) against low-altitude flyovers
+        const isRaisedTerminal = !node.isPluggedOnBoard && !isFlatAxialRes && pa.worldPos.y - node.baseY > 0.28;
+        const pinMaxY = isFlatAxialRes
+          ? pa.worldPos.y + 0.028
+          : isRaisedTerminal
+            ? pa.worldPos.y + 0.26
+            : pa.worldPos.y;
         wireObstacles.push({
           uid: `${comp.uid}:pin:${pinId}`,
           minX: pa.worldPos.x - 0.028,
           maxX: pa.worldPos.x + 0.028,
           minY: pinMinY,
-          maxY: isFlatAxialRes ? pa.worldPos.y + 0.028 : pa.worldPos.y,
+          maxY: pinMaxY,
           minZ: pa.worldPos.z - 0.028,
           maxZ: pa.worldPos.z + 0.028,
           isPin: true
@@ -1796,7 +1803,7 @@ export class SimulatorScene3D {
         metalness: 0.9
       });
       const colH = Math.max(0.04, grp.maxY - grp.minY);
-      const colR = 0.03;
+      const colR = 0.024;
 
       // Vertical tinned-copper busbar post
       const shaft = new THREE.Mesh(new THREE.CylinderGeometry(colR, colR, colH, 12), postMat);
@@ -1804,12 +1811,13 @@ export class SimulatorScene3D {
       shaft.castShadow = true;
       postGroup.add(shaft);
 
-      // Clean rounded top cap + bottom pin solder base bead
+      // Clean rounded top cap + single bottom pin solder base bead
       const topCap = new THREE.Mesh(new THREE.SphereGeometry(colR, 10, 8), postMat);
       topCap.position.set(grp.basePos.x, grp.maxY, grp.basePos.z);
       postGroup.add(topCap);
 
       const baseBead = new THREE.Mesh(this.assets.solderBeadGeo, postMat);
+      baseBead.scale.set(0.9, 0.84, 0.9);
       baseBead.position.copy(grp.pinPos);
       postGroup.add(baseBead);
 
@@ -1869,7 +1877,7 @@ export class SimulatorScene3D {
         }
       }
 
-      const key = JSON.stringify([it.w, corners, fromPlugPos, toPlugPos, fromStack, toStack, p.plan.filletRadius]);
+      const key = JSON.stringify([it.w, corners, fromPlugPos, toPlugPos, fromStack, toStack, p.plan.filletRadius, useFromBus, useToBus]);
       const previous = prevWireNodes.get(it.w.uid);
       const previousVisual = prevWireVisuals.get(it.w.uid);
       if (previous && previousVisual?.key === key) {
@@ -1907,7 +1915,8 @@ export class SimulatorScene3D {
         group,
         plugHits,
         fromStack,
-        fromDir
+        fromDir,
+        useFromBus
       );
       const toPlug = buildWirePlugNode(
         it.w.uid,
@@ -1919,7 +1928,8 @@ export class SimulatorScene3D {
         group,
         plugHits,
         toStack,
-        toDir
+        toDir,
+        useToBus
       );
       const node = buildWireNode(it.w, wireCurve, fromPlug, toPlug, this.assets, Boolean(p.plan.clearanceConflict));
       if (previous) {

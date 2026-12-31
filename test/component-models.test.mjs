@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
+import { Vector3 } from 'three';
 import { createServer } from 'vite';
 
 let vite;
 let catalog;
+let appearance;
 let breadboard;
 let circuitTrace;
 let presets;
@@ -16,6 +18,7 @@ let formatCurrent;
 before(async () => {
   vite = await createServer({ configFile: false, server: { middlewareMode: true, ws: false, watch: null } });
   catalog = await vite.ssrLoadModule('/src/simulator/catalog.ts');
+  appearance = await vite.ssrLoadModule('/src/scene/componentAppearance.ts');
   breadboard = await vite.ssrLoadModule('/src/simulator/breadboard.ts');
   circuitTrace = await vite.ssrLoadModule('/src/simulator/circuitTrace.ts');
   presets = await vite.ssrLoadModule('/src/simulator/presets.ts');
@@ -436,4 +439,64 @@ test('the experiment 7 D1 jumper displays microamps while the motor draws millia
   assert.match(formatCurrent(signalCurrent), /^\d+\.\d µA$/);
   assert.match(formatCurrent(-signalCurrent), /^-\d+\.\d µA$/);
   assert.ok(Math.abs(frame.wires.w16.current) > 0.1);
+});
+
+test('TO-220 heatsink tabs keep flat cap normals and 104 ceramic discs have fold-free bevels', () => {
+  const { buildHeatsinkTabGeo, buildCeramic104Geo, TO220_TAB_BEVEL } = appearance;
+  const tabCases = [
+    [0.758, 0.2856, 0.078, undefined],
+    [0.70, 0.68, 0.078, 0.55],
+    [0.84 - 0.024, 0.41 - 0.012, 0.09 - 0.012, 0.21],
+    [0.16 - 0.012, 0.16 - 0.012, 0.04 - 0.012, 0.10]
+  ];
+  for (const [w, h, thick, eyeY] of tabCases) {
+    const geo = buildHeatsinkTabGeo(w, h, thick, eyeY);
+    const pos = geo.attributes.position;
+    const norm = geo.attributes.normal;
+    const maxZ = thick * 0.5 + TO220_TAB_BEVEL;
+    for (let i = 0; i < pos.count; i += 3) {
+      const zs = [pos.getZ(i), pos.getZ(i + 1), pos.getZ(i + 2)];
+      for (let k = 0; k < 3; k++) {
+        const len = Math.hypot(norm.getX(i + k), norm.getY(i + k), norm.getZ(i + k));
+        assert.ok(Number.isFinite(len) && Math.abs(len - 1) < 1e-3, 'unit-length normal');
+      }
+      if (zs.every((z) => Math.abs(z - maxZ) < 1e-4)) {
+        for (let k = 0; k < 3; k++) assert.ok(Math.abs(norm.getZ(i + k) - 1) < 1e-3, 'flat +Z cap');
+      }
+      if (zs.every((z) => Math.abs(z + maxZ) < 1e-4)) {
+        for (let k = 0; k < 3; k++) assert.ok(Math.abs(norm.getZ(i + k) + 1) < 1e-3, 'flat -Z cap');
+      }
+    }
+    geo.dispose();
+  }
+
+  const a = new Vector3();
+  const b = new Vector3();
+  const c = new Vector3();
+  const v1 = new Vector3();
+  const v2 = new Vector3();
+  const fn = new Vector3();
+  for (const [r, thick, span] of [[0.20, 0.14, 0.14], [0.18, 0.09, 0.14]]) {
+    const geo = buildCeramic104Geo(r, thick, span);
+    const pos = geo.attributes.position;
+    const norm = geo.attributes.normal;
+    for (let i = 0; i < pos.count; i += 3) {
+      for (let k = 0; k < 3; k++) {
+        const len = Math.hypot(norm.getX(i + k), norm.getY(i + k), norm.getZ(i + k));
+        assert.ok(Number.isFinite(len) && Math.abs(len - 1) < 1e-3, 'unit-length normal');
+      }
+      a.fromBufferAttribute(pos, i);
+      b.fromBufferAttribute(pos, i + 1);
+      c.fromBufferAttribute(pos, i + 2);
+      v1.subVectors(b, a);
+      v2.subVectors(c, a);
+      fn.crossVectors(v1, v2);
+      if (fn.lengthSq() < 1e-12) continue;
+      fn.normalize();
+      const midZ = (a.z + b.z + c.z) / 3;
+      if (midZ > 0.025) assert.ok(fn.z >= -0.05, 'no folded front bevel');
+      if (midZ < -0.025) assert.ok(fn.z <= 0.05, 'no folded back bevel');
+    }
+    geo.dispose();
+  }
 });

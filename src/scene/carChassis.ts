@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { applyCreasedNormals } from './componentAppearance';
 import { REAR_DRIVE, STEERING } from './carLayout';
 import { shellContours, shellIndices } from './carShellProfile';
 import { createRearDifferential, getRearWheelSpeeds } from './carDifferential';
@@ -119,7 +120,8 @@ function createRearGear(): THREE.Group {
     [0.116, -0.043], [0.507, -0.043], [0.522, -0.031],
     [0.522, 0.032], [0.507, 0.047], [0.116, 0.047], [0.116, -0.043]
   ];
-  const body = new THREE.Mesh(new THREE.LatheGeometry(discProfile.map(([r, y]) => new THREE.Vector2(r, y)), 48), nylon);
+  const discRaw = new THREE.LatheGeometry(discProfile.map(([r, y]) => new THREE.Vector2(r, y)), 48);
+  const body = new THREE.Mesh(applyCreasedNormals(discRaw, Math.PI * 0.22), nylon);
   body.name = 'crown-disc';
 
   const toothProfile = new THREE.Shape();
@@ -140,8 +142,9 @@ function createRearGear(): THREE.Group {
     [0.116, 0.044], [0.205, 0.044], [0.205, 0.066], [0.183, 0.083],
     [0.135, 0.083], [0.116, 0.073], [0.116, 0.044]
   ];
+  const bushingRaw = new THREE.LatheGeometry(bushingProfile.map(([radius, y]) => new THREE.Vector2(radius, y)), 24);
   const bushing = new THREE.Mesh(
-    new THREE.LatheGeometry(bushingProfile.map(([radius, y]) => new THREE.Vector2(radius, y)), 24),
+    applyCreasedNormals(bushingRaw, Math.PI * 0.22),
     new THREE.MeshStandardMaterial({ color: 0x8a9ba7, roughness: 0.27, metalness: 0.8 })
   );
   const marker = new THREE.Mesh(

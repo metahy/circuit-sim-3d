@@ -107,7 +107,7 @@ export function buildConcaveRockerGeo(w: number, h: number, d: number): THREE.Bu
     bevelSegments: 2
   });
   g.translate(0, 0, -(d - 0.016) * 0.5);
-  return toCreasedNormals(g, Math.PI * 0.36);
+  return applyCreasedNormals(g, Math.PI * 0.36);
 }
 
 /** Crisp white 'I / O' rocker switch cap texture */
@@ -148,6 +148,18 @@ export function createRockerCapTexture(bgHex: number): THREE.CanvasTexture {
   return tex;
 }
 
+/**
+ * Run Three.js toCreasedNormals at 10x scale so sub-0.01 bevel features (e.g. 0.006 chamfers)
+ * never suffer spatial-hash collisions from BufferGeometryUtils's fixed 0.01 quantization grid.
+ */
+export function applyCreasedNormals(geo: THREE.BufferGeometry, creaseAngle: number): THREE.BufferGeometry {
+  geo.scale(10, 10, 10);
+  const out = toCreasedNormals(geo, creaseAngle);
+  if (out !== geo) geo.dispose();
+  out.scale(0.1, 0.1, 0.1);
+  return out;
+}
+
 /** TO-220 aluminum tab with chamfered corners and a through-hole. */
 export function buildHeatsinkTabGeo(w: number, h: number, thick: number, eyeY = h * 0.54): THREE.BufferGeometry {
   const hw = w * 0.5;
@@ -161,8 +173,18 @@ export function buildHeatsinkTabGeo(w: number, h: number, thick: number, eyeY = 
   s.lineTo(-hw, h - ch);
   s.closePath();
 
+  // Build circular hole from unique clockwise points (avoids absarc 0/2π duplicate vertex & degenerate Earcut tris)
+  const holeR = Math.min(h * 0.26, w * 0.16);
+  const holeSegs = 20;
   const hole = new THREE.Path();
-  hole.absarc(0, eyeY, Math.min(h * 0.26, w * 0.16), 0, Math.PI * 2, true);
+  for (let i = 0; i < holeSegs; i++) {
+    const a = -(i / holeSegs) * Math.PI * 2;
+    const x = Math.cos(a) * holeR;
+    const y = eyeY + Math.sin(a) * holeR;
+    if (i === 0) hole.moveTo(x, y);
+    else hole.lineTo(x, y);
+  }
+  hole.closePath();
   s.holes.push(hole);
 
   const g = new THREE.ExtrudeGeometry(s, {
@@ -174,8 +196,8 @@ export function buildHeatsinkTabGeo(w: number, h: number, thick: number, eyeY = 
     curveSegments: 12
   });
   g.translate(0, 0, -thick * 0.5);
-  // Keep 45° chamfered flat plate faces crisp (no diagonal specular warping) while smoothing the 30° circular hole wall
-  return toCreasedNormals(g, Math.PI * 0.21);
+  // Keep 45° chamfered flat plate faces dead-flat while smoothing the 18°-step circular hole bore
+  return applyCreasedNormals(g, Math.PI * 0.21);
 }
 
 /** Front marking shared by the TO-220 packages. */
@@ -355,22 +377,32 @@ export function createElectrolyticCapTexture(shortName: string, maxVoltage = 16)
  * with clean planar UVs on front/back faces so '104' prints directly onto the ceramic with ZERO sticker seam!
  */
 export function buildCeramic104Geo(rOuter: number, thick: number, pinHalfSpan: number): THREE.BufferGeometry {
-  const bevelSize = 0.034;
-  const bevelThick = Math.min(0.046, thick * 0.35);
+  const bevelSize = Math.min(0.022, rOuter * 0.11);
+  const bevelThick = Math.min(0.044, thick * 0.36);
   const depth = Math.max(0.024, thick - bevelThick * 2);
-  const R = Math.max(0.12, rOuter - bevelSize);
+  const R = Math.max(0.11, rOuter - bevelSize);
   const legX = pinHalfSpan;
   const legTipY = -(R + 0.008);
-  const hwTip = 0.004;
+  const hwTip = 0.012;
+
+  // Tangent-continuous dipped-epoxy sleeves: outer shoulder tapers monotonically inward from the disc rim
+  // and inner meniscus keeps concave curvature gentler than bevelSize so ExtrudeGeometry never folds!
+  const outerStartX = Math.min(R * 0.985, Math.max(legX + hwTip + 0.008, legX + 0.022));
+  const outerAng = Math.acos(outerStartX / R);
+  const innerStartX = Math.max(0.012, Math.min(R * 0.72, legX - 0.072));
+  const innerAng = Math.acos(innerStartX / R);
+
+  const outPx = Math.cos(outerAng) * R;
+  const outPy = -Math.sin(outerAng) * R;
+  const outTanLen = Math.max(0.02, (outPy - legTipY) * 0.44);
+  const inPx = Math.cos(innerAng) * R;
+  const inPy = -Math.sin(innerAng) * R;
 
   const s = new THREE.Shape();
-  const outerAng = Math.acos(Math.min(0.96, (legX + hwTip) / R));
-  const innerAng = Math.acos(Math.min(0.96, (legX - 0.048) / R));
-
-  // Start at right leg outer junction on the circle and sweep counter-clockwise over the top
+  // Sweep counter-clockwise over the top of the disc from right shoulder to left shoulder
   const startA = -outerAng;
   const endA = Math.PI + outerAng;
-  const topSteps = 20;
+  const topSteps = 22;
   for (let i = 0; i <= topSteps; i++) {
     const a = startA + (i / topSteps) * (endA - startA);
     const x = Math.cos(a) * R;
@@ -379,10 +411,17 @@ export function buildCeramic104Geo(rOuter: number, thick: number, pinHalfSpan: n
     else s.lineTo(x, y);
   }
 
-  // Left organic teardrop lead sleeve
-  s.quadraticCurveTo(-(legX + 0.012), legTipY * 0.72, -(legX + hwTip), legTipY);
-  s.lineTo(-(legX - hwTip), legTipY);
-  s.quadraticCurveTo(-(legX - 0.022), legTipY * 0.78, -Math.cos(innerAng) * R, -Math.sin(innerAng) * R);
+  // Left dipped-epoxy lead sleeve: C1 tangent-continuous outer shoulder, gently rounded tip, wide inner fillet
+  s.bezierCurveTo(
+    -outPx + Math.sin(outerAng) * outTanLen * 0.3,
+    outPy - Math.cos(outerAng) * outTanLen,
+    -(legX + hwTip),
+    legTipY + (outPy - legTipY) * 0.38,
+    -(legX + hwTip),
+    legTipY + 0.006
+  );
+  s.quadraticCurveTo(-legX, legTipY - 0.004, -(legX - hwTip), legTipY + 0.006);
+  s.quadraticCurveTo(-(legX - hwTip + inPx) * 0.5, (legTipY + inPy) * 0.5 + 0.004, -inPx, inPy);
 
   // Smooth bottom belly arc between the two dipped sleeves
   const botStart = Math.PI + innerAng;
@@ -393,10 +432,17 @@ export function buildCeramic104Geo(rOuter: number, thick: number, pinHalfSpan: n
     s.lineTo(Math.cos(a) * R, Math.sin(a) * R);
   }
 
-  // Right organic teardrop lead sleeve back to start
-  s.quadraticCurveTo(legX - 0.022, legTipY * 0.78, legX - hwTip, legTipY);
-  s.lineTo(legX + hwTip, legTipY);
-  s.quadraticCurveTo(legX + 0.012, legTipY * 0.72, Math.cos(startA) * R, Math.sin(startA) * R);
+  // Right dipped-epoxy lead sleeve mirrored back to start
+  s.quadraticCurveTo((legX - hwTip + inPx) * 0.5, (legTipY + inPy) * 0.5 + 0.004, legX - hwTip, legTipY + 0.006);
+  s.quadraticCurveTo(legX, legTipY - 0.004, legX + hwTip, legTipY + 0.006);
+  s.bezierCurveTo(
+    legX + hwTip,
+    legTipY + (outPy - legTipY) * 0.38,
+    outPx - Math.sin(outerAng) * outTanLen * 0.3,
+    outPy - Math.cos(outerAng) * outTanLen,
+    outPx,
+    outPy
+  );
   s.closePath();
 
   const g = new THREE.ExtrudeGeometry(s, {
@@ -430,8 +476,8 @@ export function buildCeramic104Geo(rOuter: number, thick: number, pinHalfSpan: n
     }
   }
   uv.needsUpdate = true;
-  // Average vertex normals across shared positions so ExtrudeGeometry's non-indexed triangles shade silky-smooth like LatheGeometry!
-  return toCreasedNormals(g, Math.PI * 0.45);
+  // Average vertex normals across shared positions at high hash precision so bevels shade silky-smooth
+  return applyCreasedNormals(g, Math.PI * 0.45);
 }
 
 /** Glossy dipped ceramic orange texture with laser-printed '104' & authentic ceramic underline */

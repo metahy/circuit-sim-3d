@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { applyCreasedNormals } from './componentAppearance';
 import { REAR_DRIVE, STEERING } from './carLayout';
 
 const BEVEL_TEETH = 12;
@@ -17,7 +18,13 @@ export function getRearWheelSpeeds(carrierSpeed: number, steerAngle: number) {
 }
 
 function revolve(profile: [number, number][], segments = 24) {
-  return new THREE.LatheGeometry(profile.map(([r, z]) => new THREE.Vector2(r, z)), segments).rotateX(Math.PI / 2);
+  // Clamp exact r=0 poles to a tiny epsilon so LatheGeometry emits zero degenerate pole triangles
+  const raw = new THREE.LatheGeometry(
+    profile.map(([r, z]) => new THREE.Vector2(Math.max(0.0005, r), z)),
+    segments
+  ).rotateX(Math.PI / 2);
+  // Keep circumferential curves smooth (<=18°/step) while restoring crisp 45°/90°/135° machined gear & flange edges
+  return applyCreasedNormals(raw, Math.PI * 0.22);
 }
 
 // Equal pitch cones meet at 45°. The two axial slices taper each tooth toward their common apex.
@@ -28,7 +35,7 @@ function bevelGear(bore: number) {
     [bore, near], [near * 0.874, near], [far * 0.874, far],
     [bore + 0.024, far], [bore + 0.024, far + 0.014],
     [bore, far + 0.014], [bore, near]
-  ], 36).toNonIndexed();
+  ], 36);
   core.deleteAttribute('uv');
 
   const positions: number[] = [];
